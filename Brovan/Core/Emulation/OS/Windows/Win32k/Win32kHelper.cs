@@ -1263,9 +1263,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: the borders of a maximized child lie outside the client area of its parent.
         internal static GdiClipRect GetMaximizedPlace(BinaryEmulator Instance, WinWindow Window)
         {
-            GetClientSize(Instance, Instance.WinHelper.GetWindow(Window.ParentHwnd), out int Width, out int Height);
+            GdiClipRect Around = Win32kDpi.GetScreenRect(Window.DpiContext);
+            if (Instance.WinHelper.GetWindow(Window.ParentHwnd) is { } Parent)
+                GetClientSize(Instance, Parent, out Around.Right, out Around.Bottom);
+
             GetOuterFrame(Instance, Window, out int Border, out _);
-            return new GdiClipRect { Left = -Border, Top = -Border, Right = Width + Border, Bottom = Height + Border };
+            return new GdiClipRect { Left = -Border, Top = -Border, Right = Around.Right + Border, Bottom = Around.Bottom + Border };
         }
 
         // NT: xxxInitSendValidateMinMaxInfoEx.
@@ -1308,6 +1311,48 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // The size comes first.
             if (TryReadGuestRect(Instance, Address + MinMaxMaximum, out GdiClipRect Asked))
                 Maximum = MakeRect(Asked.Right, Asked.Bottom, (uint)Math.Max(Asked.Left, 0), (uint)Math.Max(Asked.Top, 0));
+        }
+
+        // NT: xxxAdjustSize.
+        internal static bool HasSizeLimits(WinWindow Window) => IsOverlapped(Window) || (Window.Style & WindowStyleThickFrame) != 0;
+
+        internal static void LimitSize(BinaryEmulator Instance, WinWindow Window, ulong Address, ref int Width, ref int Height)
+        {
+            const int MaxSize = 0xFFFF;
+
+            Span<int> Info = stackalloc int[MinMaxInfoSize / sizeof(int)];
+            if (!Instance.ReadMemory(Address, MemoryMarshal.AsBytes(Info)))
+                return;
+
+            GetOuterFrame(Instance, Window, out int Border, out _);
+            (int LeastX, int LeastY) = Window.Minimized ? (Info[0], Info[1]) : (Math.Max(Info[6], 2 * Border), Math.Max(Info[7], 2 * Border));
+            (int MostX, int MostY) = Window.Minimized ? (Info[2], Info[3]) : (Info[8], Info[9]);
+            Width = Math.Clamp(Math.Max(Math.Min(Width, MostX), LeastX), 0, MaxSize);
+            Height = Math.Clamp(Math.Max(Math.Min(Height, MostY), LeastY), 0, MaxSize);
+        }
+
+        private static bool LimitChangingSize(BinaryEmulator Instance, WinWindow Window, ulong WindowPos)
+        {
+            Win32kDeferredWindowPos Position = default;
+            Position.Flags = SwpNoSize;
+            ReadWindowPos(Instance, WindowPos, ref Position);
+            if ((Position.Flags & SwpNoSize) != 0 || !HasSizeLimits(Window))
+                return false;
+
+            WinSizeLimit Limit = new WinSizeLimit { Hwnd = Window.Hwnd, WindowPos = WindowPos };
+            return SendMinMaxInfo(Instance, Window, GetMaximizedPlace(Instance, Window), out Limit.Limits, Limit);
+        }
+
+        internal static void FinishChangingSize(BinaryEmulator Instance, WinSizeLimit Limit)
+        {
+            WinWindow Window = Instance.WinHelper.GetWindow(Limit.Hwnd);
+            ulong SizeAddress = Limit.WindowPos + 2 * (ulong)Instance.WinHelper.PointerSize + 2 * sizeof(int);
+            Span<int> Size = stackalloc int[2];
+            if (Window == null || !Instance.ReadMemory(SizeAddress, MemoryMarshal.AsBytes(Size)))
+                return;
+
+            LimitSize(Instance, Window, Limit.Limits, ref Size[0], ref Size[1]);
+            Instance.WriteMemory(SizeAddress, MemoryMarshal.AsBytes(Size));
         }
 
         // NT: ParkIcon. The minimized windows stand in rows from the lower left corner of the parent.
@@ -12855,7 +12900,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Instance.WinHelper.Hooks.Call(Creation.Question, Creation))
                 return true;
 
-            Creation.Step = WinWindowCreationStep.NonClientCreate;
+            Creation.Step = WinWindowCreationStep.SizeLimits;
             Creation.Question = null;
             return false;
         }
@@ -12896,7 +12941,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // NT: hMenu is a child's id and a top level window's menu.
             ulong Menu = IsChild(Window) ? Window.MenuHandle : Win32kMenu.GetBar(Window)?.Handle ?? 0;
-            WriteCreateStruct(Data, Wide, Window, Menu, Creation.Parent, Window.X, Window.Y, (int)Window.Width, (int)Window.Height, Creation.Style, NameAddress, ClassAddress);
+            WriteCreateStruct(Data, Wide, Window, Menu, Creation.Parent, Creation.X, Creation.Y, Creation.Width, Creation.Height, Creation.Style, NameAddress, ClassAddress);
             if (!Instance.WriteMemory(CreateStruct, Data))
                 return false;
 
@@ -13087,6 +13132,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         InitScrollInfo(Instance, Window);
 
                     return 1;
+
+                case WM_WINDOWPOSCHANGING:
+                    Deferred = LimitChangingSize(Instance, Window, LParam);
+                    return 0;
 
                 case WM_MOUSEACTIVATE:
                     Deferred = IsChild(Window) && Instance.WinHelper.GetWindow(Window.ParentHwnd) is { } Above && IsOwnedByCurrentThread(Instance, Above)

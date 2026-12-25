@@ -1005,6 +1005,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong Hwnd;
         public WinWindowCreationStep Step;
         public ulong CalculatedClient;
+        internal ulong SizeLimits;
+        internal WindowPlace Place;
 
         // What the caller gave. The window takes them after the hooks, which see them and can change the place.
         internal WinWindowClass Class;
@@ -1070,6 +1072,20 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
             return Win32k.Win32kHelper.ContinueWindowPos(Emulator, this, out Value);
+        }
+    }
+
+    internal sealed class WinSizeLimit : WinCallbackContinuation
+    {
+        internal ulong Hwnd;
+        internal ulong WindowPos;
+        internal ulong Limits;
+
+        internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
+        {
+            Win32k.Win32kHelper.FinishChangingSize(Emulator, this);
+            Value = 0;
+            return false;
         }
     }
 
@@ -1146,6 +1162,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     public enum WinWindowCreationStep
     {
+        SizeLimits,
         NonClientCreate,
         ClientSize,
         Create,

@@ -6227,13 +6227,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 case WinWindowCreationStep.Hook:
                     Win32kHelper.TakeHookedPlace(Creation, PointerSize);
-                    Creation.Step = WinWindowCreationStep.NonClientCreate;
+                    Creation.Step = WinWindowCreationStep.SizeLimits;
                     return PlaceNewWindow(Window, Creation);
 
                 case WinWindowCreationStep.LoadMenu:
                     Win32kMenu.FinishLoadClassMenu(Emulator, Window, Answer);
-                    Creation.Step = WinWindowCreationStep.NonClientCreate;
+                    Creation.Step = WinWindowCreationStep.SizeLimits;
                     return RunWindowCreation(Window, Creation);
+
+                case WinWindowCreationStep.SizeLimits:
+                    TakeNewSize(Window, Creation);
+                    break;
 
                 case WinWindowCreationStep.NonClientCreate:
                     // The parent does not know its new child yet, so its end left the child alone.
@@ -6263,6 +6267,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 switch (Creation.Step)
                 {
+                    case WinWindowCreationStep.SizeLimits:
+                        if (!Win32kHelper.HasSizeLimits(Window))
+                            break;
+
+                        // NT: xxxAdjustSize asks before the window has its rectangle.
+                        Creation.Place = new WindowPlace(Window.X, Window.Y, Window.Width, Window.Height);
+                        (Window.X, Window.Y, Window.Width, Window.Height) = (0, 0, 0, 0);
+                        MaterializeUserWindow(Window);
+                        if (Win32kHelper.SendMinMaxInfo(Emulator, Window, Win32kHelper.GetMaximizedPlace(Emulator, Window), out Creation.SizeLimits, Creation))
+                            return true;
+
+                        TakeNewSize(Window, Creation);
+                        break;
+
                     case WinWindowCreationStep.NonClientCreate:
                         Creation.HasLocalParent = Window.ParentHwnd != 0 && WinWindows.ContainsKey(Window.ParentHwnd);
                         if (Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_NCCREATE, Creation))
@@ -6336,6 +6354,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                             && NtUserShowWindow.Show(Emulator, Window, NtUserShowWindow.SW_SHOW, Creation.Hwnd);
                 }
             }
+        }
+
+        private void TakeNewSize(WinWindow Window, WinWindowCreation Creation)
+        {
+            int Width = (int)Math.Min(Creation.Place.Width, int.MaxValue);
+            int Height = (int)Math.Min(Creation.Place.Height, int.MaxValue);
+            if (Creation.SizeLimits != 0)
+                Win32kHelper.LimitSize(Emulator, Window, Creation.SizeLimits, ref Width, ref Height);
+
+            (Window.X, Window.Y, Window.Width, Window.Height) = (Creation.Place.X, Creation.Place.Y, (uint)Width, (uint)Height);
+            MaterializeUserWindow(Window);
         }
 
         public MemoryProtection ConvertWinProtectToInternal(ulong Protect)
