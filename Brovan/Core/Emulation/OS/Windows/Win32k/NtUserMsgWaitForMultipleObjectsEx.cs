@@ -10,11 +10,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint MWMO_ALERTABLE = 0x0002;
         private const uint MaximumWaitObjects = 64;
 
-        private static bool TryGetSatisfiedIndex(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State, bool WaitAll, uint WakeMask, out NTSTATUS WaitStatus)
+        private static bool TryGetSatisfiedIndex(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State, bool WaitAll, uint WakeMask, bool MessageReady,
+            out NTSTATUS WaitStatus)
         {
             WaitStatus = NTSTATUS.STATUS_SUCCESS;
-            bool MessageReady = Win32kHelper.HasQueuedInputEvent(Instance, WakeMask, Thread.ThreadId);
-
             if (WaitAll)
             {
                 using RankedLock.Scope SchedulerScope = Instance.SchedulerLock.EnterScope();
@@ -40,7 +39,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static NTSTATUS ContinueWait(BinaryEmulator Instance, EmulatedThread Thread, uint WakeMask)
         {
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
-            if (TryGetSatisfiedIndex(Instance, Thread, State, Thread.WaitAll, WakeMask, out NTSTATUS WaitStatus))
+            bool MessageReady = Win32kHelper.HasQueuedInputEvent(Instance, WakeMask, Thread.ThreadId);
+            if (TryGetSatisfiedIndex(Instance, Thread, State, Thread.WaitAll, WakeMask, MessageReady, out NTSTATUS WaitStatus))
             {
                 Instance.WinHelper.ClearWaitState(Thread);
                 return WaitStatus;
@@ -130,16 +130,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (SharedObjectClient.TryCollectFirst(Instance, Thread, State))
                 return NTSTATUS.STATUS_PENDING;
 
-            // win32k returns a ready message before the APC check, except WAITALL with handles.
-            bool MessageFirst = (!WaitAll || Count == 0) && Alertable && State.PendingUserApcs.Count > 0
-                && Win32kHelper.HasQueuedInputEvent(Instance, WakeMask, Thread.ThreadId);
-            if (!MessageFirst && Instance.WinHelper.TryEndWaitWithUserApc(Thread, Alertable))
+            // win32k returns a message that is ready at the call before it looks at an APC or at the objects, except WAITALL with handles.
+            bool MessageReady = Win32kHelper.HasQueuedInputEvent(Instance, WakeMask, Thread.ThreadId);
+            if (MessageReady && (!WaitAll || Count == 0))
+            {
+                State.ClearWaitObjects();
+                return (NTSTATUS)Count;
+            }
+
+            if (Instance.WinHelper.TryEndWaitWithUserApc(Thread, Alertable))
             {
                 State.ClearWaitObjects();
                 return NTSTATUS.STATUS_USER_APC;
             }
 
-            if (TryGetSatisfiedIndex(Instance, Thread, State, WaitAll, WakeMask, out NTSTATUS ImmediateStatus))
+            if (TryGetSatisfiedIndex(Instance, Thread, State, WaitAll, WakeMask, MessageReady, out NTSTATUS ImmediateStatus))
             {
                 State.ClearWaitObjects();
                 return ImmediateStatus;
