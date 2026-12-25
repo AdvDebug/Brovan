@@ -2921,10 +2921,10 @@ namespace Brovan.Core.Emulation.Guests
                     bool ConsoleApp = UsesDirectBlobStartup || Instance._binary.IsConsoleImage;
                     if (ConsoleApp)
                     {
-                        ulong Handle = WinHelper.ConsoleHandle.Handle;
-                        Instance._emulator.WriteMemory(ProcessParams + 0x10, Handle, 8);
-                        Instance._emulator.WriteMemory(ProcessParams + 0x18, new byte[] { 0x00, 0x00, 0x00, 0x00 });
+                        ulong Handle = WinHelper.ConsoleHandle?.Handle ?? unchecked((ulong)StartupParameters.DetachedConsole);
+                        Instance._emulator.WriteMemory(ProcessParams + StartupParameters.ConsoleHandleOffset, Handle, 8);
                     }
+                    Instance._emulator.WriteMemory(ProcessParams + StartupParameters.ConsoleFlags64, Startup?.ConsoleFlags ?? 0, 4);
 
                     if (ConsoleApp || WinHelper.InheritedStandardHandles)
                     {
@@ -2958,7 +2958,7 @@ namespace Brovan.Core.Emulation.Guests
                         WriteInlineString(StartupParameters.RuntimeData64, Startup.RuntimeData);
                         Instance._emulator.WriteMemory(ProcessParams + StartupParameters.Window64, Startup.Window);
                     }
-                    Instance._emulator.WriteMemory(ProcessParams + 0x408, 0u, 4);
+                    Instance._emulator.WriteMemory(ProcessParams + StartupParameters.ProcessGroupId64, Startup?.ProcessGroupId ?? 0, 4);
                     Instance._emulator.WriteMemory(ProcessParams + 0x40C, 4u, 4);
                     uint Used = (uint)(Cursor - ProcessParams);
                     uint Length = Used < (uint)HeaderSize ? (uint)HeaderSize : Used;
@@ -3110,7 +3110,9 @@ namespace Brovan.Core.Emulation.Guests
             WriteInlineUnicodeString(0x24, CurrentDir, ForcedMax: 1024);
             bool ConsoleApp = Instance._binary.IsConsoleImage;
             if (ConsoleApp)
-                Instance._emulator.WriteMemory(Params + 0x10, (uint)WinHelper.ConsoleHandle.Handle);
+                Instance._emulator.WriteMemory(Params + StartupParameters.ConsoleHandleOffset, (uint)(WinHelper.ConsoleHandle?.Handle ?? unchecked((ulong)StartupParameters.DetachedConsole)));
+            Instance._emulator.WriteMemory(Params + StartupParameters.ConsoleFlags32, Startup?.ConsoleFlags ?? 0);
+            Instance._emulator.WriteMemory(Params + StartupParameters.ProcessGroupId32, Startup?.ProcessGroupId ?? 0);
 
             if (ConsoleApp || WinHelper.InheritedStandardHandles)
             {

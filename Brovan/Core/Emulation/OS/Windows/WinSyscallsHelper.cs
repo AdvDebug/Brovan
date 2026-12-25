@@ -3076,7 +3076,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             return new WinHandle { Handle = Value, HandleType = Entry.Object.ObjectType, Permissions = Entry.Permissions };
         }
 
+        internal ulong InheritedConsole;
+
+        // Null in a process that starts without a console.
         public WinHandle ConsoleHandle;
+
+        // False when the start gave this process a console or none, and then its standard handles are the ones of the start.
+        private bool TryMakeConsole()
+        {
+            if (InheritedConsole != 0 && HandleManager.TryGetHandle(InheritedConsole, out HandleEntry Entry))
+            {
+                ConsoleHandle = new WinHandle { Handle = InheritedConsole, HandleType = Entry.Object.ObjectType, Permissions = Entry.Permissions };
+                return false;
+            }
+
+            if (InheritedStartup?.ConsoleHandle == StartupParameters.DetachedConsole)
+                return false;
+
+            ConsoleHandle = HandleManager.AddHandle(CreateConsoleObject(ConsoleObjectKind.Reference), NtCreateFile.ConsoleAccess);
+            return true;
+        }
+
         public readonly ConsoleState ConsoleState = new ConsoleState();
 
         public static WinFile CreateStandardHandleFile(HostStreamKind Stream)
@@ -4217,9 +4237,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             STD_OUT = InheritedStandardHandle(InheritedStd[1]);
             STD_ERR = InheritedStandardHandle(InheritedStd[2]);
 
+            bool MakesConsole = TryMakeConsole();
             if (Binary.IsConsoleImage)
             {
-                AddConsoleStandardHandles();
+                if (MakesConsole)
+                {
+                    AddConsoleStandardHandles();
+                }
+                else
+                {
+                    STD_IN ??= new WinHandle { Handle = InheritedStd[0] };
+                    STD_OUT ??= new WinHandle { Handle = InheritedStd[1] };
+                    STD_ERR ??= new WinHandle { Handle = InheritedStd[2] };
+                }
             }
             else if (!InheritedStandardHandles)
             {
@@ -4287,7 +4317,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     InitializeProcessTimes(Process, RandomGen.Next(60 * 1000, 2 * 60 * 60 * 1000), true);
             }
 
-            ConsoleHandle = HandleManager.AddHandle(CreateConsoleObject(ConsoleObjectKind.Reference), NtCreateFile.ConsoleAccess);
             RegManager.LoadBootHives();
             InitializeSyntheticRegistryDefaults();
 

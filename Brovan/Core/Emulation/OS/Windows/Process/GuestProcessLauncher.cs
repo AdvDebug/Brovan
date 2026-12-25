@@ -2,6 +2,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
+using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -28,8 +29,18 @@ namespace Brovan.Core.Emulation.OS.Windows
         SECTION_IMAGE_INFORMATION ImageInformation);
 
     // Each string is the content of a UNICODE_STRING. RuntimeData holds the bytes of the C runtime of the creator.
-    internal sealed record StartupParameters(byte[] DllPath, byte[] WindowTitle, byte[] ShellInfo, byte[] RuntimeData, byte[] Window)
+    internal sealed record StartupParameters(byte[] DllPath, byte[] WindowTitle, byte[] ShellInfo, byte[] RuntimeData, byte[] Window, long ConsoleHandle, uint ConsoleFlags,
+        uint ProcessGroupId)
     {
+        // DETACHED_PROCESS. The other values below zero ask for a new console.
+        internal const long DetachedConsole = -1;
+
+        internal const ulong ConsoleHandleOffset = 0x10;
+        internal const ulong ConsoleFlags64 = 0x18;
+        internal const ulong ProcessGroupId64 = 0x408;
+        internal const ulong ConsoleFlags32 = 0x14;
+        internal const ulong ProcessGroupId32 = 0x29C;
+
         // StartingX to ShowWindowFlags.
         internal const int WindowBytes = 36;
 
@@ -49,15 +60,21 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             bool Is64 = Instance.WinHelper.PointerSize == 8;
             byte[] Window = new byte[WindowBytes];
+            Span<byte> Console = stackalloc byte[12];
+            Span<byte> Group = stackalloc byte[4];
             Startup = null;
             if (!TryReadString(Instance, ProcessParameters + (Is64 ? DllPath64 : DllPath32), Is64, out byte[] DllPath)
                 || !TryReadString(Instance, ProcessParameters + (Is64 ? WindowTitle64 : WindowTitle32), Is64, out byte[] WindowTitle)
                 || !TryReadString(Instance, ProcessParameters + (Is64 ? ShellInfo64 : ShellInfo32), Is64, out byte[] ShellInfo)
                 || !TryReadString(Instance, ProcessParameters + (Is64 ? RuntimeData64 : RuntimeData32), Is64, out byte[] RuntimeData)
-                || !Instance.ReadMemory(ProcessParameters + (Is64 ? Window64 : Window32), Window))
+                || !Instance.ReadMemory(ProcessParameters + (Is64 ? Window64 : Window32), Window)
+                || !Instance.ReadMemory(ProcessParameters + ConsoleHandleOffset, Console)
+                || !Instance.ReadMemory(ProcessParameters + (Is64 ? ProcessGroupId64 : ProcessGroupId32), Group))
                 return false;
 
-            Startup = new StartupParameters(DllPath, WindowTitle, ShellInfo, RuntimeData, Window);
+            long ConsoleHandle = Is64 ? BinaryPrimitives.ReadInt64LittleEndian(Console) : BinaryPrimitives.ReadInt32LittleEndian(Console);
+            uint ConsoleFlags = BinaryPrimitives.ReadUInt32LittleEndian(Console.Slice((int)((Is64 ? ConsoleFlags64 : ConsoleFlags32) - ConsoleHandleOffset)));
+            Startup = new StartupParameters(DllPath, WindowTitle, ShellInfo, RuntimeData, Window, ConsoleHandle, ConsoleFlags, BinaryPrimitives.ReadUInt32LittleEndian(Group));
             return true;
         }
 
@@ -89,6 +106,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteString(Writer, Startup.ShellInfo);
             WriteString(Writer, Startup.RuntimeData);
             Writer.Write(Startup.Window);
+            Writer.Write(Startup.ConsoleHandle);
+            Writer.Write(Startup.ConsoleFlags);
+            Writer.Write(Startup.ProcessGroupId);
         }
 
         private static void WriteString(BinaryWriter Writer, byte[] Data)
@@ -100,7 +120,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static StartupParameters Read(BinaryReader Reader)
         {
             return Reader.ReadBoolean()
-                ? new StartupParameters(ReadString(Reader), ReadString(Reader), ReadString(Reader), ReadString(Reader), ReadExactly(Reader, WindowBytes))
+                ? new StartupParameters(ReadString(Reader), ReadString(Reader), ReadString(Reader), ReadString(Reader), ReadExactly(Reader, WindowBytes), Reader.ReadInt64(),
+                    Reader.ReadUInt32(), Reader.ReadUInt32())
                 : null;
         }
 
@@ -117,7 +138,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 18;
+        private const uint Version = 19;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -306,10 +327,28 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return null;
             }
 
+            WriteConsole(Instance, Writer, ImageSubsystem == (uint)Subsystem.WindowsCui ? Startup.ConsoleHandle : 0, Holds);
             Buffer.Position = CountPosition;
             Writer.Write(Count);
             Refusal = NTSTATUS.STATUS_SUCCESS;
             return Buffer.ToArray();
+        }
+
+        // NT duplicates the console of the creator, whatever the launch inherits, and starts the process also when that fails.
+        private static void WriteConsole(BinaryEmulator Instance, BinaryWriter Writer, long Console, LaunchHolds Holds)
+        {
+            long Start = Writer.BaseStream.Position;
+            Writer.Write(true);
+            if ((int)Console > 0 && Instance.WinHelper.HandleManager.TryGetHandle((ulong)Console, out HandleEntry Entry) && Entry.Object is WinFile
+                && HandleTransfer.TryWrite(Instance, Writer, (ulong)Console, Entry, out _))
+            {
+                Holds.Handles.Add(Instance.WinHelper.Hold(Entry.Object, Entry.Permissions));
+                return;
+            }
+
+            Writer.BaseStream.SetLength(Start);
+            Writer.BaseStream.Position = Start;
+            Writer.Write(false);
         }
 
         private static void WriteSharedUncarried(BinaryEmulator Instance, BinaryWriter Writer, ulong Handle, HandleEntry Entry, bool Inherited, SharedPublication Publication)
@@ -425,6 +464,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             WriteRecordHeader(Writer, new ulong[3], null, null, Identity, WinSysHelper.InitialHardErrorMode, StartSuspended, ParentProcessId, default, Service != null,
                 Service);
             Writer.Write(0);
+            Writer.Write(false);
             return Buffer.ToArray();
         }
 
@@ -656,24 +696,21 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Count < 0 || Count > MaxEntries)
                     return Arrived;
 
-                for (int i = 0; i < Count; i++)
-                {
-                    if (HandleTransfer.TryApply(Emulator, Helper, Reader, HandleTransfer.Placement.AtRecordValue, out _) == HandleTransfer.ApplyResult.Damaged)
-                        break;
-                }
+                bool Whole = true;
+                for (int i = 0; i < Count && Whole; i++)
+                    Whole = HandleTransfer.TryApply(Emulator, Helper, Reader, HandleTransfer.Placement.AtRecordValue, out _) != HandleTransfer.ApplyResult.Damaged;
+
+                // Behind the inherited handles, which keep their values.
+                if (Whole && Reader.ReadBoolean()
+                    && HandleTransfer.TryApply(Emulator, Helper, Reader, HandleTransfer.Placement.NewValue, out ulong Console) == HandleTransfer.ApplyResult.Applied)
+                    Helper.InheritedConsole = Console;
             }
             catch (Exception Error) when (Error is EndOfStreamException || Error is IOException || Error is FormatException || Error is ArgumentException)
             {
                 Utils.LogError($"[ProcessInheritance] The inherited handle record is damaged: {Error.Message}");
             }
 
-            for (int i = 0; i < 3; i++)
-            {
-                if (Std[i] != 0 && Helper.HandleManager.GetObjectByHandle(Std[i]) != null)
-                    Arrived[i] = Std[i];
-            }
-
-            return Arrived;
+            return Std;
         }
 
     }
