@@ -101,8 +101,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             WinToken Caller = NtQueryInformationToken.EffectiveToken(Instance);
-            if (Scope is KeyScope.Logon or KeyScope.System && Caller.Type == TokenType.Impersonation
-                && Caller.ImpersonationLevel <= SecurityImpersonationLevel.SecurityIdentification)
+            if (Scope is KeyScope.Logon or KeyScope.System && !HasLogonKey(Caller))
                 return NTSTATUS.STATUS_BAD_IMPERSONATION_LEVEL;
 
             ulong Logon = NtQueryInformationToken.AuthenticationIdOf(Caller);
@@ -114,11 +113,26 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             Memory.Slice((int)Math.Min(Data.InputLength, Size)).Clear();
+            ChangeBytes(Instance, Scope, Logon, Memory, Encrypt);
+            Data.Information = Size;
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal static bool HasLogonKey(WinToken Caller) =>
+            Caller.Type != TokenType.Impersonation || Caller.ImpersonationLevel > SecurityImpersonationLevel.SecurityIdentification;
+
+        internal static void ChangeForLogon(BinaryEmulator Instance, WinToken Caller, Span<byte> Memory, bool Encrypt) =>
+            ChangeBytes(Instance, KeyScope.Logon, NtQueryInformationToken.AuthenticationIdOf(Caller), Memory, Encrypt);
+
+        // Memory is a multiple of 8 bytes. NT takes AES for a multiple of 16.
+        private static void ChangeBytes(BinaryEmulator Instance, KeyScope Scope, ulong Logon, Span<byte> Memory, bool Encrypt)
+        {
+            bool Wide = Memory.Length % 16 == 0;
             Span<byte> Key = stackalloc byte[SHA256.HashSizeInBytes];
             DeriveKey(Instance, Scope, Logon, Key);
-            using SymmetricAlgorithm Cipher = Size % 16 == 0 ? Aes.Create() : TripleDES.Create();
+            using SymmetricAlgorithm Cipher = Wide ? Aes.Create() : TripleDES.Create();
             int BlockBytes = Cipher.BlockSize / 8;
-            Cipher.Key = Key.Slice(0, Size % 16 == 0 ? 16 : 24).ToArray();
+            Cipher.Key = Key.Slice(0, Wide ? 16 : 24).ToArray();
             ReadOnlySpan<byte> Vector = BootSecret.Value.AsSpan(KeySecretBytes, BlockBytes);
             if (Encrypt)
                 Cipher.EncryptCbc(Memory, Vector, Memory, PaddingMode.None);
@@ -126,8 +140,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Cipher.DecryptCbc(Memory, Vector, Memory, PaddingMode.None);
 
             CryptographicOperations.ZeroMemory(Key);
-            Data.Information = Size;
-            return NTSTATUS.STATUS_SUCCESS;
         }
 
         // The process id stays in use while the process lives, and the creation time tells it from an earlier one.

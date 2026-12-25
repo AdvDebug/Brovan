@@ -4362,6 +4362,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 "\\RPC Control\\keysvc",
                 "\\RPC Control\\lsapolicylookup",
                 RPC.Ports.LsaSspiPortHandler.PortName,
+                RPC.Ports.ProtectedStoragePortHandler.PortName,
             })
             {
                 WinPorts.Add(new WinPort

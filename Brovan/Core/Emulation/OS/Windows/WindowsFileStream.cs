@@ -679,9 +679,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         public void CopyFrom(WindowsFileStream Source, bool Replace)
         {
             string SourcePath = Source.GetReadableFilePath();
-            EnsureWriteParentExists();
+            PlaceStoreFile(GuestPath, WriteHostPath, Replace, Staged => File.Copy(SourcePath, Staged));
+        }
+
+        internal static void PlaceStoreFile(string GuestPath, string HostPath, bool Replace, Action<string> Write)
+        {
+            EnsureParentExists(HostPath);
             HostFileChanging?.Invoke(GuestPath);
-            GeneralHelper.IO.PlaceHostFile(WriteHostPath, Replace, Staged => File.Copy(SourcePath, Staged));
+            GeneralHelper.IO.PlaceHostFile(HostPath, Replace, Write);
             DropStoreProbes();
         }
 
@@ -1344,11 +1349,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             DropStoreProbes();
         }
 
-        private void EnsureWriteParentExists()
+        private void EnsureWriteParentExists() => EnsureParentExists(WriteHostPath);
+
+        private static void EnsureParentExists(string HostPath)
         {
-            string Parent = Path.GetDirectoryName(WriteHostPath);
+            string Parent = Path.GetDirectoryName(HostPath);
             if (string.IsNullOrEmpty(Parent))
-                throw new DirectoryNotFoundException(WriteHostPath);
+                throw new DirectoryNotFoundException(HostPath);
 
             Directory.CreateDirectory(Parent);
         }

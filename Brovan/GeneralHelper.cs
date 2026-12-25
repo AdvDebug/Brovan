@@ -5294,7 +5294,7 @@ namespace Brovan
                 return false;
             }
 
-            private static bool IsUnderRoot(string Normalized, string Root)
+            internal static bool IsUnderRoot(string Normalized, string Root)
             {
                 if (string.IsNullOrWhiteSpace(Root))
                     return false;

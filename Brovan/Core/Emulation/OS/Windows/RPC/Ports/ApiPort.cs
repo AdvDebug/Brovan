@@ -253,6 +253,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     if (LsaSspiPortHandler.TryHandle(Port?.Name, Message.ProcNumber, Message.StubData, Instance, out byte[] SspiReply))
                         return LrpcPacket.BuildResponse(Message, SspiReply);
 
+                    if (ProtectedStoragePortHandler.TryHandle(Port?.Name, Message, Instance, out byte[] ProtectedReply))
+                        return ProtectedReply;
+
                     if ((Instance.Settings.Flags & LogFlags.General) != 0)
                         Instance.TriggerEventMessage($"[!] No server for proc {Message.ProcNumber} on \"{Port?.Name}\"; faulting.", LogFlags.General);
 
