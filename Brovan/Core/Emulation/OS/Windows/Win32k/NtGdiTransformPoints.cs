@@ -33,9 +33,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // NT allows the input and output arrays to overlap.
             using CallBuffer Points = new CallBuffer(Count * PointSize);
             bool Done = false;
-            if (Instance.ReadMemory(SourcePtr, Points.Span))
+            DcTransform Transform = Win32kHelper.GetDcTransform(Instance, Hdc);
+            if ((Mode != DeviceToWorld || Transform.HasInverse) && Instance.ReadMemory(SourcePtr, Points.Span))
             {
-                Transform(Instance, Hdc, Mode, Points.Span);
+                Convert(Transform, Mode, Points.Span);
                 Done = Instance.WriteMemory(DestinationPtr, Points.Span);
             }
 
@@ -43,28 +44,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return NTSTATUS.STATUS_SUCCESS;
         }
 
-        private static void Transform(BinaryEmulator Instance, ulong Hdc, int Mode, Span<byte> Data)
+        private static void Convert(in DcTransform Transform, int Mode, Span<byte> Data)
         {
-            Instance.WinHelper.ReadDcPageOrigin(Hdc, out int PageX, out int PageY);
-            Win32kHelper.GetWorldFix(Instance, Hdc, out int FixX, out int FixY);
-
-            int AddX = Mode == DeviceToWorld ? -PageX + ((8 - FixX) >> 4) : PageX + Win32kHelper.FixToPixel(FixX);
-            int AddY = Mode == DeviceToWorld ? -PageY + ((8 - FixY) >> 4) : PageY + Win32kHelper.FixToPixel(FixY);
             for (int Offset = 0; Offset < Data.Length; Offset += PointSize)
             {
                 Span<byte> Point = Data.Slice(Offset, PointSize);
                 int X = BinaryPrimitives.ReadInt32LittleEndian(Point);
                 int Y = BinaryPrimitives.ReadInt32LittleEndian(Point.Slice(4));
-                if (Mode == WorldToDeviceFix)
+                (X, Y) = Mode switch
                 {
-                    X = unchecked(((X + PageX) << 4) + FixX);
-                    Y = unchecked(((Y + PageY) << 4) + FixY);
-                }
-                else
-                {
-                    X = unchecked(X + AddX);
-                    Y = unchecked(Y + AddY);
-                }
+                    DeviceToWorld => Transform.ToLogical(X, Y),
+                    WorldToDeviceFix => Transform.ToFix(X, Y),
+                    _ => Transform.ToDevice(X, Y),
+                };
 
                 BinaryPrimitives.WriteInt32LittleEndian(Point, X);
                 BinaryPrimitives.WriteInt32LittleEndian(Point.Slice(4), Y);

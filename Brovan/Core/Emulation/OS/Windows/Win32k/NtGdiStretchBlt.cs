@@ -24,6 +24,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int SourceHeight = unchecked((int)Instance.WinHelper.GetArg(9));
             uint Rop = (uint)Instance.WinHelper.GetArg(10) & ~RopFlags;
 
+            if (Win32kHelper.HasScale(Instance, DestDc) || Win32kHelper.HasScale(Instance, SourceDc))
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+
             // NT hands a stretch between equal sizes to BitBlt, which orders the edges of a negative extent.
             if (Width == SourceWidth && Height == SourceHeight)
             {

@@ -297,6 +297,9 @@ namespace Brovan.Core.Settings
         // NT memory reports count in 4 KiB pages.
         public static uint GuestPhysicalPages { get; private set; }
 
+        // Fonts at the scale of a DC. A host process can have 10000 GDI objects.
+        public static int FontRealizations { get; private set; }
+
         static MemoryBudget() => Resolve();
 
         // These are read on syscall paths, so the ladder is walked once per profile change rather than
@@ -316,6 +319,7 @@ namespace Brovan.Core.Settings
             DirectoryChangeBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 64));
             SharedBufferBytes = (int)Kilobytes(Pick(Off: 256, Minimal: 192, Medium: 128, High: 64, Aggressive: 32));
             SharedBufferTrimAfter = (int)Pick(Off: 256, Minimal: 192, Medium: 128, High: 64, Aggressive: 32);
+            FontRealizations = (int)Pick(Off: 256, Minimal: 192, Medium: 128, High: 64, Aggressive: 32);
             RegistryPathCacheEntries = (int)Pick(Off: 8192, Minimal: 6144, Medium: 4096, High: 2048, Aggressive: 1024);
             HostDirectoryIndexNames = (int)Pick(Off: 32768, Minimal: 24576, Medium: 16384, High: 8192, Aggressive: 4096);
             SandboxPathCacheEntries = (int)Pick(Off: 32768, Minimal: 24576, Medium: 16384, High: 8192, Aggressive: 4096);

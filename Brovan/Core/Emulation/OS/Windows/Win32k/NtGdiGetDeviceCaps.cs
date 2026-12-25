@@ -3,10 +3,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     internal class NtGdiGetDeviceCaps : IWinSyscall
     {
-        private const int HORZSIZE = 4;
-        private const int VERTSIZE = 6;
-        private const int HORZRES = 8;
-        private const int VERTRES = 10;
+        internal const int HORZSIZE = 4;
+        internal const int VERTSIZE = 6;
+        internal const int HORZRES = 8;
+        internal const int VERTRES = 10;
         private const int LOGPIXELSX = 88;
         private const int LOGPIXELSY = 90;
         private const int DESKTOPVERTRES = 117;

@@ -60,8 +60,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Hwnd = Instance.WinHelper.GetHwndFromDc(Hdc);
             if (Hwnd == 0)
             {
-                Win32kHelper.TryRenderTextToDcBitmap(Instance, Hdc, Text, Dx, X, Y, Options, Align, Rect, TextColor, BackColor, Opaque);
-                Instance.SetRawSyscallReturn(1);
+                bool Drawn = Win32kHelper.TryRenderTextToDcBitmap(Instance, Hdc, Text, Dx, X, Y, Options, Align, Rect, TextColor, BackColor, Opaque);
+                Instance.SetRawSyscallReturn(Drawn ? 1UL : 0UL);
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
@@ -78,8 +78,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Bounds = new GdiClipRect { Right = ClientWidth, Bottom = ClientHeight };
             }
 
-            Win32kHelper.EnqueueWindowText(Instance, Hwnd, Hdc, Text, Dx, X, Y, Options, Align, Bounds, TextColor, BackColor, Opaque);
-            Instance.SetRawSyscallReturn(1);
+            bool Queued = Win32kHelper.EnqueueWindowText(Instance, Hwnd, Hdc, Text, Dx, X, Y, Options, Align, Bounds, TextColor, BackColor, Opaque);
+            Instance.SetRawSyscallReturn(Queued ? 1UL : 0UL);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

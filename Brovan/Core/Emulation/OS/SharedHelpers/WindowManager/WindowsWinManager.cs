@@ -843,17 +843,26 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (saved == 0)
                 return false;
 
-            if (font != IntPtr.Zero)
-                SelectObject(hdc, font);
-
             SetTextColor(hdc, unchecked((int)(textColor & 0x00FFFFFF)));
             SetBkColor(hdc, unchecked((int)(backColor & 0x00FFFFFF)));
+
+            // The rectangle is in pixels, so it is done with before the mapping.
+            if (layout.Mapping is DcMapping mapping)
+            {
+                if ((options & ITextMetricsSupport.EtoOpaque) != 0)
+                    ExtTextOutW(hdc, 0, 0, ITextMetricsSupport.EtoOpaque, ref rect, string.Empty, 0, IntPtr.Zero);
+                if ((options & ITextMetricsSupport.EtoClipped) != 0)
+                    IntersectClipRect(hdc, rect.Left, rect.Top, rect.Right, rect.Bottom);
+
+                options &= ~(ITextMetricsSupport.EtoOpaque | ITextMetricsSupport.EtoClipped);
+                ApplyMapping(hdc, mapping, layout.ShiftX, layout.ShiftY);
+            }
+
+            bool drawn = font == IntPtr.Zero || SelectObject(hdc, UnscaledFont(font)) != IntPtr.Zero;
             SetBkMode(hdc, opaque ? OPAQUE : TRANSPARENT);
             SetTextAlign(hdc, layout.Align);
-
-            bool drawn;
             fixed (int* advances = layout.Dx)
-                drawn = ExtTextOutW(hdc, x, y, options, ref rect, text, (uint)text.Length, (IntPtr)advances);
+                drawn = drawn && ExtTextOutW(hdc, x, y, options, ref rect, text, (uint)text.Length, (IntPtr)advances);
 
             RestoreDC(hdc, saved);
             return drawn;
@@ -1082,8 +1091,61 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public void DeleteFont(IntPtr font)
         {
-            if (font != IntPtr.Zero)
-                DeleteObject(font);
+            if (font == IntPtr.Zero)
+                return;
+
+            lock (MetricsLock)
+            {
+                if (ScaledFonts.Remove(font))
+                    return;
+            }
+
+            DeleteObject(font);
+        }
+
+        // A scaled font is a number of its own that shares the HFONT, because GDI takes the scale from the DC. An HFONT has 32 bits.
+        private const long FirstScaledFont = 1L << 40;
+        private static readonly Dictionary<IntPtr, (IntPtr Font, DcMapping Mapping)> ScaledFonts = new();
+        private static long _nextScaledFont = FirstScaledFont;
+
+        public IntPtr CreateScaledFont(IntPtr font, in DcMapping mapping)
+        {
+            lock (MetricsLock)
+            {
+                IntPtr scaled = (IntPtr)_nextScaledFont++;
+                ScaledFonts[scaled] = (font, mapping);
+                return scaled;
+            }
+        }
+
+        private static IntPtr UnscaledFont(IntPtr font)
+        {
+            if ((long)font < FirstScaledFont)
+                return font;
+
+            lock (MetricsLock)
+                return ScaledFonts.TryGetValue(font, out (IntPtr Font, DcMapping Mapping) scaled) ? scaled.Font : IntPtr.Zero;
+        }
+
+        private static void ApplyMapping(IntPtr hdc, in DcMapping mapping, int shiftX, int shiftY)
+        {
+            if (mapping.Advanced)
+                SetGraphicsMode(hdc, GM_ADVANCED);
+
+            if (mapping.WindowCx != 1 || mapping.WindowCy != 1 || mapping.ViewportCx != 1 || mapping.ViewportCy != 1)
+            {
+                SetMapMode(hdc, MM_ANISOTROPIC);
+                SetWindowExtEx(hdc, mapping.WindowCx, mapping.WindowCy, IntPtr.Zero);
+                SetViewportExtEx(hdc, mapping.ViewportCx, mapping.ViewportCy, IntPtr.Zero);
+            }
+
+            SetWindowOrgEx(hdc, mapping.WindowX, mapping.WindowY, IntPtr.Zero);
+            SetViewportOrgEx(hdc, unchecked(mapping.ViewportX + shiftX), unchecked(mapping.ViewportY + shiftY), IntPtr.Zero);
+            if (mapping.Advanced)
+            {
+                WorldTransform world = mapping.World;
+                SetWorldTransform(hdc, ref world);
+            }
         }
 
         public IReadOnlyList<FontFamilyData> EnumerateFontFamilies(string faceName, byte charSet)
@@ -1378,11 +1440,22 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         {
             public readonly IntPtr Dc;
             private readonly IntPtr _previous;
+            private readonly int _saved;
 
             public MetricsFont(IntPtr font)
             {
                 Monitor.Enter(MetricsLock);
                 Dc = EnsureMetricsDc();
+                if ((long)font >= FirstScaledFont && Dc != IntPtr.Zero)
+                {
+                    _saved = SaveDC(Dc);
+                    if (ScaledFonts.TryGetValue(font, out (IntPtr Font, DcMapping Mapping) scaled) && _saved != 0)
+                    {
+                        ApplyMapping(Dc, scaled.Mapping, 0, 0);
+                        font = scaled.Font;
+                    }
+                }
+
                 _previous = Dc != IntPtr.Zero && font != IntPtr.Zero ? SelectObject(Dc, font) : IntPtr.Zero;
 
                 // A font that does not select would answer for the one already in the DC.
@@ -1394,6 +1467,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 if (_previous != IntPtr.Zero)
                     SelectObject(Dc, _previous);
+
+                if (_saved != 0)
+                    RestoreDC(EnsureMetricsDc(), _saved);
 
                 Monitor.Exit(MetricsLock);
             }
@@ -3265,6 +3341,33 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         [DllImport("gdi32.dll")]
         private static extern uint SetTextAlign(IntPtr hdc, uint align);
+
+        private const int GM_ADVANCED = 2;
+        private const int MM_ANISOTROPIC = 8;
+
+        [DllImport("gdi32.dll")]
+        private static extern int SetGraphicsMode(IntPtr hdc, int mode);
+
+        [DllImport("gdi32.dll")]
+        private static extern int SetMapMode(IntPtr hdc, int mode);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool SetWindowExtEx(IntPtr hdc, int cx, int cy, IntPtr previous);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool SetViewportExtEx(IntPtr hdc, int cx, int cy, IntPtr previous);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool SetWindowOrgEx(IntPtr hdc, int x, int y, IntPtr previous);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool SetViewportOrgEx(IntPtr hdc, int x, int y, IntPtr previous);
+
+        [DllImport("gdi32.dll")]
+        private static extern int IntersectClipRect(IntPtr hdc, int left, int top, int right, int bottom);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool SetWorldTransform(IntPtr hdc, ref WorldTransform transform);
 
         [DllImport("gdi32.dll")]
         private static extern int SaveDC(IntPtr hdc);

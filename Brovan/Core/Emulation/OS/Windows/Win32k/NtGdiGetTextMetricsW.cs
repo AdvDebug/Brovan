@@ -19,7 +19,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            if (!Instance.WinHelper.GetTextMetrics(Win32kHelper.ResolveDcFont(Instance, Hdc), out TextMetricsData Metrics))
+            IntPtr Font = Win32kHelper.ResolveDcFont(Instance, Hdc);
+            if (Font == Win32kHelper.UnrealizableFont)
+            {
+                Instance.SetRawSyscallReturn(0);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            if (!Instance.WinHelper.GetTextMetrics(Font, out TextMetricsData Metrics))
                 Metrics = Win32kHelper.DefaultTextMetrics;
 
             int Size = BufferSize >= Win32kHelper.TextMetricInternalSize ? Win32kHelper.TextMetricInternalSize : Win32kHelper.TextMetricWSize;

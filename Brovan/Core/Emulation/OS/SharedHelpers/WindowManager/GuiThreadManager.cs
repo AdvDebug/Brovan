@@ -1040,6 +1040,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return support == null ? IntPtr.Zero : support.CreateFont(description);
         }
 
+        public IntPtr CreateScaledFont(IntPtr font, in DcMapping mapping)
+        {
+            if (_disposed || !WaitForInitialization())
+                return IntPtr.Zero;
+
+            ITextMetricsSupport support = _textMetrics;
+            return support == null ? IntPtr.Zero : support.CreateScaledFont(font, mapping);
+        }
+
         public IReadOnlyList<FontFamilyData> EnumerateFontFamilies(string faceName, byte charSet)
         {
             if (_disposed || !WaitForInitialization())

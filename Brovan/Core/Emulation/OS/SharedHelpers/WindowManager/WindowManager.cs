@@ -1046,6 +1046,31 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         int Escapement = 0,
         int Orientation = 0);
 
+    // x' = x * M11 + y * M21 + Dx and y' = x * M12 + y * M22 + Dy, as in an XFORM.
+    public readonly record struct WorldTransform(float M11, float M12, float M21, float M22, float Dx, float Dy)
+    {
+        public static WorldTransform Identity => new WorldTransform(1, 0, 0, 1, 0, 0);
+
+        public bool IsShift => M11 == 1 && M12 == 0 && M21 == 0 && M22 == 1;
+
+        // This one first and then the next.
+        public WorldTransform Then(in WorldTransform Next) => new WorldTransform(
+            M11 * Next.M11 + M12 * Next.M21,
+            M11 * Next.M12 + M12 * Next.M22,
+            M21 * Next.M11 + M22 * Next.M21,
+            M21 * Next.M12 + M22 * Next.M22,
+            Dx * Next.M11 + Dy * Next.M21 + Next.Dx,
+            Dx * Next.M12 + Dy * Next.M22 + Next.Dy);
+    }
+
+    // The numbers of a DC from which GDI makes its transform.
+    public readonly record struct DcMapping(bool Advanced, int WindowX, int WindowY, int WindowCx, int WindowCy,
+        int ViewportX, int ViewportY, int ViewportCx, int ViewportCy, WorldTransform World)
+    {
+        // What decides how a font looks.
+        public DcMapping Linear => new DcMapping(Advanced, 0, 0, WindowCx, WindowCy, 0, 0, ViewportCx, ViewportCy, World with { Dx = 0, Dy = 0 });
+    }
+
     // What the string and its position do not say. Plain text has none.
     public sealed class TextLayout
     {
@@ -1055,8 +1080,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         // The TA_* bits of the position.
         public uint Align;
 
-        // All that the text can touch, in the coordinates of the position.
+        // All that the text can touch, in pixels.
         public GdiClipRect Box;
+
+        // The pixels that a turned rectangle leaves of the text. Null without one.
+        public GdiClipRect[] CutTo;
+
+        // With a mapping the position is logical and the shift moves its device pixels. Without one the position is a pixel.
+        public DcMapping? Mapping;
+        public int ShiftX;
+        public int ShiftY;
     }
 
     public sealed class FontFamilyData
@@ -1199,6 +1232,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         IntPtr CreateFont(in FontDescription description);
 
         void DeleteFont(IntPtr font);
+
+        // A font that measures and draws as this one does in a DC with the mapping. Zero without realized font facts.
+        IntPtr CreateScaledFont(IntPtr font, in DcMapping mapping) => IntPtr.Zero;
 
         // No face name asks for every face, a face name for that family's styles.
         IReadOnlyList<FontFamilyData> EnumerateFontFamilies(string faceName, byte charSet);

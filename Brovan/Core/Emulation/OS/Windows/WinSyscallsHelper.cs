@@ -6995,10 +6995,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal const int DcAttrMapModeOffset = 0x68;
         private const int DcAttrGraphicsModeOffset = 0xD0;
-        private const uint GraphicsModeCompatible = 1;
+        private const int GraphicsModeCompatible = 1;
         internal const int DcAttrBreakExtraOffset = 0x11C;
         internal const int DcAttrBreakCountOffset = 0x120;
-        private const uint MapModeText = 1;
+        internal const uint MapModeText = 1;
+        internal const uint MapModeIsotropic = 7;
+        internal const uint MapModeAnisotropic = 8;
         private const int DcAttrFlagsOffset = 0x00;
         private const uint DcAttrDibSectionSelected = 0x1;
         private const int DcAttrDirtyOffset = 0x98;
@@ -7176,12 +7178,78 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Device position of logical 0,0.
         public void ReadDcOrigin(ulong Hdc, out int X, out int Y)
         {
-            if (!ReadDcPageOrigin(Hdc, out X, out Y))
+            DcTransform Transform = Win32kHelper.GetDcTransform(Emulator, Hdc);
+            X = Transform.OriginX;
+            Y = Transform.OriginY;
+        }
+
+        internal bool TryReadDcMapping(ulong Hdc, uint MapMode, in WorldTransform World, out DcMapping Mapping)
+        {
+            Mapping = default;
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            Span<byte> Attributes = stackalloc byte[DcAttrViewportExtYOffset + 4 - DcAttrGraphicsModeOffset];
+            if (DcAttr == 0 || !Emulator.ReadMemory(DcAttr + DcAttrGraphicsModeOffset, Attributes))
+                return false;
+
+            static int Field(ReadOnlySpan<byte> From, int Offset) => BinaryPrimitives.ReadInt32LittleEndian(From.Slice(Offset - DcAttrGraphicsModeOffset));
+            int WindowCx = MapMode == MapModeText ? 1 : Field(Attributes, DcAttrWindowExtXOffset);
+            int WindowCy = MapMode == MapModeText ? 1 : Field(Attributes, DcAttrWindowExtYOffset);
+            int ViewportCx = MapMode == MapModeText ? 1 : Field(Attributes, DcAttrViewportExtXOffset);
+            int ViewportCy = MapMode == MapModeText ? 1 : Field(Attributes, DcAttrViewportExtYOffset);
+            if (MapMode == MapModeIsotropic && MakeIsotropic(WindowCx, WindowCy, ref ViewportCx, ref ViewportCy))
+            {
+                Emulator._emulator.WriteMemory(DcAttr + DcAttrViewportExtXOffset, (uint)ViewportCx, 4);
+                Emulator._emulator.WriteMemory(DcAttr + DcAttrViewportExtYOffset, (uint)ViewportCy, 4);
+            }
+
+            Mapping = new DcMapping(Field(Attributes, DcAttrGraphicsModeOffset) != GraphicsModeCompatible, Field(Attributes, DcAttrWindowOrgXOffset),
+                Field(Attributes, DcAttrWindowOrgYOffset), WindowCx, WindowCy, Field(Attributes, DcAttrViewportOrgXOffset),
+                Field(Attributes, DcAttrViewportOrgYOffset), ViewportCx, ViewportCy, World);
+            return true;
+        }
+
+        // NT: DC::vMakeIso takes the smaller of the two scales for both axes.
+        private static bool MakeIsotropic(int WindowCx, int WindowCy, ref int ViewportCx, ref int ViewportCy)
+        {
+            if (WindowCx == 0 || WindowCy == 0)
+                return false;
+
+            long Across = Math.Abs((long)ViewportCx * WindowCy);
+            long Down = Math.Abs((long)ViewportCy * WindowCx);
+            if (Across == Down)
+                return false;
+
+            if (Across > Down)
+                ViewportCx = Shrink(WindowCx, ViewportCy, WindowCy, ViewportCx);
+            else
+                ViewportCy = Shrink(WindowCy, ViewportCx, WindowCx, ViewportCy);
+            return true;
+
+            static int Shrink(long Window, long OtherViewport, long OtherWindow, int Sign)
+            {
+                long Extent = (Math.Abs(Window * OtherViewport) + Math.Abs(OtherWindow) / 2) / Math.Abs(OtherWindow);
+                Extent = Math.Clamp(Extent, 1, int.MaxValue);
+                return (int)(Sign < 0 ? -Extent : Extent);
+            }
+        }
+
+        internal void SetDcMapMode(ulong Hdc, uint Mode, int WindowCx, int WindowCy, int ViewportCx, int ViewportCy, uint SetFlags, uint ClearFlags)
+        {
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            if (DcAttr == 0)
                 return;
 
-            Win32kHelper.GetWorldFix(Emulator, Hdc, out int FixX, out int FixY);
-            X = unchecked(X + Win32kHelper.FixToPixel(FixX));
-            Y = unchecked(Y + Win32kHelper.FixToPixel(FixY));
+            Emulator._emulator.WriteMemory(DcAttr + DcAttrMapModeOffset, Mode, 4);
+            if (Mode != MapModeAnisotropic)
+            {
+                Emulator._emulator.WriteMemory(DcAttr + DcAttrWindowExtXOffset, (uint)WindowCx, 4);
+                Emulator._emulator.WriteMemory(DcAttr + DcAttrWindowExtYOffset, (uint)WindowCy, 4);
+                Emulator._emulator.WriteMemory(DcAttr + DcAttrViewportExtXOffset, (uint)ViewportCx, 4);
+                Emulator._emulator.WriteMemory(DcAttr + DcAttrViewportExtYOffset, (uint)ViewportCy, 4);
+            }
+
+            uint Flags = Emulator.ReadMemoryUInt(DcAttr + DcAttrXformFlagsOffset);
+            Emulator._emulator.WriteMemory(DcAttr + DcAttrXformFlagsOffset, (Flags & ~ClearFlags) | SetFlags, 4);
         }
 
         public bool ReadDcPageOrigin(ulong Hdc, out int X, out int Y)
@@ -7888,10 +7956,18 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             GetDcDrawTarget(Hwnd, Hdc, out int SurfaceX, out int SurfaceY, out ulong Root, out GdiClipRect[] Clip);
-            if (Layout != null)
-                Layout.Box = Win32kHelper.ShiftRect(Layout.Box, SurfaceX, SurfaceY);
+            if (Layout == null)
+            {
+                x += SurfaceX;
+                y += SurfaceY;
+            }
+            else
+            {
+                Win32kHelper.MoveLayout(Layout, ref x, ref y, SurfaceX, SurfaceY);
+                Clip = Win32kHelper.CutClip(Clip, Layout.CutTo);
+            }
 
-            guiManager.EnqueueTextRender(Root, Font, text, x + SurfaceX, y + SurfaceY,
+            guiManager.EnqueueTextRender(Root, Font, text, x, y,
                 rectLeft + SurfaceX, rectTop + SurfaceY, rectRight + SurfaceX, rectBottom + SurfaceY, options, TextColor, BackColor, Opaque, Clip, Layout);
         }
 
@@ -8429,10 +8505,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             return DesktopDisplay is GuiThreadManager guiManager ? guiManager.CreateFont(Description) : IntPtr.Zero;
         }
 
+        public IntPtr CreateScaledHostFont(IntPtr Font, in DcMapping Mapping)
+        {
+            return DesktopDisplay is GuiThreadManager guiManager ? guiManager.CreateScaledFont(Font, Mapping) : IntPtr.Zero;
+        }
+
         public void DeleteHostFont(IntPtr Font)
         {
-            if (Font != IntPtr.Zero && DesktopDisplay is GuiThreadManager guiManager)
-                guiManager.DeleteFont(Font);
+            if (Font == IntPtr.Zero || DesktopDisplay is not GuiThreadManager guiManager)
+                return;
+
+            Win32kHelper.DropFontRealizations(Emulator, Font);
+            guiManager.DeleteFont(Font);
         }
 
         public IReadOnlyList<FontFamilyData> EnumerateFontFamilies(string FaceName, byte CharSet)

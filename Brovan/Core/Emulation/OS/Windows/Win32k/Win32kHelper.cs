@@ -488,7 +488,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public readonly Dictionary<ulong, Win32kCursorIcon> CursorIcons = new();
             public ulong NextWindowlessTimerId = 1;
             public readonly Dictionary<ulong, Win32kDeviceContext> DeviceContexts = new();
-            public bool WorldTransformRefusalReported;
             public readonly Dictionary<ulong, Win32kPenBrush> PenBrushObjects = new();
 
             // PALETTEENTRY values, red in the low byte.
@@ -507,6 +506,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // Advance width per character, biased by one so that zero reads as unmeasured.
             public readonly Dictionary<IntPtr, int[]> CharAdvanceWidthsByFont = new();
+            public readonly FontRealizations FontRealizations = new();
 
             public ulong StockBitmap;
             public readonly ulong[] StockObjects = new ulong[StockObjectCount];
@@ -712,8 +712,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public ulong Bitmap;
             public ulong Font;
             public GdiClipRect[] Clip;
-            public float WorldDx;
-            public float WorldDy;
+            public WorldTransform World;
+            public uint MapMode;
 
             // Rented, DcAttributeSaveSize bytes used.
             public byte[] Attributes;
@@ -737,8 +737,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public ulong SelectedPalette;
             public List<Win32kDcState> SavedStates;
 
-            public float WorldDx;
-            public float WorldDy;
+            public WorldTransform World = WorldTransform.Identity;
+            public uint MapMode = WinSysHelper.MapModeText;
+
+            // Logical units are pixels.
+            public bool IsPlain => MapMode == WinSysHelper.MapModeText && World.IsShift;
 
             // Device coordinates. Null when not set.
             public GdiClipRect[] Clip;
@@ -2090,12 +2093,74 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // A device context with no font selected uses the message font SERVERINFO advertises.
-        internal static IntPtr ResolveDcFont(BinaryEmulator Instance, ulong Hdc) => ResolveDcFont(Instance, Hdc, out _);
-
-        private static IntPtr ResolveDcFont(BinaryEmulator Instance, ulong Hdc, out bool Turned)
+        internal static IntPtr ResolveDcFont(BinaryEmulator Instance, ulong Hdc)
         {
-            Win32kFont Font = ResolveDcFontObject(Instance, Hdc);
-            Turned = Font != null && (Font.Description.Escapement | Font.Description.Orientation) != 0;
+            Win32kFont Font = ResolveDcFontObject(Instance, Hdc, out Win32kDeviceContext Dc);
+            IntPtr HostFont = ResolveHostFont(Instance, Font);
+            if (Dc == null || Dc.IsPlain && !IsTurned(Font) || !Instance.WinHelper.TryGetRealizedFonts(out _)
+                || !Instance.WinHelper.TryReadDcMapping(Hdc, Dc.MapMode, Dc.World, out DcMapping Mapping))
+                return HostFont;
+
+            return ScaleFont(Instance, Font, HostFont, Dc.IsPlain, Mapping);
+        }
+
+        private static bool IsTurned(Win32kFont Font) => Font != null && (Font.Description.Escapement | Font.Description.Orientation) != 0;
+
+        // NT realizes no font of more than some 107000 pixels. The host decides about the ones near that.
+        private const double MaxFontPixels = 1 << 17;
+        internal static readonly IntPtr UnrealizableFont = -1;
+
+        // GDI takes the scale from the DC, so one HFONT serves every scale on a backend with realized font facts. Another backend gets a
+        // font of the device height, which only draws.
+        private static IntPtr ScaleFont(BinaryEmulator Instance, Win32kFont Font, IntPtr HostFont, bool Plain, in DcMapping Mapping)
+        {
+            if (Plain && !Mapping.Advanced)
+                return HostFont;
+
+            DcMapping Scale = Mapping.Linear;
+            DcTransform Transform = new DcTransform(Scale);
+            FontDescription Description = Font?.Description ?? default;
+            double Height = Math.Abs((double)Description.Height) * Transform.ScaleY;
+            double Width = Math.Abs((double)Description.Width) * Transform.ScaleX;
+            if (!(Height <= MaxFontPixels) || !(Width <= MaxFontPixels) || !float.IsFinite(Transform.ScaleX))
+                return UnrealizableFont;
+
+            FontRealizations Realizations = GetState(Instance).FontRealizations;
+            if (Realizations.TryGet(HostFont, Scale, out IntPtr Realized))
+                return Realized;
+
+            Realized = Instance.WinHelper.TryGetRealizedFonts(out _)
+                ? Instance.WinHelper.CreateScaledHostFont(HostFont, Scale)
+                : Font == null ? IntPtr.Zero : Instance.WinHelper.CreateHostFont(Description with
+                {
+                    Height = Math.Sign(Description.Height) * Math.Max(1, (int)Math.Round(Height)),
+                    Width = (int)Math.Round(Width),
+                });
+            if (Realized == IntPtr.Zero)
+                return HostFont;
+
+            DeleteFontRealization(Instance, Realizations.Add(HostFont, Scale, Realized));
+            return Realized;
+        }
+
+        internal static void DropFontRealizations(BinaryEmulator Instance, IntPtr HostFont)
+        {
+            while (GetState(Instance).FontRealizations.TakeOneOf(HostFont) is not 0 and IntPtr Realized)
+                DeleteFontRealization(Instance, Realized);
+        }
+
+        // The draws that wait in the queue of the GUI thread come before the deletion.
+        private static void DeleteFontRealization(BinaryEmulator Instance, IntPtr Realized)
+        {
+            if (Realized == IntPtr.Zero)
+                return;
+
+            GetState(Instance).CharAdvanceWidthsByFont.Remove(Realized);
+            Instance.WinHelper.DeleteHostFont(Realized);
+        }
+
+        private static IntPtr ResolveHostFont(BinaryEmulator Instance, Win32kFont Font)
+        {
             if (Font == null)
                 return Instance.WinHelper.EnsureDefaultTextFont(Win32kDpi.GetDpi(Win32kDpi.GetThreadContext(Instance)));
 
@@ -2263,10 +2328,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private const byte DefaultCharSet = 1;
 
-        private static Win32kFont ResolveDcFontObject(BinaryEmulator Instance, ulong Hdc)
+        private static Win32kFont ResolveDcFontObject(BinaryEmulator Instance, ulong Hdc) => ResolveDcFontObject(Instance, Hdc, out _);
+
+        private static Win32kFont ResolveDcFontObject(BinaryEmulator Instance, ulong Hdc, out Win32kDeviceContext Context)
         {
+            Context = null;
             Win32kState State = GetState(Instance);
-            if (Hdc != 0 && State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Context) &&
+            if (Hdc != 0 && State.DeviceContexts.TryGetValue(Hdc, out Context) &&
                 Context.SelectedFont != 0 && State.Fonts.TryGetValue(Context.SelectedFont, out Win32kFont Font))
             {
                 return Font;
@@ -3045,21 +3113,34 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Copy;
         }
 
-        internal static void EnqueueWindowText(BinaryEmulator Instance, ulong Hwnd, ulong Hdc, string Text, int[] Dx, int X, int Y, uint Options,
-            uint Align, in GdiClipRect Bounds, uint TextColor, uint BackColor, bool Opaque)
+        internal static bool EnqueueWindowText(BinaryEmulator Instance, ulong Hwnd, ulong Hdc, string Text, int[] Dx, int X, int Y, uint Options,
+            uint Align, GdiClipRect Bounds, uint TextColor, uint BackColor, bool Opaque)
         {
-            IntPtr Font = ResolveDcFont(Instance, Hdc, out bool Turned);
-            if ((Dx != null || Turned) && !string.IsNullOrEmpty(Text))
+            Win32kFont Selected = ResolveDcFontObject(Instance, Hdc, out Win32kDeviceContext Dc);
+            IntPtr Font = ResolveHostFont(Instance, Selected);
+            if (Dc != null && (!Dc.IsPlain || Dx != null || IsTurned(Selected)))
             {
-                if (!TryLayOutText(Instance, Font, Text, Dx, Turned, Options, Align, ref X, ref Y, out TextLayout Layout, out _))
-                    return;
+                DcTransform Transform = GetTextTransform(Instance, Dc, Selected, out DcMapping Mapping);
+                if (!TryPlaceTextRect(Instance, Dc, Transform, ref Bounds, ref Options, BackColor, out GdiClipRect[] CutTo))
+                    return false;
 
+                if (string.IsNullOrEmpty(Text))
+                {
+                    if ((Options & EtoOpaque) != 0)
+                        PatBltDcPixels(Instance, Hdc, Bounds.Left, Bounds.Top, Bounds.Right - Bounds.Left, Bounds.Bottom - Bounds.Top, PatCopy, BackColor);
+                    return true;
+                }
+
+                if (!TryLayOutText(Instance, Selected, Text, Transform, Mapping, Options, Align, ref Font, ref Dx, ref X, ref Y, out TextLayout Layout, out _))
+                    return false;
+
+                Layout.CutTo = CutTo;
                 bool Realized = Instance.WinHelper.TryGetRealizedFonts(out _);
                 if (Realized || Dx == null)
                 {
                     Instance.WinHelper.EnqueueTextRender(Hwnd, Hdc, Font, Text, X, Y, Bounds.Left, Bounds.Top, Bounds.Right, Bounds.Bottom, Options,
                         TextColor, BackColor, Opaque, Realized ? Layout : null);
-                    return;
+                    return true;
                 }
 
                 for (int Index = 0; Index < Text.Length; Index++)
@@ -3069,27 +3150,114 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Advance(Dx, Options, Index, ref X, ref Y);
                 }
 
-                return;
+                return true;
             }
 
             if ((Align & (TaCenter | TaBaseline)) != 0 && !string.IsNullOrEmpty(Text))
             {
                 if (!TryMeasureDcText(Instance, Font, Text, Options, Align, out int Width, out int Height, out int Ascent))
-                    return;
+                    return false;
 
                 AlignBox(Align, Width, Height, Ascent, ref X, ref Y);
             }
 
             Instance.WinHelper.EnqueueTextRender(Hwnd, Hdc, Font, Text, X, Y, Bounds.Left, Bounds.Top, Bounds.Right, Bounds.Bottom, Options,
                 TextColor, BackColor, Opaque);
+            return true;
         }
 
-        // The position becomes the top left corner on a backend that draws characters one by one, and there turned text stays straight.
-        private static bool TryLayOutText(BinaryEmulator Instance, IntPtr Font, string Text, int[] Dx, bool Turned, uint Options, uint Align,
-            ref int X, ref int Y, out TextLayout Layout, out GdiClipRect Cell)
+        // A turned font looks different in GM_ADVANCED even without a scale.
+        private static DcTransform GetTextTransform(BinaryEmulator Instance, Win32kDeviceContext Dc, Win32kFont Selected, out DcMapping Mapping)
+        {
+            if (Dc.IsPlain && IsTurned(Selected) && Instance.WinHelper.TryReadDcMapping(Dc.Handle, Dc.MapMode, Dc.World, out Mapping) && Mapping.Advanced)
+                return new DcTransform(Mapping);
+
+            return GetDcTransform(Instance, Dc, out Mapping);
+        }
+
+        // Turns the rectangle of the call into pixels from logical 0,0, and fills a turned one at once.
+        private static bool TryPlaceTextRect(BinaryEmulator Instance, Win32kDeviceContext Dc, in DcTransform Transform, ref GdiClipRect Rect, ref uint Options,
+            uint BackColor, out GdiClipRect[] CutTo)
+        {
+            CutTo = null;
+            if (Transform.IsShift || (Options & (EtoOpaque | EtoClipped)) == 0)
+                return true;
+
+            if (Transform.KeepsAxes)
+            {
+                Rect = ShiftRect(Transform.ToDeviceBox(Rect), -(long)Transform.OriginX, -(long)Transform.OriginY);
+                return true;
+            }
+
+            GetDcDeviceExtent(Instance, Dc, out GdiClipRect Extent);
+            List<GdiClipRect> Area = new List<GdiClipRect>();
+            if (!TryGetTurnedBox(Transform, Rect, Extent, Area))
+                return false;
+
+            for (int i = 0; i < Area.Count; i++)
+                Area[i] = ShiftRect(Area[i], -(long)Transform.OriginX, -(long)Transform.OriginY);
+
+            foreach (GdiClipRect Row in (Options & EtoOpaque) != 0 ? Area : new List<GdiClipRect>())
+                PatBltDcPixels(Instance, Dc.Handle, Row.Left, Row.Top, Row.Right - Row.Left, Row.Bottom - Row.Top, PatCopy, BackColor);
+
+            if ((Options & EtoClipped) != 0)
+                CutTo = Area.ToArray();
+
+            Options &= ~(EtoOpaque | EtoClipped);
+            return true;
+        }
+
+        internal static GdiClipRect[] CutClip(GdiClipRect[] Clip, GdiClipRect[] CutTo)
+        {
+            if (Clip == null || CutTo == null)
+                return Clip ?? CutTo;
+
+            List<GdiClipRect> Both = new List<GdiClipRect>();
+            CombineRegions(Clip, CutTo, RgnAnd, Both);
+            return Both.ToArray();
+        }
+
+        internal static void MoveLayout(TextLayout Layout, ref int X, ref int Y, int Dx, int Dy)
+        {
+            Layout.Box = ShiftRect(Layout.Box, Dx, Dy);
+            for (int i = 0; i < (Layout.CutTo?.Length ?? 0); i++)
+                Layout.CutTo[i] = ShiftRect(Layout.CutTo[i], Dx, Dy);
+
+            if (Layout.Mapping == null)
+            {
+                X = unchecked(X + Dx);
+                Y = unchecked(Y + Dy);
+                return;
+            }
+
+            Layout.ShiftX = unchecked(Layout.ShiftX + Dx);
+            Layout.ShiftY = unchecked(Layout.ShiftY + Dy);
+        }
+
+        // The position is in pixels from logical 0,0, or logical with a mapping. It becomes the top left corner on a backend without
+        // realized font facts, and there turned text stays straight.
+        private static bool TryLayOutText(BinaryEmulator Instance, Win32kFont Selected, string Text, in DcTransform Transform, in DcMapping Mapping,
+            uint Options, uint Align, ref IntPtr Font, ref int[] Dx, ref int X, ref int Y, out TextLayout Layout, out GdiClipRect Cell)
         {
             Layout = null;
             Cell = default;
+            bool Realized = Instance.WinHelper.TryGetRealizedFonts(out _);
+            bool Mapped = Realized && !Transform.IsShift;
+            if (!Transform.IsShift)
+            {
+                Font = ScaleFont(Instance, Selected, Font, false, Mapping);
+                if (Font == UnrealizableFont)
+                    return false;
+            }
+
+            if (!Realized && !Transform.IsShift)
+            {
+                (int DeviceX, int DeviceY) = Transform.ToDevice(X, Y);
+                X = unchecked(DeviceX - Transform.OriginX);
+                Y = unchecked(DeviceY - Transform.OriginY);
+                Dx = ScaleAdvances(Dx, Options, Transform);
+            }
+
             if (!TryMeasureDcText(Instance, Font, Text, Options, Align | TaBaseline, out int Width, out int Height, out int Ascent))
                 return false;
 
@@ -3106,17 +3274,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
             }
 
-            if (!Instance.WinHelper.TryGetRealizedFonts(out _))
+            if (!Realized)
             {
                 AlignBox(Align, (int)Math.Min(Across, int.MaxValue), Height, Ascent, ref X, ref Y);
                 Align = 0;
-                Turned = false;
             }
 
             // NT: a glyph can reach beyond the box of its text, as the end of a slanted one does.
             long Reach = Height + Down;
-            GdiClipRect Box = default;
-            if (Turned)
+            GdiClipRect Box;
+            if (Realized && IsTurned(Selected))
             {
                 Reach += Across + Height;
                 Box = MakeRect(X - Reach, Y - Reach, X + Reach, Y + Reach);
@@ -3132,7 +3299,38 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Layout = new TextLayout { Dx = Dx, Align = Align & (TaCenter | TaBaseline), Box = Box };
+            if (Mapped)
+            {
+                // The rounding of a glyph can move it by a pixel.
+                Box = Transform.ToDeviceBox(Box);
+                Layout.Box = MakeRect((long)Box.Left - Transform.OriginX - 2, (long)Box.Top - Transform.OriginY - 2, (long)Box.Right - Transform.OriginX + 2,
+                    (long)Box.Bottom - Transform.OriginY + 2);
+                Layout.Mapping = Mapping;
+                Layout.ShiftX = unchecked(-Transform.OriginX);
+                Layout.ShiftY = unchecked(-Transform.OriginY);
+            }
+
             return true;
+        }
+
+        // Each character ends at the rounded sum, so the errors do not add up.
+        private static int[] ScaleAdvances(int[] Dx, uint Options, in DcTransform Transform)
+        {
+            if (Dx == null)
+                return null;
+
+            bool Pairs = (Options & ITextMetricsSupport.EtoPdy) != 0;
+            int[] Scaled = new int[Dx.Length];
+            Span<double> Sums = stackalloc double[2];
+            for (int Index = 0; Index < Dx.Length; Index++)
+            {
+                int Axis = Pairs ? Index & 1 : 0;
+                double Before = Math.Round(Sums[Axis]);
+                Sums[Axis] += Dx[Index] * (double)(Axis == 0 ? Transform.ScaleX : Transform.ScaleY);
+                Scaled[Index] = (int)Math.Clamp(Math.Round(Sums[Axis]) - Before, int.MinValue, int.MaxValue);
+            }
+
+            return Scaled;
         }
 
         private static GdiClipRect MakeRect(long Left, long Top, long Right, long Bottom) => new GdiClipRect
@@ -3151,12 +3349,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // Draws into the part of the box that the clip shows, so a run wider than the bitmap costs no more than the bitmap.
-        private static bool TryRenderLaidOutText(BinaryEmulator Instance, in Win32kBitmap Bitmap, IntPtr Font, string Text, int[] Dx, bool Turned,
-            int X, int Y, uint Options, uint Align, uint TextColor, uint BackColor, bool Opaque, GdiClipRect[] Clip)
+        private static bool TryRenderLaidOutText(BinaryEmulator Instance, in Win32kBitmap Bitmap, Win32kFont Selected, IntPtr Font, string Text, int[] Dx,
+            in DcTransform Transform, in DcMapping Mapping, int X, int Y, uint Options, uint Align, uint TextColor, uint BackColor, bool Opaque, GdiClipRect[] Clip)
         {
-            if (!TryLayOutText(Instance, Font, Text, Dx, Turned, Options, Align, ref X, ref Y, out TextLayout Layout, out GdiClipRect Cell))
+            if (!TryLayOutText(Instance, Selected, Text, Transform, Mapping, Options, Align, ref Font, ref Dx, ref X, ref Y, out TextLayout Layout,
+                    out GdiClipRect Cell))
                 return false;
 
+            MoveLayout(Layout, ref X, ref Y, Transform.OriginX, Transform.OriginY);
+            Cell = ShiftRect(Cell, Transform.OriginX, Transform.OriginY);
             GdiClipRect Box = Intersect(Layout.Box, new GdiClipRect { Right = Bitmap.Width, Bottom = Bitmap.Height });
             if (Clip != null)
                 Box = Intersect(Box, GetBoundsOf(Clip));
@@ -3177,8 +3378,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!TryReadBitmapBlock(Instance, Bitmap, Box.Left, Box.Top, Width, Height, Pixels))
                     return false;
 
-                X -= Box.Left;
-                Y -= Box.Top;
+                MoveLayout(Layout, ref X, ref Y, -Box.Left, -Box.Top);
                 if (Instance.WinHelper.TryGetRealizedFonts(out _))
                 {
                     if (!Instance.WinHelper.RasterizeText(Font, Text, Layout, Pixels, Width, Height, X, Y, TextColor, BackColor, Opaque, Options))
@@ -3265,41 +3465,55 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!State.Bitmaps.TryGetValue(Dc.Foreign?.Bitmap ?? Dc.SelectedBitmap, out Win32kBitmap Bitmap) || !CanBlitBitmap(Bitmap))
                 return false;
 
-            Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
-            X += OffsetX;
-            Y += OffsetY;
+            Win32kFont Selected = State.Fonts.GetValueOrDefault(Dc.SelectedFont);
+            DcTransform Transform = GetTextTransform(Instance, Dc, Selected, out DcMapping Mapping);
             TryGetDcClip(Instance, Hdc, out GdiClipRect[] Clip);
 
             if (Rect is GdiClipRect Given)
             {
-                if ((Options & EtoClipped) != 0)
+                if (!TryPlaceTextRect(Instance, Dc, Transform, ref Given, ref Options, BackColor, out GdiClipRect[] CutTo))
+                    return false;
+
+                if (CutTo != null)
                 {
-                    IntersectClipInto(State.RegionA, Clip, ShiftRect(Given, OffsetX, OffsetY));
+                    for (int i = 0; i < CutTo.Length; i++)
+                        CutTo[i] = ShiftRect(CutTo[i], Transform.OriginX, Transform.OriginY);
+
+                    Clip = CutClip(Clip, CutTo);
+                }
+                else if ((Options & EtoClipped) != 0)
+                {
+                    IntersectClipInto(State.RegionA, Clip, ShiftRect(Given, Transform.OriginX, Transform.OriginY));
                     Clip = State.RegionA.ToArray();
                 }
 
-                if ((Options & EtoOpaque) != 0 && !FillDcRect(Instance, Hdc, Given, BackColor))
+                if ((Options & EtoOpaque) != 0 && !IsEmpty(Given)
+                    && !PatBltDcPixels(Instance, Hdc, Given.Left, Given.Top, Given.Right - Given.Left, Given.Bottom - Given.Top, PatCopy, BackColor))
                     return false;
             }
 
             if (string.IsNullOrEmpty(Text))
                 return true;
 
-            IntPtr Font = ResolveDcFont(Instance, Hdc, out bool Turned);
-            if (Dx != null || Turned)
-                return TryRenderLaidOutText(Instance, Bitmap, Font, Text, Dx, Turned, X, Y, Options, Align, TextColor, BackColor, Opaque, Clip);
+            IntPtr Font = ResolveHostFont(Instance, Selected);
+            if (Dx != null || !Transform.IsShift || IsTurned(Selected))
+                return TryRenderLaidOutText(Instance, Bitmap, Selected, Font, Text, Dx, Transform, Mapping, X, Y, Options, Align, TextColor, BackColor, Opaque, Clip);
 
-            if (!TryMeasureDcText(Instance, Font, Text, Options, Align, out int TextWidth, out int TextHeight, out int Ascent)
-                || !IsBlitExtentValid(TextWidth, TextHeight))
+            X += Transform.OriginX;
+            Y += Transform.OriginY;
+            if (!TryMeasureDcText(Instance, Font, Text, Options, Align, out int TextWidth, out int TextHeight, out int Ascent))
                 return false;
+
+            // The longer path draws no more than the bitmap shows.
+            if (!IsBlitExtentValid(TextWidth, TextHeight) || !IsBlitExtentValid(unchecked(TextWidth + TextHeight), TextHeight))
+                return TryRenderLaidOutText(Instance, Bitmap, Selected, Font, Text, Dx, Transform, Mapping, X - Transform.OriginX, Y - Transform.OriginY, Options, Align,
+                    TextColor, BackColor, Opaque, Clip);
 
             AlignBox(Align, TextWidth, TextHeight, Ascent, ref X, ref Y);
 
             // NT: a glyph can reach beyond the box of its text, as the end of a slanted one does.
             int Margin = TextHeight / 2;
             int Width = TextWidth + 2 * Margin;
-            if (!IsBlitExtentValid(Width, TextHeight))
-                return false;
 
             X -= Margin;
             int Count = Width * TextHeight;
@@ -3398,6 +3612,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool FillDcRect(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect, uint ColorRef)
         {
+            if (HasScale(Instance, Hdc))
+                return false;
+
             return IsEmpty(Rect) || PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, PatCopy, ColorRef);
         }
 
@@ -4309,16 +4526,27 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
                 return RegionError;
 
-            Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
-            GdiClipRect Rect = new GdiClipRect
-            {
-                Left = Math.Min(Left, Right) + OffsetX,
-                Top = Math.Min(Top, Bottom) + OffsetY,
-                Right = Math.Max(Left, Right) + OffsetX,
-                Bottom = Math.Max(Top, Bottom) + OffsetY,
-            };
-
+            DcTransform Transform = GetDcTransform(Instance, Dc, out _);
+            GdiClipRect Given = new GdiClipRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom };
             List<GdiClipRect> Clip = GetState(Instance).RegionA;
+            if (!Transform.KeepsAxes)
+            {
+                List<GdiClipRect> Turned = new List<GdiClipRect>();
+                List<GdiClipRect> Before = new List<GdiClipRect>();
+                RegionPath Path = new RegionPath();
+                Path.AddFigure(Transform.ToDeviceCorners(Given));
+                if (!Path.TryFill(false, Turned, RegionPath.MaxDrawnRects))
+                    return RegionError;
+
+                GetDcClipBase(Instance, Dc, Before);
+                if (!CombineRegions(Before, Turned, Exclude ? RgnDiff : RgnAnd, Clip))
+                    return RegionError;
+
+                Dc.Clip = Clip.ToArray();
+                return Clip.Count == 0 ? RegionNull : RegionComplex;
+            }
+
+            GdiClipRect Rect = Transform.ToDeviceBox(Given);
             if (Exclude)
             {
                 GetDcClipBase(Instance, Dc, Clip);
@@ -4331,6 +4559,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Dc.Clip = Clip.ToArray();
             return Clip.Count == 0 ? RegionNull : RegionComplex;
+        }
+
+        // The device pixels of a box that the transform turns or shears.
+        private static bool TryGetTurnedBox(in DcTransform Transform, in GdiClipRect Rect, GdiClipRect? Visible, List<GdiClipRect> Area)
+        {
+            RegionPath Path = new RegionPath { Visible = Visible };
+            Path.AddTurnedFigure(new List<(long X, long Y)>
+            {
+                Transform.ToFix(Rect.Left, Rect.Top), Transform.ToFix(Rect.Right, Rect.Top),
+                Transform.ToFix(Rect.Right, Rect.Bottom), Transform.ToFix(Rect.Left, Rect.Bottom),
+            });
+            Area.Clear();
+            return Path.TryFill(true, Area, RegionPath.MaxDrawnRects);
         }
 
         internal static int SelectDcClipRegion(BinaryEmulator Instance, ulong Hdc, ulong Region, int Mode)
@@ -4439,8 +4680,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Area.Count != 0)
             {
-                Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
-                Box = ShiftRect(Box, -(long)OffsetX, -(long)OffsetY);
+                DcTransform Transform = GetDcTransform(Instance, Dc, out _);
+                if (!Transform.HasInverse)
+                    return RegionError;
+
+                Box = Transform.ToLogicalBox(Box);
+                if (!Transform.KeepsAxes)
+                    return RegionComplex;
             }
 
             return GetRegionType(Area);
@@ -4494,11 +4740,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
                 return false;
 
-            Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
-            Left += OffsetX;
-            Right += OffsetX;
-            Top += OffsetY;
-            Bottom += OffsetY;
+            GdiClipRect Box = GetDcTransform(Instance, Dc, out _).ToDeviceBox(new GdiClipRect { Left = Left, Top = Top, Right = Right, Bottom = Bottom });
+            (Left, Top, Right, Bottom) = (Box.Left, Box.Top, Box.Right, Box.Bottom);
 
             List<GdiClipRect> Area = GetState(Instance).DcArea;
             GetDcEffectiveArea(Instance, Dc, Area);
@@ -4580,6 +4823,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool PatBltDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Rop, ulong Brush)
         {
+            if (HasScale(Instance, Hdc))
+                return false;
+
             Win32kPenBrush Pattern = ResolveDcPenBrush(Instance, Hdc, Brush, false);
             if (DrawsNothing(Pattern, Rop))
                 return true;
@@ -4632,91 +4878,136 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WorldTransformLeftMultiply = 2;
         internal const uint WorldTransformRightMultiply = 3;
         internal const uint WorldTransformSet = 4;
-        private const float MaxWorldOffset = 0x7FFFFFF;
 
-        // NT rounds 28.4 fixed-point device coordinates to pixels.
-        internal static int FixToPixel(int Fix)
+        internal static DcTransform GetDcTransform(BinaryEmulator Instance, ulong Hdc)
         {
-            return (Fix + 8) >> 4;
+            return GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc)
+                ? GetDcTransform(Instance, Dc, out _)
+                : new DcTransform(0, 0, WorldTransform.Identity);
         }
 
-        internal static void GetWorldFix(BinaryEmulator Instance, ulong Hdc, out int FixX, out int FixY)
+        private static DcTransform GetDcTransform(BinaryEmulator Instance, Win32kDeviceContext Dc, out DcMapping Mapping)
         {
-            FixX = 0;
-            FixY = 0;
-            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
-                return;
+            Mapping = default;
+            if (!Dc.IsPlain && Instance.WinHelper.TryReadDcMapping(Dc.Handle, Dc.MapMode, Dc.World, out Mapping))
+                return new DcTransform(Mapping);
 
-            FixX = ToFix(Dc.WorldDx);
-            FixY = ToFix(Dc.WorldDy);
+            Instance.WinHelper.ReadDcPageOrigin(Dc.Handle, out int PageX, out int PageY);
+            return new DcTransform(PageX, PageY, Dc.World);
         }
 
-        internal static bool TryGetWorldTranslation(BinaryEmulator Instance, ulong Hdc, out float Dx, out float Dy)
+        internal static bool HasScale(BinaryEmulator Instance, ulong Hdc)
+            => GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) && !Dc.IsPlain;
+
+        internal static bool TryGetDcMapping(BinaryEmulator Instance, ulong Hdc, out DcMapping Mapping)
         {
-            Dx = 0;
-            Dy = 0;
+            Mapping = default;
+            return GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc)
+                && Instance.WinHelper.TryReadDcMapping(Hdc, Dc.MapMode, Dc.World, out Mapping);
+        }
+
+        internal static bool TryModifyWorldTransform(BinaryEmulator Instance, ulong Hdc, in WorldTransform Xform, uint Mode)
+        {
             if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
                 return false;
 
-            Dx = Dc.WorldDx;
-            Dy = Dc.WorldDy;
-            return true;
-        }
-
-        internal static bool TryModifyWorldTransform(BinaryEmulator Instance, ulong Hdc, ReadOnlySpan<float> Xform, uint Mode)
-        {
-            Win32kState State = GetState(Instance);
-            if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
-                return false;
-
-            float Dx;
-            float Dy;
+            WorldTransform World;
             switch (Mode)
             {
                 case WorldTransformIdentity:
-                    Dx = 0;
-                    Dy = 0;
+                    World = WorldTransform.Identity;
                     break;
 
                 case WorldTransformLeftMultiply:
+                    World = Xform.Then(Dc.World);
+                    break;
+
                 case WorldTransformRightMultiply:
+                    World = Dc.World.Then(Xform);
+                    break;
+
                 case WorldTransformSet:
-                    if (Xform[0] != 1 || Xform[1] != 0 || Xform[2] != 0 || Xform[3] != 1)
-                    {
-                        if (!State.WorldTransformRefusalReported && (Instance.Settings.Flags & LogFlags.Issues) != 0)
-                        {
-                            State.WorldTransformRefusalReported = true;
-                            Instance.TriggerEventMessage("[!] NtGdiModifyWorldTransform: only translations are supported, a scaled or rotated transform was refused", LogFlags.Issues);
-                        }
-
-                        return false;
-                    }
-
-                    Dx = Mode == WorldTransformSet ? Xform[4] : Dc.WorldDx + Xform[4];
-                    Dy = Mode == WorldTransformSet ? Xform[5] : Dc.WorldDy + Xform[5];
+                    World = Xform;
                     break;
 
                 default:
                     return false;
             }
 
-            if (!(MathF.Abs(Dx) <= MaxWorldOffset) || !(MathF.Abs(Dy) <= MaxWorldOffset))
+            if (!IsWorldInRange(World))
                 return false;
 
             // NT leaves DC_ATTR unchanged when identity is already set.
-            if ((Mode == WorldTransformIdentity || Mode == WorldTransformSet) && Dx == 0 && Dy == 0 && Dc.WorldDx == 0 && Dc.WorldDy == 0)
+            bool Identity = World == WorldTransform.Identity;
+            if ((Mode == WorldTransformIdentity || Mode == WorldTransformSet) && Identity && Dc.World == World)
                 return true;
 
-            Dc.WorldDx = Dx;
-            Dc.WorldDy = Dy;
-            Instance.WinHelper.MarkDcWorldTransformChanged(Hdc, Dx == 0 && Dy == 0);
+            Dc.World = World;
+            Instance.WinHelper.MarkDcWorldTransformChanged(Hdc, Identity);
             return true;
         }
 
-        private static int ToFix(float Value)
+        // NT: bWorldMatrixInRange asks only for an inverse.
+        private static bool IsWorldInRange(in WorldTransform World)
         {
-            return (int)MathF.Round(Value * 16);
+            if (World.M12 == 0 && World.M21 == 0)
+                return World.M11 != 0 && World.M22 != 0;
+            if (World.M11 == 0 && World.M22 == 0)
+                return World.M12 != 0 && World.M21 != 0;
+
+            return World.M11 * World.M22 - World.M12 * World.M21 != 0;
         }
+
+        // NT: DC::iSetMapMode. The old mode comes back, or 0 for one that does not exist.
+        internal static uint SetDcMapMode(BinaryEmulator Instance, ulong Hdc, uint Mode)
+        {
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+                return 0;
+
+            uint Previous = Dc.MapMode;
+            if (Mode == Previous && Mode != WinSysHelper.MapModeIsotropic)
+                return Previous;
+
+            if (Mode is < WinSysHelper.MapModeText or > WinSysHelper.MapModeAnisotropic)
+                return 0;
+
+            const uint Twips = 6;
+            Dc.MapMode = Mode;
+            if (Mode == WinSysHelper.MapModeText)
+            {
+                Instance.WinHelper.SetDcMapMode(Hdc, Mode, 1, 1, 1, 1, 0x3090, 0x740);
+                return Previous;
+            }
+
+            if (Mode == WinSysHelper.MapModeAnisotropic)
+            {
+                Instance.WinHelper.SetDcMapMode(Hdc, Mode, 0, 0, 0, 0, 0x400, 0x840);
+                return Previous;
+            }
+
+            int Across = NtGdiGetDeviceCaps.GetDeviceCapability(Instance, NtGdiGetDeviceCaps.HORZRES);
+            int Down = NtGdiGetDeviceCaps.GetDeviceCapability(Instance, NtGdiGetDeviceCaps.VERTRES);
+            int WindowCx = ToMapUnits(Mode, NtGdiGetDeviceCaps.GetDeviceCapability(Instance, NtGdiGetDeviceCaps.HORZSIZE) * 1000);
+            int WindowCy = ToMapUnits(Mode, NtGdiGetDeviceCaps.GetDeviceCapability(Instance, NtGdiGetDeviceCaps.VERTSIZE) * 1000);
+            (uint SetFlags, uint ClearFlags) = Mode switch
+            {
+                WinSysHelper.MapModeIsotropic => (0x4490u, 0x840u),
+                Twips => (0x22D0u, 0x1D00u),
+                _ => (0x40D0u, 0xC00u),
+            };
+            Instance.WinHelper.SetDcMapMode(Hdc, Mode, WindowCx, WindowCy, Across, -Down, SetFlags, ClearFlags);
+            return Previous;
+        }
+
+        // MM_LOMETRIC, MM_HIMETRIC, MM_LOENGLISH, MM_HIENGLISH and MM_TWIPS from a size in micrometres. MM_ISOTROPIC starts as MM_LOMETRIC.
+        private static int ToMapUnits(uint Mode, long Micrometres) => (int)(Mode switch
+        {
+            3 => (Micrometres + 5) / 10,
+            4 => (Micrometres + 127) / 254,
+            5 => (Micrometres * 10 + 127) / 254,
+            6 => (Micrometres * 144 + 1270) / 2540,
+            _ => (Micrometres + 50) / 100,
+        });
 
         internal static int SaveDeviceContext(BinaryEmulator Instance, ulong Hdc)
         {
@@ -4739,7 +5030,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             HoldObject(Instance, Hdc, Dc.SelectedBitmap);
             Dc.SavedStates.Add(new Win32kDcState
             {
-                Bitmap = Dc.SelectedBitmap, Font = Dc.SelectedFont, Clip = Dc.Clip, WorldDx = Dc.WorldDx, WorldDy = Dc.WorldDy, Attributes = Attributes,
+                Bitmap = Dc.SelectedBitmap, Font = Dc.SelectedFont, Clip = Dc.Clip, World = Dc.World, MapMode = Dc.MapMode, Attributes = Attributes,
             });
             return Dc.SavedStates.Count;
         }
@@ -4761,8 +5052,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Dc.SelectedBitmap = Saved.Bitmap;
             Dc.SelectedFont = Saved.Font;
             Dc.Clip = Saved.Clip;
-            Dc.WorldDx = Saved.WorldDx;
-            Dc.WorldDy = Saved.WorldDy;
+            Dc.World = Saved.World;
+            Dc.MapMode = Saved.MapMode;
 
             ulong AttributeBlock = Instance.WinHelper.GetDcAttributeAddress(Hdc);
             if (Saved.Attributes != null && AttributeBlock != 0)
@@ -5787,7 +6078,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ReadOnlySpan<uint> Source, uint[] Owned, bool Pooled, int SourceWidth, int SourceHeight, uint Rop, uint? Blend, bool Stored, out bool Taken)
         {
             Taken = false;
-            if (Width <= 0 || Height <= 0 || SourceWidth <= 0 || SourceHeight <= 0)
+            if (Width <= 0 || Height <= 0 || SourceWidth <= 0 || SourceHeight <= 0 || HasScale(Instance, Hdc))
                 return false;
 
             int Count = SourceWidth * SourceHeight;
@@ -5896,7 +6187,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: NtGdiGetPixel. CLR_INVALID for a point outside the surface or the clip. A window surface is not read back here.
         internal static uint GetDcPixel(BinaryEmulator Instance, ulong Hdc, int X, int Y)
         {
-            if (!TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Source))
+            if (!TryGetDcBitmap(Instance, Hdc, out Win32kBitmap Source) || HasScale(Instance, Hdc))
                 return ColorInvalid;
 
             Instance.WinHelper.ReadDcOrigin(Hdc, out int OffsetX, out int OffsetY);
@@ -11508,7 +11799,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             UpdateRect = default;
             Win32kState State = GetState(Instance);
-            if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+            if (!State.DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || !Dc.IsPlain)
                 return RegionError;
 
             List<GdiClipRect> Visible = State.ScrollClip;

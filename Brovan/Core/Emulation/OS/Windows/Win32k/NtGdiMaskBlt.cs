@@ -24,6 +24,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int MaskY = unchecked((int)Instance.WinHelper.GetArg32(10));
             uint Rop4 = Instance.WinHelper.GetArg32(11);
 
+            if (Win32kHelper.HasScale(Instance, DestDc) || Win32kHelper.HasScale(Instance, SourceDc))
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+
             if (!Win32kHelper.IsBlitExtentValid(Width, Height))
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 

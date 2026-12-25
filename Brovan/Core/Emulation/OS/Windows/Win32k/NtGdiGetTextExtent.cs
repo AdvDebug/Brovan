@@ -32,6 +32,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             IntPtr Font = Win32kHelper.ResolveDcFont(Instance, Hdc);
+            if (Font == Win32kHelper.UnrealizableFont)
+            {
+                Instance.SetRawSyscallReturn(0);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
             int Cx = 0;
             int Cy = FallbackCharHeight;
 

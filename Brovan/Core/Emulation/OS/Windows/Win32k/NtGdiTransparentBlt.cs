@@ -22,6 +22,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int SourceHeight = unchecked((int)Instance.WinHelper.GetArg32(9));
             uint Key = Instance.WinHelper.GetArg32(10);
 
+            if (Win32kHelper.HasScale(Instance, DestDc) || Win32kHelper.HasScale(Instance, SourceDc))
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+
             if (!Win32kHelper.IsKnownDc(Instance, DestDc) || !Win32kHelper.IsKnownDc(Instance, SourceDc) || Width < 0 || Height < 0 || SourceWidth < 0 || SourceHeight < 0)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
