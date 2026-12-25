@@ -47,7 +47,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: GrepCreateDIBitmapReal makes the bitmap in the format of the BITMAPINFO and copies the bits in unchanged.
-        private static ulong CreateDib(BinaryEmulator Instance, ulong Hdc, bool HasHeader, in Win32kHelper.DibHeader Header, uint Usage, uint MaxInfoBytes,
+        internal static ulong CreateDib(BinaryEmulator Instance, ulong Hdc, bool HasHeader, in Win32kHelper.DibHeader Header, uint Usage, uint MaxInfoBytes,
             ulong Bits, uint MaxBitsBytes)
         {
             if ((Usage != Win32kHelper.DIB_RGB_COLORS && Usage != DibPalColors) || !HasHeader || !IsValidDibFormat(Header, Usage, MaxInfoBytes))

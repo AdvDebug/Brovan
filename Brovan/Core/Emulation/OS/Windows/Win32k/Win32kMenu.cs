@@ -1048,8 +1048,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Width <= 0)
                 return Area;
 
-            uint Background = Instance.WinHelper.GetSystemColor(Win32kHelper.COLOR_MENUBAR);
-            Win32kHelper.PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top, Width, BarHeight, Win32kHelper.PatCopy, Background);
+            FillBackground(Instance, Menu, true, Hdc, new GdiClipRect { Left = Rect.Left, Top = Rect.Top, Right = Rect.Left + Width, Bottom = Rect.Top + BarHeight });
             if (Menu.Height < Area)
             {
                 Win32kHelper.PatBltDcPixels(Instance, Hdc, Rect.Left, Rect.Top + Menu.Height, Width, 1, Win32kHelper.PatCopy,
@@ -1273,10 +1272,33 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static int GetScrollBand(BinaryEmulator Instance, WinWindow Window) => GetMetrics(Instance, Window).LineHeight;
 
+        private static bool TryGetBrush(BinaryEmulator Instance, WinMenu Menu, out Win32kPenBrush Brush)
+        {
+            Brush = default;
+            return Menu.Background != 0 && Win32kHelper.TryGetPenBrush(Instance, Menu.Background, out Brush) && !Brush.IsPen;
+        }
+
+        private static bool TryGetBrushColor(BinaryEmulator Instance, WinMenu Menu, out uint Color)
+        {
+            bool IsPlain = TryGetBrush(Instance, Menu, out Win32kPenBrush Brush) && Brush is { Pattern: null, IsNull: false };
+            Color = Brush.ColorRef;
+            return IsPlain;
+        }
+
+        internal static bool HasOneColor(BinaryEmulator Instance, WinMenu Menu) => Menu.Background == 0 || TryGetBrushColor(Instance, Menu, out _);
+
         internal static uint GetBackground(BinaryEmulator Instance, WinMenu Menu, bool Bar)
-            => Menu.Background != 0 && Win32kHelper.TryGetPenBrush(Instance, Menu.Background, out Win32kPenBrush Brush) && !Brush.IsPen
-                ? Brush.ColorRef
-                : Instance.WinHelper.GetSystemColor(Bar ? Win32kHelper.COLOR_MENUBAR : Win32kHelper.COLOR_MENU);
+            => TryGetBrushColor(Instance, Menu, out uint Color) ? Color : Instance.WinHelper.GetSystemColor(Bar ? Win32kHelper.COLOR_MENUBAR : Win32kHelper.COLOR_MENU);
+
+        // NT: GreSelectBrush leaves the brush of the DC when the one of the menu is gone.
+        internal static void FillBackground(BinaryEmulator Instance, WinMenu Menu, bool Bar, ulong Hdc, in GdiClipRect Rect)
+        {
+            if (Menu.Background == 0)
+                Win32kHelper.FillDcRect(Instance, Hdc, Rect, GetBackground(Instance, Menu, Bar));
+            else if (!Win32kHelper.IsEmpty(Rect))
+                Win32kHelper.PatBltDc(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, Win32kHelper.PatCopy,
+                    TryGetBrush(Instance, Menu, out _) ? Menu.Background : Instance.WinHelper.ReadDcSelectedBrush(Hdc));
+        }
 
         // NT: MNIsCachedBmpOnly.
         internal static bool IsSystemBitmapOnly(WinMenuItem Item) => (Item.State & ItemStateSystemBitmap) != 0 && Item.Text == null;

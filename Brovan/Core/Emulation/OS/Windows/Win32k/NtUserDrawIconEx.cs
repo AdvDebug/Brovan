@@ -113,7 +113,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             try
             {
                 Span<uint> Target = Rented.AsSpan(0, Count);
-                Target.Fill(HostColor.FromColorRef(Win32kHelper.ResolvePenBrush(Instance, Brush, false).ColorRef));
+                Win32kHelper.FillIconGround(Instance, Hdc, Brush, Width, Target);
 
                 for (int Row = 0; Row < Height; Row++)
                 {

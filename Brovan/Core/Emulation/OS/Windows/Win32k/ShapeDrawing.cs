@@ -13,7 +13,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // The host draws into its windows itself, but only with R2_COPYPEN.
         internal static bool HostDrawsShapes(BinaryEmulator Instance, ulong Hdc)
             => GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) && Dc.Hwnd != 0 && Dc.IsPlain
-                && Instance.WinHelper.ReadDcMix(Hdc, out bool Advanced) == MixCopyPen && !Advanced;
+                && Instance.WinHelper.ReadDcMix(Hdc, out bool Advanced) == MixCopyPen && !Advanced
+                && ResolvePenBrush(Instance, Instance.WinHelper.ReadDcSelectedPen(Hdc), true).Pattern == null
+                && ResolvePenBrush(Instance, Instance.WinHelper.ReadDcSelectedBrush(Hdc), false).Pattern == null;
 
         private static readonly byte[] MixRops = { 0x00, 0x05, 0x0A, 0x0F, 0x50, 0x55, 0x5A, 0x5F, 0xA0, 0xA5, 0xAA, 0xAF, 0xF0, 0xF5, 0xFA, 0xFF };
 
@@ -47,6 +49,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             // NT rounds to whole pixels in GM_COMPATIBLE only.
             private readonly bool Advanced;
+            private readonly bool IsOpaque;
             private readonly (long X, long Y) PenAcross;
             private readonly (long X, long Y) PenUp;
             internal readonly bool IsWide;
@@ -60,6 +63,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 this.Hdc = Hdc;
                 Mix = Instance.WinHelper.ReadDcMix(Hdc, out Advanced);
                 Rop = GetMixRop(Mix);
+                Instance.WinHelper.ReadDcTextColors(Hdc, out _, out _, out IsOpaque);
                 Pen = ResolveDcPenBrush(Instance, Hdc, Instance.WinHelper.ReadDcSelectedPen(Hdc), true);
                 Brush = ResolveDcPenBrush(Instance, Hdc, Instance.WinHelper.ReadDcSelectedBrush(Hdc), false);
 
@@ -202,11 +206,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 {
                     if (!Inside.TryFill(Winding, Area, RegionPath.MaxDrawnRects) || (Excludes && !TryExcludeEdge()))
                         return FailTooLarge();
-                    if (!Paint(Excludes ? Rest : Area, Brush.ColorRef))
+                    if (!Paint(Excludes ? Rest : Area, Brush))
                         return false;
                 }
 
-                return IsWide || Excludes ? Paint(Edge, Pen.ColorRef) : Pen.IsNull || DrawThinLines(Figures, Trace, Collect: false);
+                return IsWide || Excludes ? Paint(Edge, Pen) : Pen.IsNull || DrawThinLines(Figures, Trace, Collect: false);
             }
 
             private static bool FailTooLarge()
@@ -225,24 +229,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     && CombineRegions(Area, Outlined, RgnDiff, Rest);
             }
 
-            private bool Paint(List<GdiClipRect> Rects, uint Color)
+            private bool Paint(List<GdiClipRect> Rects, in Win32kPenBrush With)
             {
                 foreach (GdiClipRect Rect in Rects)
                 {
-                    if (!Paint(Rect, Color))
+                    if (!Paint(Rect, With))
                         return false;
                 }
 
                 return true;
             }
 
-            private bool Paint(in GdiClipRect Rect, uint Color)
+            private bool Paint(in GdiClipRect Rect, in Win32kPenBrush With)
             {
                 int Left = Math.Max(Rect.Left, Bounds.Left);
                 int Top = Math.Max(Rect.Top, Bounds.Top);
                 int Right = Math.Min(Rect.Right, Bounds.Right);
                 int Bottom = Math.Min(Rect.Bottom, Bounds.Bottom);
-                return Left >= Right || Top >= Bottom || PatBltDcPixels(Instance, Hdc, Left, Top, Right - Left, Bottom - Top, Rop, Color);
+                return Left >= Right || Top >= Bottom || FillDcPixels(Instance, Hdc, Left, Top, Right - Left, Bottom - Top, Rop, With, With.Pattern != null && !IsOpaque
+                    && With.Pattern.IsHatch);
             }
 
             private bool IsPenTooWide => Math.Max(Math.Max(Math.Abs(PenAcross.X), Math.Abs(PenAcross.Y)), Math.Max(Math.Abs(PenUp.X), Math.Abs(PenUp.Y)))
@@ -388,7 +393,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     ? new GdiClipRect { Left = (int)Minor, Top = (int)From, Right = (int)Minor + 1, Bottom = (int)To }
                     : new GdiClipRect { Left = (int)From, Top = (int)Minor, Right = (int)To, Bottom = (int)Minor + 1 };
                 if (!Collect)
-                    return Paint(Run, Pen.ColorRef);
+                    return Paint(Run, Pen);
 
                 Edge.Add(Run);
                 return Edge.Count <= RegionPath.MaxDrawnRects || FailTooLarge();

@@ -103,26 +103,39 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             uint Pattern = HostColor.FromColorRef(Win32kHelper.ResolveDcPenBrush(Instance, DestDc, Instance.WinHelper.ReadDcSelectedBrush(DestDc), false).ColorRef);
             int Count = Width * Height;
+            uint[] Tiles = Win32kHelper.RentPatternBlock(Instance, DestDc, X, Y, Width, Height);
             uint[] Rented = ArrayPool<uint>.Shared.Rent(Count);
             try
             {
                 Span<uint> Destination = Rented.AsSpan(0, Count);
-                if (Win32kHelper.TryReadDcBlock(Instance, DestDc, X, Y, Width, Height, Destination))
-                {
-                    ShapeRows.ApplyMaskedRop(Foreground, Background, Pattern, MaskBlock, Destination, Source);
-                    return Win32kHelper.BlitBlockToDcPixels(Instance, DestDc, X, Y, Width, Height, Source, Width, Height, Win32kHelper.SrcCopyRop);
-                }
-
-                if ((ReadsDestination(Foreground) && MaskBlock.ContainsAnyExcept(0u)) || (ReadsDestination(Background) && MaskBlock.Contains(0u)))
+                bool Readable = Win32kHelper.TryReadDcBlock(Instance, DestDc, X, Y, Width, Height, Destination);
+                if (!Readable && ((ReadsDestination(Foreground) && MaskBlock.ContainsAnyExcept(0u)) || (ReadsDestination(Background) && MaskBlock.Contains(0u))))
                     return false;
 
-                ShapeRows.ApplyMaskedRopOverBlack(Foreground, Background, Pattern, MaskBlock, Source);
+                for (int At = 0, Run; At < Count; At += Run)
+                {
+                    Run = Count - At;
+                    if (Tiles != null)
+                    {
+                        Pattern = Tiles[At];
+                        int Same = Tiles.AsSpan(At, Run).IndexOfAnyExcept(Pattern);
+                        Run = Same < 0 ? Run : Same;
+                    }
+
+                    if (Readable)
+                        ShapeRows.ApplyMaskedRop(Foreground, Background, Pattern, MaskBlock.Slice(At, Run), Destination.Slice(At, Run), Source.Slice(At, Run));
+                    else
+                        ShapeRows.ApplyMaskedRopOverBlack(Foreground, Background, Pattern, MaskBlock.Slice(At, Run), Source.Slice(At, Run));
+                }
+
                 return Win32kHelper.BlitBlockToDcPixels(Instance, DestDc, X, Y, Width, Height, Source, Width, Height, Win32kHelper.SrcCopyRop,
-                    Win32kHelper.PremultipliedSourceOver);
+                    Readable ? null : Win32kHelper.PremultipliedSourceOver);
             }
             finally
             {
                 ArrayPool<uint>.Shared.Return(Rented);
+                if (Tiles != null)
+                    ArrayPool<uint>.Shared.Return(Tiles);
             }
         }
 

@@ -62,7 +62,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            if (Count < Size || !Instance.IsRegionMapped(OutBuffer, (ulong)Size))
+            // NT: a brush gives what the buffer holds of it, and answers its whole size.
+            int Copied = IsPenBrush && !PenBrush.IsPen ? (int)Math.Min((uint)Count, (uint)Size) : Size;
+            if (Count < Copied || (Copied != 0 && !Instance.IsRegionMapped(OutBuffer, (ulong)Copied)))
                 return Fail(Instance);
 
             Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan((ulong)Size).Slice(0, Size);
@@ -76,7 +78,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 WritePenBrush(Buffer, PenBrush);
 
             Instance.SetLastWinError(0);
-            Instance.SetRawSyscallReturn(Instance.WriteMemory(OutBuffer, Buffer) ? (ulong)Size : 0ul);
+            Instance.SetRawSyscallReturn(Copied == 0 || Instance.WriteMemory(OutBuffer, Buffer.Slice(0, Copied)) ? (ulong)Size : 0ul);
             return NTSTATUS.STATUS_SUCCESS;
         }
 
@@ -169,6 +171,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x04, 4), PenBrush.ColorRef);
+            if (Buffer.Length == LogBrush64Size)
+                BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(0x08, 8), PenBrush.Hatch);
+            else
+                BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(0x08, 4), (uint)PenBrush.Hatch);
         }
     }
 }

@@ -235,10 +235,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             GdiClipRect Rect = new() { Left = Item.X, Top = ItemTop, Right = Item.X + Item.Width, Bottom = ItemTop + Item.Height };
             bool Lit = Win32kMenu.IsLit(Item);
             uint Back = GetItemBackground(Instance, Menu, Item, Canvas);
-            if (Lit || Bar || Selecting)
-                Fill(Instance, Canvas.Hdc, Rect.Left, Rect.Top, Item.Width, Item.Height, Back);
             if (Lit)
+            {
+                Fill(Instance, Canvas.Hdc, Rect.Left, Rect.Top, Item.Width, Item.Height, Back);
                 Outline(Instance, Canvas.Hdc, Rect, Color(Instance, Win32kHelper.COLOR_HIGHLIGHT));
+            }
+            else if (Bar)
+            {
+                // NT: the two colours of a pattern are those of the item here.
+                if (Menu.Background != 0)
+                    Instance.WinHelper.SetDcColors(Canvas.Hdc, Color(Instance, Win32kHelper.COLOR_MENUTEXT), Color(Instance, Win32kHelper.COLOR_MENUBAR));
+                Win32kMenu.FillBackground(Instance, Menu, true, Canvas.Hdc, Rect);
+            }
+            else if (Selecting)
+            {
+                MenuWindow.FillClient(Instance, Menu, Canvas.Hdc, Rect, Canvas.Metrics.LineHeight);
+            }
 
             bool OneColor = IsOneColor(Instance, Menu, Item, Canvas);
             if (OneColor && !Canvas.Inactive)
@@ -329,7 +341,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     MenuGlyphs.DrawSystemBitmap(Instance, Canvas, Item, Left + TextLeft, Top, Text, Back, OneColor);
                 else if (Item.ItemBitmap != Win32kMenu.HbmMenuCallback)
                     DrawImage(Instance, Canvas.Hdc, Item.ItemBitmap, Left + TextLeft, Top + ImageTop, Item.BitmapWidth, Item.BitmapHeight, Text, Back, OneColor, Shift != 0,
-                        Win32kMenu.IsHilited(Item), IsDimmed(Item, Canvas));
+                        Win32kMenu.IsHilited(Item), IsDimmed(Item, Canvas), OnPattern: !Win32kMenu.IsLit(Item) && !Win32kMenu.HasOneColor(Instance, Menu));
             }
 
             if (!Canvas.Bar && Menu.TextLeft != 0)
@@ -405,9 +417,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static void DrawSubMenuArrow(BinaryEmulator Instance, in MenuCanvas Canvas, in GdiClipRect Rect, uint Color)
             => MenuGlyphs.DrawSubMenuArrow(Instance, Canvas.Hdc, Rect, Canvas.Metrics.CheckSize, Color);
 
-        // The pixels below are known, so the mix is made here. A window cannot be read.
+        // The pixels below are known where they have one colour, so the mix is made here. A window cannot be read.
         private static void DrawImage(BinaryEmulator Instance, ulong Hdc, ulong Handle, int X, int Y, int Width, int Height, uint Text, uint Back, bool OneColor, bool Behind,
-            bool Hilited, bool Grayed, bool AsMask = false)
+            bool Hilited, bool Grayed, bool AsMask = false, bool OnPattern = false)
         {
             if (!Win32kHelper.TryGetBitmap(Instance, Handle, out Win32kBitmap Bitmap))
                 return;
@@ -432,11 +444,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 uint Under = HostColor.FromColorRef(Back);
                 uint Ink = HostColor.FromColorRef(Text);
+                uint Mix = Grayed ? GrayedBlend : Win32kHelper.PremultipliedSourceOver;
                 for (int i = 0; i < Count; i++)
                 {
                     uint Pixel = Pixels[i];
                     if (Alpha)
-                        Pixels[i] = HostColor.Blend(Grayed ? GrayedBlend : Win32kHelper.PremultipliedSourceOver, Grayed ? ToGray(Pixel) : Pixel, Under);
+                        Pixels[i] = OnPattern ? Grayed ? ToGray(Pixel) : Pixel : HostColor.Blend(Mix, Grayed ? ToGray(Pixel) : Pixel, Under);
                     else if (OneColor)
                         Pixels[i] = (Pixel & 0xFFFFFF) == 0xFFFFFF ? Under : Ink;
                     else if (Mono || AsMask)
@@ -448,7 +461,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Behind)
                     FillShape(Instance, Hdc, X, Y, Width, Height, Pixels, Under, Text);
                 else
-                    Win32kHelper.BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Pixels, Width, Height, Win32kHelper.SrcCopyRop);
+                    Win32kHelper.BlitBlockToDc(Instance, Hdc, X, Y, Width, Height, Pixels, Width, Height, Win32kHelper.SrcCopyRop, Alpha && OnPattern ? Mix : null);
             }
             finally
             {

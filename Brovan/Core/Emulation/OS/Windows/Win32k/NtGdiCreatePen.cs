@@ -12,9 +12,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Style > Win32kHelper.PenStyleInsideFrame || (Width == int.MinValue && Style != Win32kHelper.PenStyleNull))
             {
-                // NT leaves LastError unchanged on x86.
-                if (Instance.WinHelper.PointerSize == 8)
-                    Instance.SetLastWinError(Win32kHelper.ERROR_INVALID_PARAMETER);
+                Win32kHelper.SetObjectError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
             }

@@ -262,7 +262,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 case Win32kHelper.WM_ERASEBKGND:
                     Win32kHelper.GetClientSize(Instance, Window, out int Width, out int Height);
-                    Fill(Instance, WParam, MakeRect(0, 0, Width, Height), Win32kMenu.GetBackground(Instance, Popup.Menu, false));
+                    FillClient(Instance, Popup.Menu, WParam, MakeRect(0, 0, Width, Height), Popup.Menu.Scrolls ? Win32kMenu.GetScrollBand(Instance, Window) : 0);
                     Result = 1;
                     break;
 
@@ -355,15 +355,29 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static void Fill(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect, uint Color) => Win32kHelper.FillDcRect(Instance, Hdc, Rect, Color);
 
-        private static void Fill(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Color)
-            => Win32kHelper.FillDcRect(Instance, Hdc, MakeRect(X, Y, Width, Height), Color);
+        private static GdiClipRect[] GetSides(in GdiClipRect Rect, int Width) =>
+        [
+            MakeRect(Rect.Left, Rect.Top, Rect.Right - Rect.Left, Width),
+            MakeRect(Rect.Left, Rect.Bottom - Width, Rect.Right - Rect.Left, Width),
+            MakeRect(Rect.Left, Rect.Top, Width, Rect.Bottom - Rect.Top),
+            MakeRect(Rect.Right - Width, Rect.Top, Width, Rect.Bottom - Rect.Top),
+        ];
 
-        private static void Outline(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect, int Width, uint Color)
+        // NT: MNEraseBackground. In a menu that scrolls a pattern goes with the items and starts at the corner of the window.
+        internal static void FillClient(BinaryEmulator Instance, WinMenu Menu, ulong Hdc, in GdiClipRect Rect, int Band)
         {
-            Fill(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Width, Color);
-            Fill(Instance, Hdc, Rect.Left, Rect.Bottom - Width, Rect.Right - Rect.Left, Width, Color);
-            Fill(Instance, Hdc, Rect.Left, Rect.Top, Width, Rect.Bottom - Rect.Top, Color);
-            Fill(Instance, Hdc, Rect.Right - Width, Rect.Top, Width, Rect.Bottom - Rect.Top, Color);
+            if (Menu.Scrolls)
+                FillFrom(Instance, Menu, Hdc, Rect, -FrameWidth, -FrameWidth - Band - GetScroll(Menu));
+            else
+                Win32kMenu.FillBackground(Instance, Menu, false, Hdc, Rect);
+        }
+
+        private static void FillFrom(BinaryEmulator Instance, WinMenu Menu, ulong Hdc, in GdiClipRect Rect, int OriginX, int OriginY)
+        {
+            Instance.WinHelper.ReadDcBrushOrigin(Hdc, out int X, out int Y);
+            Instance.WinHelper.WriteDcBrushOrigin(Hdc, OriginX, OriginY);
+            Win32kMenu.FillBackground(Instance, Menu, false, Hdc, Rect);
+            Instance.WinHelper.WriteDcBrushOrigin(Hdc, X, Y);
         }
 
         private static void DrawFrame(BinaryEmulator Instance, WinWindow Window)
@@ -380,18 +394,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private static void DrawFrame(BinaryEmulator Instance, WinWindow Window, ulong Hdc)
         {
             WinMenu Menu = Window.Popup.Menu;
-            uint Background = Win32kMenu.GetBackground(Instance, Menu, false);
             GdiClipRect Rect = MakeRect(0, 0, (int)Window.Width, (int)Window.Height);
-            Outline(Instance, Hdc, Rect, 1, Instance.WinHelper.GetSystemColor(Win32kHelper.COLOR_BTNSHADOW));
-            Outline(Instance, Hdc, MakeRect(1, 1, Rect.Right - 2, Rect.Bottom - 2), FrameWidth - 1, Background);
+            uint Shadow = Instance.WinHelper.GetSystemColor(Win32kHelper.COLOR_BTNSHADOW);
+            foreach (GdiClipRect Side in GetSides(Rect, 1))
+                Fill(Instance, Hdc, Side, Shadow);
+            foreach (GdiClipRect Side in GetSides(MakeRect(1, 1, Rect.Right - 2, Rect.Bottom - 2), FrameWidth - 1))
+                Win32kMenu.FillBackground(Instance, Menu, false, Hdc, Side);
             if (!Menu.Scrolls)
                 return;
 
             MenuMetrics Metrics = Win32kMenu.GetMetrics(Instance, Window);
             int Band = Metrics.LineHeight;
             int Bottom = Rect.Bottom - FrameWidth - Band;
-            Fill(Instance, Hdc, FrameWidth, FrameWidth, Rect.Right - 2 * FrameWidth, Band, Background);
-            Fill(Instance, Hdc, FrameWidth, Bottom, Rect.Right - 2 * FrameWidth, Band, Background);
+            FillFrom(Instance, Menu, Hdc, MakeRect(FrameWidth, FrameWidth, Rect.Right - 2 * FrameWidth, Band), 0, -GetScroll(Menu));
+            FillFrom(Instance, Menu, Hdc, MakeRect(FrameWidth, Bottom, Rect.Right - 2 * FrameWidth, Band), 0, -GetScroll(Menu));
             MenuGlyphs.DrawScrollArrow(Instance, Hdc, Metrics, FrameWidth, FrameWidth, Up: true, Enabled: Menu.TopItem > 0);
             MenuGlyphs.DrawScrollArrow(Instance, Hdc, Metrics, FrameWidth, Bottom, Up: false, Enabled: Menu.TopItem < Menu.MaxTop);
         }

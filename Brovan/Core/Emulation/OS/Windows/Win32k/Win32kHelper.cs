@@ -92,6 +92,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         public uint ColorRef;
         public int PenWidth;
 
+        // Null for one colour. Hatch is lbHatch, which is a hatch style or what the program gave for the pattern.
+        public BrushPattern Pattern;
+        public ulong Hatch;
+
+        public readonly bool IsTextHatch => !IsPen && Style == Win32kHelper.BrushStyleHatched && Hatch >= Win32kHelper.FirstTextHatch;
+
         public readonly bool IsNull => Style == (IsPen ? Win32kHelper.PenStyleNull : Win32kHelper.BrushStyleNull);
     }
 
@@ -2775,6 +2781,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Win32kPenBrush Found = ResolvePenBrush(Instance, Handle, IsPen);
             if (Handle != 0 && Handle == GetState(Instance).StockObjects[IsPen ? DcPenIndex : DcBrushIndex])
                 Found.ColorRef = Instance.WinHelper.ReadDcObjectColor(Hdc, IsPen);
+            else if (Found.IsTextHatch)
+                Found.ColorRef = GetTextHatchColor(Instance, Hdc, Found.Hatch);
 
             return Found;
         }
@@ -4007,7 +4015,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool FillDcRect(BinaryEmulator Instance, ulong Hdc, in GdiClipRect Rect, uint ColorRef)
         {
-            return IsEmpty(Rect) || FillDcBox(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, PatCopy, ColorRef);
+            return IsEmpty(Rect) || FillDcBox(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, PatCopy,
+                new Win32kPenBrush { ColorRef = ColorRef }, false);
         }
 
         private static void IntersectClipInto(List<GdiClipRect> Target, GdiClipRect[] Clip, in GdiClipRect Bounds)
@@ -5276,20 +5285,20 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static bool PatBltDc(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Rop, ulong Brush)
         {
             Win32kPenBrush Pattern = ResolveDcPenBrush(Instance, Hdc, Brush, false);
-            return DrawsNothing(Pattern, Rop) || FillDcBox(Instance, Hdc, X, Y, Width, Height, Rop, Pattern.ColorRef);
+            return DrawsNothing(Pattern, Rop) || FillDcBox(Instance, Hdc, X, Y, Width, Height, Rop, Pattern, false);
         }
 
-        private static bool FillDcBox(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Rop, uint ColorRef)
+        private static bool FillDcBox(BinaryEmulator Instance, ulong Hdc, int X, int Y, int Width, int Height, uint Rop, in Win32kPenBrush Brush, bool KeepsGround)
         {
             if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) || Dc.IsPlain)
-                return PatBltDcPixels(Instance, Hdc, X, Y, Width, Height, Rop, ColorRef);
+                return FillDcPixels(Instance, Hdc, X, Y, Width, Height, Rop, Brush, KeepsGround);
 
             DcTransform Transform = GetDcTransform(Instance, Dc, out _);
             GdiClipRect Box = new GdiClipRect { Left = X, Top = Y, Right = unchecked(X + Width), Bottom = unchecked(Y + Height) };
             if (Transform.KeepsAxes)
             {
                 Box = ShiftRect(Transform.ToDeviceBox(Box), -(long)Transform.OriginX, -(long)Transform.OriginY);
-                return PatBltDcPixels(Instance, Hdc, Box.Left, Box.Top, Box.Right - Box.Left, Box.Bottom - Box.Top, Rop, ColorRef);
+                return FillDcPixels(Instance, Hdc, Box.Left, Box.Top, Box.Right - Box.Left, Box.Bottom - Box.Top, Rop, Brush, KeepsGround);
             }
 
             GetDcDeviceExtent(Instance, Dc, out GdiClipRect Extent);
@@ -5299,8 +5308,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             foreach (GdiClipRect Part in Area)
             {
-                if (!PatBltDcPixels(Instance, Hdc, Part.Left - Transform.OriginX, Part.Top - Transform.OriginY, Part.Right - Part.Left, Part.Bottom - Part.Top,
-                        Rop, ColorRef))
+                if (!FillDcPixels(Instance, Hdc, Part.Left - Transform.OriginX, Part.Top - Transform.OriginY, Part.Right - Part.Left, Part.Bottom - Part.Top,
+                        Rop, Brush, KeepsGround))
                     return false;
             }
 
@@ -6346,9 +6355,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static bool PaintRegion(BinaryEmulator Instance, ulong Hdc, List<GdiClipRect> Rects, uint Rop, ulong Brush)
         {
+            Win32kPenBrush Paint = ResolveDcPenBrush(Instance, Hdc, Brush, false);
+            if (DrawsNothing(Paint, Rop))
+                return true;
+
+            bool Keeps = KeepsGround(Instance, Hdc, Paint);
             foreach (GdiClipRect Rect in Rects)
             {
-                if (!PatBltDc(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, Rop, Brush))
+                if (!FillDcBox(Instance, Hdc, Rect.Left, Rect.Top, Rect.Right - Rect.Left, Rect.Bottom - Rect.Top, Rop, Paint, Keeps))
                     return false;
             }
 
@@ -6695,11 +6709,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Source.Length < Count)
                 return false;
 
-            Win32kPenBrush Pattern = ResolveDcPenBrush(Instance, Hdc, Instance.WinHelper.ReadDcSelectedBrush(Hdc), false);
-            if (DrawsNothing(Pattern, Rop))
+            Win32kPenBrush Brush = ResolveDcPenBrush(Instance, Hdc, Instance.WinHelper.ReadDcSelectedBrush(Hdc), false);
+            if (DrawsNothing(Brush, Rop))
                 return true;
 
-            uint PatternPixel = HostColor.FromColorRef(Pattern.ColorRef);
+            if (Brush.Pattern != null && RopUsesPattern(Rop))
+                return BlitWithPattern(Instance, Dc, X, Y, Width, Height, Source, SourceWidth, SourceHeight, Rop, Brush, Stored);
+
+            return BlitPixelsToDc(Instance, Dc, X, Y, Width, Height, Source, Owned, Pooled, SourceWidth, SourceHeight, Rop, Blend, Stored,
+                HostColor.FromColorRef(Brush.ColorRef), out Taken);
+        }
+
+        private static bool BlitPixelsToDc(BinaryEmulator Instance, Win32kDeviceContext Dc, int X, int Y, int Width, int Height, ReadOnlySpan<uint> Source, uint[] Owned,
+            bool Pooled, int SourceWidth, int SourceHeight, uint Rop, uint? Blend, bool Stored, uint PatternPixel, out bool Taken)
+        {
+            Taken = false;
+            int Count = SourceWidth * SourceHeight;
             if (TryGetDcBitmap(Instance, Dc, out Win32kBitmap Target) && CanBlitBitmap(Target))
             {
                 DcTransform Transform = GetDcTransform(Instance, Dc, out _);
@@ -6731,7 +6756,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             Taken = true;
-            Instance.WinHelper.EnqueueGdiBlit(Hwnd, Hdc, X, Y, X + Width, Y + Height, Owned, Pooled, SourceWidth, SourceHeight, Rop, WindowBlend);
+            Instance.WinHelper.EnqueueGdiBlit(Hwnd, Dc.Handle, X, Y, X + Width, Y + Height, Owned, Pooled, SourceWidth, SourceHeight, Rop, WindowBlend);
             return true;
         }
 
