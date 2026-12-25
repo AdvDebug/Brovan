@@ -223,8 +223,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             string FullName = AppId.StringValues[0];
             string ApplicationId = AppId.StringValues[1];
             List<InstalledPackage> Installed = EnumerateInstalledPackages(Helper);
-            if (!TryFindByFullName(Instance, Installed, FullName, out AppxPackage Package))
+            if (!TryFindByFullName(Instance, Installed, FullName, out AppxPackage Package) &&
+                !(TryFindAroundImage(Instance, Instance.GuestImagePath, out Package) && string.Equals(Package.FullName, FullName, StringComparison.OrdinalIgnoreCase)))
+            {
+                Utils.LogError($"[-] AppX: {FullName} is not found, so this process has its token and not its packages.");
                 return null;
+            }
 
             // A broker runs with an application id that the manifest does not declare.
             AppxApplication Application = Package.Applications.Find(App => string.Equals(App.Id, ApplicationId, StringComparison.OrdinalIgnoreCase));
@@ -233,39 +237,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static bool TryFindByImage(BinaryEmulator Instance, string GuestImagePath, out AppxPackage Package, out AppxApplication Application)
         {
-            Package = null;
             Application = null;
-            if (string.IsNullOrEmpty(GuestImagePath))
+            if (!TryFindAroundImage(Instance, GuestImagePath, out Package))
                 return false;
 
             string ImagePath = GuestImagePath.Replace('/', '\\');
-            string PackageRoot = GeneralHelper.IO.GetWindowsDirectoryName(ImagePath);
-
-            for (int Depth = 0; Depth < MaxManifestSearchDepth && !string.IsNullOrEmpty(PackageRoot); Depth++)
-            {
-                string ManifestPath = CombineWindowsPath(PackageRoot, ManifestName);
-                if (TryReadHostFile(ManifestPath, MaxManifestBytes, out byte[] Manifest))
-                {
-                    Package = ParseManifest(Instance, Manifest, ManifestPath);
-                    if (Package == null)
-                        return false;
-
-                    string Relative = ImagePath.Substring(PackageRoot.TrimEnd('\\').Length).TrimStart('\\');
-                    Application = Package.Applications.Find(App =>
-                        string.Equals(App.Executable?.Replace('/', '\\'), Relative, StringComparison.OrdinalIgnoreCase));
-                    break;
-                }
-
-                string Parent = GeneralHelper.IO.GetWindowsDirectoryName(PackageRoot.TrimEnd('\\'));
-                if (string.IsNullOrEmpty(Parent) || string.Equals(Parent, PackageRoot, StringComparison.OrdinalIgnoreCase))
-                    break;
-
-                PackageRoot = Parent;
-            }
-
-            if (Package == null)
-                return false;
-
+            string Relative = ImagePath.Substring(Package.InstallPath.Length).TrimStart('\\');
+            Application = Package.Applications.Find(App => string.Equals(App.Executable?.Replace('/', '\\'), Relative, StringComparison.OrdinalIgnoreCase));
             if (Application == null)
             {
                 Instance.TriggerEventMessage($"[-] AppX: {Package.FullName} declares no application for \"{ImagePath}\", running without package identity.", LogFlags.Issues);
@@ -278,33 +256,53 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
-            Package.InstallPath = PackageRoot.TrimEnd('\\');
-            Package.Origin = DetermineOrigin(Instance, Package.InstallPath);
             return true;
         }
 
+        private static bool TryFindAroundImage(BinaryEmulator Instance, string GuestImagePath, out AppxPackage Package)
+        {
+            Package = null;
+            string PackageRoot = string.IsNullOrEmpty(GuestImagePath) ? null : GeneralHelper.IO.GetWindowsDirectoryName(GuestImagePath.Replace('/', '\\'));
+            for (int Depth = 0; Depth < MaxManifestSearchDepth && !string.IsNullOrEmpty(PackageRoot); Depth++)
+            {
+                string ManifestPath = CombineWindowsPath(PackageRoot, ManifestName);
+                if (TryReadHostFile(ManifestPath, MaxManifestBytes, out byte[] Manifest))
+                {
+                    Package = ParseManifest(Instance, Manifest, ManifestPath);
+                    if (Package == null)
+                        return false;
+
+                    Package.InstallPath = PackageRoot.TrimEnd('\\');
+                    Package.Origin = DetermineOrigin(Instance, Package.InstallPath);
+                    return true;
+                }
+
+                string Parent = GeneralHelper.IO.GetWindowsDirectoryName(PackageRoot.TrimEnd('\\'));
+                if (string.IsNullOrEmpty(Parent) || string.Equals(Parent, PackageRoot, StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                PackageRoot = Parent;
+            }
+
+            return false;
+        }
+
+        // NT: a standard user may open a package folder by name but not list the store.
         private static bool TryFindByFullName(BinaryEmulator Instance, List<InstalledPackage> Installed, string FullName, out AppxPackage Package)
         {
             Package = null;
-            foreach (InstalledPackage Candidate in Installed)
-            {
-                if (!string.Equals(Candidate.FullName, FullName, StringComparison.OrdinalIgnoreCase))
-                    continue;
+            int Record = Installed.FindIndex(Candidate => string.Equals(Candidate.FullName, FullName, StringComparison.OrdinalIgnoreCase));
+            string ManifestPath = Record >= 0 ? Installed[Record].ManifestPath : PackageStore + "\\" + FullName + "\\" + ManifestName;
+            if (!TryReadHostFile(ManifestPath, MaxManifestBytes, out byte[] Manifest))
+                return false;
 
-                if (!TryReadHostFile(Candidate.ManifestPath, MaxManifestBytes, out byte[] Manifest))
-                    break;
+            Package = ParseManifest(Instance, Manifest, ManifestPath);
+            if (Package == null)
+                return false;
 
-                Package = ParseManifest(Instance, Manifest, Candidate.ManifestPath);
-                if (Package == null)
-                    return false;
-
-                Package.InstallPath = GeneralHelper.IO.GetWindowsDirectoryName(Candidate.ManifestPath).TrimEnd('\\');
-                Package.Origin = DetermineOrigin(Instance, Package.InstallPath);
-                return true;
-            }
-
-            Instance.TriggerEventMessage($"[-] AppX: {FullName} is not installed.", LogFlags.Issues);
-            return false;
+            Package.InstallPath = GeneralHelper.IO.GetWindowsDirectoryName(ManifestPath).TrimEnd('\\');
+            Package.Origin = DetermineOrigin(Instance, Package.InstallPath);
+            return true;
         }
 
         private static AppxProcessIdentity TryBuildIdentity(BinaryEmulator Instance, AppxPackage Package, AppxApplication Application, WinToken Token,
