@@ -26,7 +26,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint FileAllInformationNameOffset = 0x64;
 
         // ntoskrnl IopQueryOperationLength and IopQuerySetAlignmentRequirement, indexed by information class.
-        private static ReadOnlySpan<byte> QueryOperationLength =>
+        internal static ReadOnlySpan<byte> QueryOperationLength =>
         [
             0x00, 0x00, 0x00, 0x00, 0x28, 0x18, 0x08, 0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00,
             0x04, 0x04, 0x68, 0x00, 0x00, 0x08, 0x20, 0x08, 0x28, 0x10, 0x18, 0x00, 0x10, 0x48, 0x00, 0x00,
@@ -47,7 +47,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         ];
 
         // The checks and their order follow IopValidateQueryInformationParameters in ntoskrnl.
-        private static NTSTATUS ValidateParameters(BinaryEmulator Instance, ulong IoStatusBlock, ulong FileInformation, uint Length, uint FileInformationClass, bool Realigned)
+        internal static NTSTATUS ValidateParameters(BinaryEmulator Instance, ulong IoStatusBlock, ulong FileInformation, uint Length, uint FileInformationClass, bool Realigned)
         {
             if (FileInformationClass >= (uint)QueryOperationLength.Length || QueryOperationLength[(int)FileInformationClass] == 0)
                 return NTSTATUS.STATUS_INVALID_INFO_CLASS;
@@ -441,7 +441,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             ulong Hash = WinFile.MakeFileId(File.Path);
 
-            Instance._emulator.WriteMemory(FileInformation + 0x00, 0x1234ABCDu);
+            Instance._emulator.WriteMemory(FileInformation + 0x00, WindowsStorageDeviceSupport.VolumeSerialNumber, 8);
             Instance._emulator.WriteMemory(FileInformation + 0x08, Hash, 8);
             Instance._emulator.WriteMemory(FileInformation + 0x10, 0UL, 8);
 

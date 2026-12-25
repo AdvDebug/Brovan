@@ -45,54 +45,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Probed != NTSTATUS.STATUS_SUCCESS)
                 return Probed;
 
-            if (ObjectAttributesPtr == 0)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-
-            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong AttributesRoot, out string Name, out string FullName, out NTSTATUS ObjectNameStatus))
-                return ObjectNameStatus;
-
-            if (string.IsNullOrEmpty(Name))
-                return NTSTATUS.STATUS_OBJECT_NAME_INVALID;
-
-            string EmulatedPath = Instance.WinHelper.ResolveWindowsFilePath(FullName, AttributesRoot);
-            if (string.IsNullOrEmpty(EmulatedPath))
-                return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
-
-            if (Instance.WinHelper.IsMissingDrive(EmulatedPath))
-                return NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
-
-            if (Instance.WinHelper.IsNameDeletePending(EmulatedPath))
-                return NTSTATUS.STATUS_DELETE_PENDING;
-
-            bool Found;
-            bool Readable;
-            string HostPath;
-            GeneralHelper.IO.HostEntryData Data;
-            bool ParentExists;
-            using (Instance.WinHelper.LeaveKernelLock())
-                Found = LookUpHostAttributes(EmulatedPath, out Readable, out HostPath, out Data, out ParentExists);
-
-            if (!Found)
+            NTSTATUS Status = Find(Instance, ObjectAttributesPtr, out string EmulatedPath, out _, out GeneralHelper.IO.HostEntryData Data);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
             {
-                if (!Readable)
-                    return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
-
-                if (!Instance.WinHelper.IsSyntheticDirectory(EmulatedPath))
-                {
-                    if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
-                        Instance.TriggerEventMessage($"[!] {SyscallName}: file not found: Name=\"{Name}\", FullName=\"{FullName}\", SyntheticDir=\"{EmulatedPath}\".", LogFlags.Syscall);
-                    return ParentExists
-                        ? NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND
-                        : NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
-                }
-
-                long Now = DateTime.UtcNow.ToFileTimeUtc();
-                if (!WriteInformation(Instance, FileInformationPtr, NetworkOpen, Now, Now, Now, 0, FileAttributes.Directory))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
                 if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
-                    Instance.TriggerEventMessage($"[+] {SyscallName}: Name=\"{Name}\", FullName=\"{FullName}\", SyntheticDir=\"{EmulatedPath}\".", LogFlags.Syscall);
-                return NTSTATUS.STATUS_SUCCESS;
+                    Instance.TriggerEventMessage($"[!] {SyscallName}: \"{EmulatedPath}\" gives {Status}.", LogFlags.Syscall);
+                return Status;
             }
 
             FileAttributes Attributes = Data.Attributes;
@@ -110,7 +68,53 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
-                Instance.TriggerEventMessage($"[+] {SyscallName}: Name=\"{Name}\", FullName=\"{FullName}\", HostPath=\"{HostPath}\".", LogFlags.Syscall);
+                Instance.TriggerEventMessage($"[+] {SyscallName}: \"{EmulatedPath}\".", LogFlags.Syscall);
+
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        internal static NTSTATUS Find(BinaryEmulator Instance, ulong ObjectAttributesPtr, out string EmulatedPath, out string HostPath,
+            out GeneralHelper.IO.HostEntryData Data)
+        {
+            EmulatedPath = null;
+            HostPath = null;
+            Data = default;
+            if (ObjectAttributesPtr == 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            if (!Instance.WinHelper.TryReadObjectAttributesName(ObjectAttributesPtr, out ulong AttributesRoot, out string Name, out string FullName, out NTSTATUS ObjectNameStatus))
+                return ObjectNameStatus;
+
+            if (string.IsNullOrEmpty(Name))
+                return NTSTATUS.STATUS_OBJECT_NAME_INVALID;
+
+            EmulatedPath = Instance.WinHelper.ResolveWindowsFilePath(FullName, AttributesRoot);
+            if (string.IsNullOrEmpty(EmulatedPath))
+                return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+
+            if (Instance.WinHelper.IsMissingDrive(EmulatedPath))
+                return NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
+
+            if (Instance.WinHelper.IsNameDeletePending(EmulatedPath))
+                return NTSTATUS.STATUS_DELETE_PENDING;
+
+            bool Found;
+            bool Readable;
+            bool ParentExists;
+            using (Instance.WinHelper.LeaveKernelLock())
+                Found = LookUpHostAttributes(EmulatedPath, out Readable, out HostPath, out Data, out ParentExists);
+
+            if (!Found)
+            {
+                if (!Readable)
+                    return NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND;
+
+                if (!Instance.WinHelper.IsSyntheticDirectory(EmulatedPath))
+                    return ParentExists ? NTSTATUS.STATUS_OBJECT_NAME_NOT_FOUND : NTSTATUS.STATUS_OBJECT_PATH_NOT_FOUND;
+
+                long Now = DateTime.UtcNow.ToFileTimeUtc();
+                Data = new GeneralHelper.IO.HostEntryData(FileAttributes.Directory, Now, Now, Now, 0);
+            }
 
             return NTSTATUS.STATUS_SUCCESS;
         }

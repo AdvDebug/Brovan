@@ -18,11 +18,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int MaximumInformationBytes = 64;
         private const int HostFailure = -1;
 
-        private const uint FILE_DEVICE_DISK = 0x00000007;
+        internal const uint FILE_DEVICE_DISK = 0x00000007;
         private const uint FILE_DEVICE_CONSOLE = 0x00000050;
         private const uint FILE_DEVICE_NAMED_PIPE = 0x00000011;
         internal const uint FILE_DEVICE_NULL = 0x00000015;
-        private const uint FILE_DEVICE_SECURE_OPEN = 0x00000100;
+        internal const uint FILE_DEVICE_SECURE_OPEN = 0x00000100;
         private const uint FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL = 0x00020000;
         private const uint FILE_CASE_SENSITIVE_SEARCH = 0x00000001;
         private const uint FILE_CASE_PRESERVED_NAMES = 0x00000002;
