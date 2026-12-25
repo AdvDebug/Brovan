@@ -9099,6 +9099,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return;
             }
 
+            if (Message == WM_SYSCOMMAND)
+            {
+                PostMessage(Instance, Root, Message, WParam, LParam);
+                return;
+            }
+
             if (Message == HostEventQueue.RawMouseMotion)
             {
                 ulong RawTarget = Instance.WinHelper.GetForegroundWindow();
@@ -10121,6 +10127,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint HtError = unchecked((uint)-2);
         internal const uint HtClient = 1;
         internal const uint HtCaption = 2;
+        internal const uint HtSysMenu = 3;
         internal const uint HtMenu = 5;
         private const uint HtMinButton = 8;
         private const uint HtMaxButton = 9;
@@ -10158,6 +10165,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 };
             }
 
+            if (Hit is HtMenu or HtSysMenu)
+                return Message == WM_NCLBUTTONDBLCLK && Hit == HtSysMenu ? ScClose : MenuLoop.ScMouseMenu | Hit;
+
             if (Message == WM_NCLBUTTONDBLCLK && Hit == HtCaption)
                 return (Window.Style & WindowStyleMaximizeBox) == 0 ? 0 : Window.Maximized ? ScRestore : ScMaximize;
 
@@ -10183,8 +10193,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             uint Detail = Command & 0xF;
             switch (Command & 0xFFF0)
             {
-                case ScMove when Detail == HtCaption:
-                case ScSize when Detail != 0 && Detail <= HtBottomRight - HtLeft + 1:
+                case ScMove when Detail is 0 or HtCaption:
+                case ScSize when Detail <= HtBottomRight - HtLeft + 1:
                     if (Window.ParentHwnd == 0 && !Window.Maximized)
                         Instance.WinHelper.GuiManager?.EnqueueFrameDrag(Window.Hwnd, Command);
                     return;
@@ -10352,7 +10362,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: GetWindowBordersWithDpiAwareness.
-        private static void GetOuterFrame(BinaryEmulator Instance, WinWindow Window, out int Border, out int Caption)
+        internal static void GetOuterFrame(BinaryEmulator Instance, WinWindow Window, out int Border, out int Caption)
         {
             uint Style = Window.Style;
             uint ExStyle = Window.ExStyle;
@@ -13147,7 +13157,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return true;
             }
 
-            return false;
+            return MenuKeys.TryHandle(Instance, Window, Message, WParam, LParam, out Status);
         }
 
         internal static ulong HandleMessageCall(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool Ansi, out bool Deferred)
@@ -13282,6 +13292,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 case WM_CLOSE:
                     Instance.WinHelper.DestroyWindow(Window.Hwnd, 0, out Deferred);
+                    return 0;
+
+                // NT: xxxDWP_DoCancelMode.
+                case WM_CANCELMODE:
+                    Deferred = GetCaptureOfThread(Instance, Window.OwnerThreadId) == Window.Hwnd && MoveCapture(Instance, 0, 0);
                     return 0;
 
                 case WM_MOUSEWHEEL:

@@ -987,30 +987,54 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Instance.WinHelper.GetSystemColor(Line));
             }
 
-            IntPtr Font = Instance.WinHelper.EnsureDefaultTextFont(Win32kDpi.GetDpi(Window.DpiContext));
+            MenuCanvas Canvas = GetBarCanvas(Instance, Window, Hdc);
             foreach (WinMenuItem Item in Menu.Items)
             {
-                if (Item.Text == null || (Item.Type & (MftSeparator | MftOwnerDraw | MftBitmap)) != 0 || Item.Y >= Bottom)
-                    continue;
-
-                string Text = GetBarText(Item.Text);
-                if (Text.Length == 0 || !Instance.WinHelper.MeasureText(Font, Text, out int TextWidth, out int TextHeight))
-                    continue;
-
-                GdiClipRect Bounds = new GdiClipRect
-                {
-                    Left = Item.X,
-                    Top = Item.Y,
-                    Right = Math.Min(Item.X + Item.Width, Rect.Left + Width),
-                    Bottom = Math.Min(Item.Y + Item.Height, Bottom),
-                };
-                int Color = (Item.State & MfsDisabledGrayed) != 0 ? Win32kHelper.COLOR_GRAYTEXT : Win32kHelper.COLOR_MENUTEXT;
-                Instance.WinHelper.EnqueueTextRender(Window.Hwnd, Hdc, Font, Text, Item.X + (Item.Width - TextWidth) / 2,
-                    Item.Y + (Item.Height - TextHeight) / 2, Bounds.Left, Bounds.Top, Bounds.Right, Bounds.Bottom, ITextMetricsSupport.EtoClipped,
-                    Instance.WinHelper.GetSystemColor(Color), 0, false);
+                if ((Item.Type & (MftSeparator | MftOwnerDraw)) == 0 && Item.Y < Bottom)
+                    MenuDrawing.DrawPlainItem(Instance, Menu, Item, Canvas, Item.Y, false);
             }
 
             return Area;
+        }
+
+        internal static MenuCanvas GetBarCanvas(BinaryEmulator Instance, WinWindow Window, ulong Hdc)
+            => new(Hdc, GetMetrics(Instance, Window), true, Window.MenuUnderlines, Window.Hwnd);
+
+        internal static void RedrawBar(BinaryEmulator Instance, WinWindow Window)
+        {
+            if (!Window.Visible || GetBarHeight(Window) == 0)
+                return;
+
+            ulong Hdc = Win32kHelper.CreateDeviceContext(Instance, Window.Hwnd, true);
+            if (Hdc == 0)
+                return;
+
+            Win32kHelper.GetHostFrameInsets(Instance, Window, out int Left, out int Top, out int Right, out int Bottom);
+            DrawBar(Instance, Window, Hdc, new GdiClipRect { Left = Left, Top = Top, Right = (int)Window.Width - Right, Bottom = (int)Window.Height - Bottom });
+            Win32kHelper.ReleaseDeviceContext(Instance, Hdc);
+        }
+
+        // NT: xxxDrawMenuBarUnderlines.
+        internal static void SetBarUnderlines(BinaryEmulator Instance, WinWindow Window, bool Shown)
+        {
+            if (Window.MenuUnderlines == Shown)
+                return;
+
+            Window.MenuUnderlines = Shown;
+            RedrawBar(Instance, Window);
+        }
+
+        // NT: MNPositionSysMenu. The one item of the system menu lies where the caption shows the icon.
+        internal static void PlaceSystemMenu(BinaryEmulator Instance, WinWindow Window)
+        {
+            if (Window.SystemMenu is not { Items.Count: > 0 } Menu)
+                return;
+
+            Win32kHelper.GetOuterFrame(Instance, Window, out int Border, out int Caption);
+            WinMenuItem Item = Menu.Items[0];
+            int Size = Math.Max(Caption - 1, 0);
+            (Item.X, Item.Y, Item.Width, Item.Height) = (Border, Border, Size, Size);
+            (Menu.Width, Menu.Height, Menu.Notify) = (Size, Size, Window.Hwnd);
         }
 
         internal static MenuMetrics GetMetrics(BinaryEmulator Instance, WinWindow Window)
@@ -1258,7 +1282,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: MNFindItemInColumn. The nearest item of the next column.
-        internal static int FindItemBeside(WinMenu Menu, int Index, int Step)
+        internal static int FindItemBeside(WinMenu Menu, int Index, int Step, bool Rows = false)
         {
             int First = FindNextItem(Menu, -1, Step);
             if (First < 0 || (uint)Index >= (uint)Menu.Items.Count)
@@ -1276,7 +1300,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 int X = Math.Abs(Menu.Items[Index].X - From.X);
                 int Y = Math.Abs(Menu.Items[Index].Y - From.Y);
-                if (Y < BestY && X != 0 && X <= BestX)
+                if (Y < BestY && (Rows || X != 0) && X <= BestX)
                     (Best, BestX, BestY) = (Index, X, Y);
             }
 

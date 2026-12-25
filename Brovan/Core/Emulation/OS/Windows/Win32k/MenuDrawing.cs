@@ -67,6 +67,30 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 yield break;
             }
 
+            DrawPlainItem(Instance, Menu, Item, Canvas, ItemTop, Selecting);
+            if (Item.ItemBitmap == Win32kMenu.HbmMenuCallback)
+            {
+                int Left = GetImageLeft(Menu, Item, Canvas);
+                int Top = (Item.Height - Item.BitmapHeight) / 2;
+                GdiClipRect Image = new() { Left = Left, Top = Top, Right = Left + Item.BitmapWidth, Bottom = Top + Item.BitmapHeight };
+                if (!Instance.WinHelper.MoveDcOrigin(Canvas.Hdc, Rect.Left, Rect.Top))
+                    yield break;
+
+                try
+                {
+                    yield return AskOwner(Instance, Menu, Item, Canvas, Image, false);
+                }
+                finally
+                {
+                    Instance.WinHelper.MoveDcOrigin(Canvas.Hdc, -Rect.Left, -Rect.Top);
+                }
+            }
+        }
+
+        internal static void DrawPlainItem(BinaryEmulator Instance, WinMenu Menu, WinMenuItem Item, in MenuCanvas Canvas, int ItemTop, bool Selecting)
+        {
+            bool Bar = Canvas.Bar;
+            GdiClipRect Rect = new() { Left = Item.X, Top = ItemTop, Right = Item.X + Item.Width, Bottom = ItemTop + Item.Height };
             bool Hilited = (Item.State & Win32kMenu.MfsHilite) != 0;
             uint Back = Hilited ? Color(Instance, Win32kHelper.COLOR_MENUHILIGHT) : Win32kMenu.GetBackground(Instance, Menu, Bar);
             if (Hilited || Bar || Selecting)
@@ -88,23 +112,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             DrawContent(Instance, Menu, Item, Canvas, ItemTop, 0, Text, Back, OneColor: Embossed);
-            if (Item.ItemBitmap == Win32kMenu.HbmMenuCallback)
-            {
-                int Left = GetImageLeft(Menu, Item, Canvas);
-                int Top = (Item.Height - Item.BitmapHeight) / 2;
-                GdiClipRect Image = new() { Left = Left, Top = Top, Right = Left + Item.BitmapWidth, Bottom = Top + Item.BitmapHeight };
-                if (!Instance.WinHelper.MoveDcOrigin(Canvas.Hdc, Rect.Left, Rect.Top))
-                    yield break;
-
-                try
-                {
-                    yield return AskOwner(Instance, Menu, Item, Canvas, Image, false);
-                }
-                finally
-                {
-                    Instance.WinHelper.MoveDcOrigin(Canvas.Hdc, -Rect.Left, -Rect.Top);
-                }
-            }
         }
 
         // DRAWITEMSTRUCT.

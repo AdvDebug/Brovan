@@ -155,6 +155,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const ushort HidUsagePageGeneric = 0x01;
         private const ushort HidUsageMouse = 0x02;
         private const int HTCLIENT = 1;
+        private const int HTSYSMENU = 3;
         private static readonly IntPtr IDC_ARROW = new(32512);
         private const uint WM_LBUTTONDOWN = 0x0201;
         private const uint WM_LBUTTONUP = 0x0202;
@@ -2447,9 +2448,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 Enter();
                 bool Held = GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) != 0 ? VK_RBUTTON : VK_LBUTTON) < 0;
-                if (Held && GetCursorPos(out POINT Point))
+                if ((Held || IsByKeyboard(command)) && GetCursorPos(out POINT Point))
                     _frameDrag = PostMessageW(_hwnd, WM_SYSCOMMAND, new IntPtr(command), PackPoint(Point));
             }
+
+            // The command of a system menu names no edge and no caption.
+            private static bool IsByKeyboard(uint command) => (command & 0xF) == 0;
 
             private static IntPtr PackPoint(in POINT Point) => new IntPtr((Point.Y << 16) | (Point.X & 0xFFFF));
 
@@ -2520,7 +2524,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 ReleaseCapture();
                 IntPtr Result = _manager.RunHostLoop(_hwnd, WM_SYSCOMMAND, command, point);
                 POINT Origin = new POINT { X = 0, Y = 0 };
-                if (GetCursorPos(out POINT End) && ClientToScreen(_hwnd, ref Origin))
+                if (!IsByKeyboard(unchecked((uint)(long)command)) && GetCursorPos(out POINT End) && ClientToScreen(_hwnd, ref Origin))
                     HostEventQueue.EnqueuePointer(WM_LBUTTONUP, 0, HostEventQueue.MakeLParam(End.X - Origin.X, End.Y - Origin.Y), _guestWindow, Origin.X, Origin.Y);
                 return Result;
             }
@@ -2889,16 +2893,19 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                         break;
 
-                    // A lone Alt or F10 starts a modal menu loop that takes the next key from the guest. Alt+Space
-                    // still opens the system menu.
+                    // The guest opens the menus of its windows itself, the system menu too.
                     case WM_SYSCOMMAND:
                         if (_frameDrag)
                             return RunFrameDrag(wParam, lParam);
 
-                        if ((unchecked((uint)(long)wParam) & 0xFFF0) == SC_KEYMENU && (unchecked((uint)(long)lParam) & 0xFFFF) != ' ')
+                        if ((unchecked((uint)(long)wParam) & 0xFFF0) == SC_KEYMENU)
                             return IntPtr.Zero;
 
                         return _manager.RunHostLoop(_hwnd, msg, wParam, lParam);
+
+                    case WM_NCLBUTTONDOWN when unchecked((int)(long)wParam) == HTSYSMENU:
+                        HostEventQueue.Enqueue(WM_SYSCOMMAND, SC_KEYMENU, ' ', _guestWindow);
+                        return IntPtr.Zero;
 
                     case WM_NCLBUTTONDOWN:
                     case WM_NCRBUTTONDOWN:

@@ -28,14 +28,34 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal WinMenu Menu { get; private set; }
 
+        // The menu that a bar switches to: its system menu, or the bar while the system menu is open.
+        internal WinMenu Alternate { get; private set; }
+
         internal MenuPopup(MenuLoop Loop, WinMenu Menu)
         {
             this.Loop = Loop;
             this.Menu = Menu;
-            Win32kMenu.Hold(Menu);
+            if (Menu != null)
+                Win32kMenu.Hold(Menu);
         }
 
-        internal WinMenuItem Item(int Index) => (uint)Index < (uint)Menu.Items.Count ? Menu.Items[Index] : null;
+        internal void SetBarMenus(WinMenu Main, WinMenu Other, bool System)
+        {
+            Menu = Main;
+            Alternate = Other;
+            IsSystemMenu = System;
+            Win32kMenu.Hold(Main);
+            if (Other != null)
+                Win32kMenu.Hold(Other);
+        }
+
+        internal void SwitchMenus()
+        {
+            (Menu, Alternate) = (Alternate, Menu);
+            IsSystemMenu = !IsSystemMenu;
+        }
+
+        internal WinMenuItem Item(int Index) => Menu != null && (uint)Index < (uint)Menu.Items.Count ? Menu.Items[Index] : null;
 
         // Runs no guest code. The loop finds the popup gone.
         internal void Release(BinaryEmulator Instance)
@@ -55,6 +75,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Loop.Active == this)
                 Loop.Active = Previous is { IsMenuBar: false } ? Previous : null;
 
+            LetGo(Instance, Menu);
+            LetGo(Instance, Alternate);
+        }
+
+        private static void LetGo(BinaryEmulator Instance, WinMenu Menu)
+        {
+            if (Menu == null)
+                return;
+
             Win32kMenu.ClearHilite(Instance, Menu);
             Win32kMenu.LetGo(Instance, Menu);
         }
@@ -64,11 +93,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     {
         internal readonly MenuPopup Popup;
         internal readonly int Item;
+        internal readonly bool Alternate;
 
-        internal MenuHit(MenuPopup Popup, int Item)
+        internal MenuHit(MenuPopup Popup, int Item, bool Alternate = false)
         {
             this.Popup = Popup;
             this.Item = Item;
+            this.Alternate = Alternate;
         }
     }
 
@@ -100,6 +131,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint WM_MENUCOMMAND = 0x0126;
         private const uint WM_ENTERMENULOOP = 0x0211;
         private const uint WM_EXITMENULOOP = 0x0212;
+        private const uint WM_NEXTMENU = 0x0213;
         private const uint WM_INITMENU = 0x0116;
         private const uint WM_INITMENUPOPUP = 0x0117;
         private const uint WM_UNINITMENUPOPUP = 0x0125;
@@ -184,6 +216,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             this.Instance = Instance;
             this.Notify = Notify.Hwnd;
             this.Outer = Outer;
+            Activation = Instance.WinHelper.ActivationChanges;
         }
 
         internal static MenuLoop Of(EmulatedThread Thread) => WinEmulatedThread.TryGetState(Thread)?.MenuLoop;
@@ -321,6 +354,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Win32kHelper.ForgetCapture(Instance, Notify);
 
             HoldsCapture = false;
+            if (Root.IsMenuBar && NotifyWindow is { } Owner && Root.Item(Root.Selected) != null)
+                Win32kMenu.RedrawBar(Instance, Owner);
+
             for (MenuPopup Popup = Root; Popup != null;)
             {
                 MenuPopup Next = Popup.Next;
@@ -356,11 +392,39 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return Win32kHelper.MoveCapture(E, Notify, 0);
             });
             yield return RoutineStep.Send(Notify, WM_SETCURSOR, Notify, MsgfMenu);
+            if (Root.IsMenuBar)
+            {
+                yield return RoutineStep.Do(E => NotifyWindow is { SystemMenu: null } Window && Win32kMenu.GetSystemMenu(E, Window, false, out _));
+                if (!TryTakeBarMenus())
+                {
+                    yield return RoutineStep.Do(GiveCaptureBack);
+                    R.Answer = 0;
+                    yield break;
+                }
+            }
+
             if (!NoNotify)
                 yield return RoutineStep.Send(Notify, WM_INITMENU, Root.Menu.Handle, 0);
 
             ByPosition = (Root.Menu.Flags & Win32kMenu.MnsNotifyByPos) != 0;
             R.Answer = NotifyWindow == null || Root.Gone ? 0u : 1u;
+        }
+
+        // NT: xxxGetInitMenuParam. A child has its system menu only.
+        private bool TryTakeBarMenus()
+        {
+            if (NotifyWindow is not { } Window)
+                return false;
+
+            WinMenu Bar = Win32kMenu.GetBar(Window);
+            WinMenu System = Win32kMenu.HasSystemMenuStyle(Window) ? Window.SystemMenu : null;
+            if (Bar == null && System == null)
+                return false;
+
+            Win32kMenu.UpdateSystemMenu(Instance, Window);
+            Win32kMenu.PlaceSystemMenu(Instance, Window);
+            Root.SetBarMenus(Bar ?? System, Bar != null ? System : null, Bar == null);
+            return true;
         }
 
         // NT: xxxMNLoop. A press stays in the queue until the menu takes it, so one beside the menu goes to the program.
@@ -377,7 +441,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (!Runs)
                     break;
 
-                if (NotifyWindow == null)
+                if (NotifyWindow is not { } Window || (Root.IsMenuBar && !IsActive(Window)))
                     break;
 
                 if (!TryPeek(0, false, out Win32kMessage Message))
@@ -389,7 +453,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     }
 
                     Idle = false;
-                    yield return RoutineStep.Send(Notify, WM_ENTERIDLE, MsgfMenu, (Active ?? Root).Window?.Hwnd ?? 0);
+                    MenuPopup Shown = Active ?? (Root.IsMenuBar ? null : Root);
+                    yield return RoutineStep.Send(Notify, WM_ENTERIDLE, MsgfMenu, Shown?.Window?.Hwnd ?? 0);
                     continue;
                 }
 
@@ -424,8 +489,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             // NT: xxxEndMenuLoop.
+            yield return RoutineStep.Call(Root.IsMenuBar ? EndFromOutside(R) : Cancel(R, 0, 0, 0));
+        }
+
+        // NT: xxxEndMenu gives the capture back first.
+        private IEnumerator<RoutineStep> EndFromOutside(Win32kRoutine R)
+        {
+            Inside = false;
+            if (!Cancelled)
+                yield return RoutineStep.Do(GiveCaptureBack);
             yield return RoutineStep.Call(Cancel(R, 0, 0, 0));
         }
+
+        // NT: a menu bar runs while its window or a child of it is active.
+        private bool IsActive(WinWindow Window) => Instance.WinHelper.GetWindow(Instance.WinHelper.ActiveWindow) is { } Shown
+            && Shown == (Instance.WinHelper.GetRootWindow(Window) ?? Window);
 
         private bool TryPeek(uint Kind, bool Remove, out Win32kMessage Message)
             => Win32kHelper.TryGetMessage(Instance, 0, Kind, Kind, Win32kHelper.QS_ALLINPUT, Remove, Instance.CurrentThread.ThreadId, out Message);
@@ -512,13 +590,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 case WM_NCLBUTTONDBLCLK:
                 case Win32kHelper.WM_RBUTTONDOWN when RightButton:
                 case WM_NCRBUTTONDOWN when RightButton:
-                {
-                    ByKeyboard = false;
-                    (LastX, LastY) = (X, Y);
-                    MenuHit Hit = Find(Root, X, Y);
-                    yield return RoutineStep.Call(Hit.Popup == null ? Cancel(R, 0, 0, 0) : Press(R, Hit.Popup, Hit.Item, true));
+                    yield return RoutineStep.Call(PressAt(R, X, Y));
                     break;
-                }
 
                 case Win32kHelper.WM_RBUTTONDOWN:
                 case WM_NCRBUTTONDOWN:
@@ -593,6 +666,23 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             R.Answer = Taken ? 1u : 0;
         }
 
+        private IEnumerator<RoutineStep> PressAt(Win32kRoutine R, int X, int Y)
+        {
+            ByKeyboard = false;
+            (LastX, LastY) = (X, Y);
+            MenuHit Hit = Find(Root, X, Y);
+            if (Hit.Popup == null)
+            {
+                yield return RoutineStep.Call(Cancel(R, 0, 0, 0));
+                yield break;
+            }
+
+            if (Hit.Alternate)
+                yield return RoutineStep.Call(Switch(R));
+            if (Runs && !Hit.Popup.Gone)
+                yield return RoutineStep.Call(Press(R, Hit.Popup, Hit.Item, true));
+        }
+
         // NT: xxxMNFindWindowFromPoint.
         private MenuHit Find(MenuPopup Popup, int X, int Y)
         {
@@ -600,8 +690,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return default;
 
             MenuHit Hit = Find(Popup.Next, X, Y);
-            if (Hit.Popup != null || Popup.Window == null || Popup.Gone)
+            if (Hit.Popup != null || Popup.Window is not { Destroyed: false } || Popup.Gone)
                 return Hit;
+
+            if (Popup.IsMenuBar)
+            {
+                int Item = Win32kMenu.HitTest(Instance, Popup.Window, Popup.Menu, X, Y);
+                if (Item >= 0)
+                    return new MenuHit(Popup, Item);
+
+                Item = Popup.Alternate == null ? -1 : Win32kMenu.HitTest(Instance, Popup.Window, Popup.Alternate, X, Y);
+                return Item >= 0 ? new MenuHit(Popup, Item, Alternate: true) : default;
+            }
 
             Win32kHelper.GetScreenRects(Instance, Popup.Window, out GdiClipRect Rect, out _);
             return X >= Rect.Left && X < Rect.Right && Y >= Rect.Top && Y < Rect.Bottom
@@ -623,6 +723,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             MenuPopup Popup = Hit.Popup;
+            if (Popup is { IsMenuBar: true })
+            {
+                yield return RoutineStep.Call(MoveOnBar(R, Hit));
+                yield break;
+            }
+
             if (Popup == null)
             {
                 yield return RoutineStep.Call(Select(R, Active ?? Root, -1));
@@ -633,6 +739,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             WinMenuItem Item = Popup.Item(Hit.Item);
             if (!Popup.Gone && OpensSubMenu(Item) && !StartShowTimer(Popup))
                 yield return RoutineStep.Call(HideNext(R, Popup));
+        }
+
+        private IEnumerator<RoutineStep> MoveOnBar(Win32kRoutine R, MenuHit Hit)
+        {
+            if (Hit.Alternate)
+            {
+                if (!ButtonIsDown)
+                    yield break;
+
+                yield return RoutineStep.Call(Switch(R));
+            }
+
+            if (Root.Selected == Hit.Item)
+            {
+                yield return RoutineStep.Call(HideNext(R, Root));
+                yield break;
+            }
+
+            bool Drops = Root.DropNextPopup;
+            yield return RoutineStep.Call(Select(R, Root, Hit.Item));
+            if (Runs && Drops && Root.Selected == Hit.Item && OpensSubMenu(Root.Item(Hit.Item)))
+                yield return RoutineStep.Call(Open(R, Root));
         }
 
         // NT: xxxMNButtonDown.
@@ -673,8 +801,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 yield break;
             }
 
-            // The release of the click that opened the menu does not close it.
-            bool Opened = FirstClick;
+            // The release of the click that opened a popup menu does not close it.
+            bool Opened = FirstClick && !Root.HasMenuBar;
             FirstClick = false;
             ButtonIsDown = false;
             if (!Opened)
@@ -684,10 +812,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: xxxMNButtonUp.
         private IEnumerator<RoutineStep> ReleaseOn(Win32kRoutine R, MenuPopup Popup, int Index)
         {
+            if (!ButtonIsDown)
+                yield break;
+
             if (Index == Popup.Selected && Index >= 0)
             {
                 WinMenuItem Item = Popup.Item(Index);
-                if (Popup.ShowTimer)
+                if (Popup.IsMenuBar && Popup.HierarchyDropped)
+                {
+                    if (Popup.Toggle)
+                        yield return RoutineStep.Call(Cancel(R, 0, 0, 0));
+                }
+                else if (Popup.ShowTimer)
                     yield return RoutineStep.Call(Open(R, Popup));
                 else if (Item is { SubMenu: null } && (Item.State & Win32kMenu.MfsDisabledGrayed) == 0 && (Item.Type & Win32kMenu.MftSeparator) == 0)
                     yield return RoutineStep.Call(Choose(R, Popup, Index, (uint)(ushort)LastX | (uint)(ushort)LastY << 16));
@@ -736,10 +872,151 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Win32kHelper.PostMessage(Instance, Notify, Message, WParam, LParam);
         }
 
+        internal const uint ScMouseMenu = 0xF090;
+        internal const uint ScKeyMenu = 0xF100;
+
+        // NT: xxxMNStartMenuState. For a top level window the menu is that of the active window.
+        internal static bool TryStartBar(BinaryEmulator Instance, WinWindow Window, uint Command, ulong LParam, out NTSTATUS Status)
+        {
+            Status = NTSTATUS.STATUS_SUCCESS;
+            if (Win32kHelper.IsChild(Window))
+            {
+                while (Win32kHelper.IsChild(Window) && !Win32kMenu.HasSystemMenuStyle(Window) && Instance.WinHelper.GetWindow(Window.ParentHwnd) is { } Parent)
+                    Window = Parent;
+            }
+            else
+            {
+                Window = Instance.WinHelper.GetWindow(Instance.WinHelper.ActiveWindow);
+            }
+
+            WindowsThreadState State = WinEmulatedThread.GetState(Instance.CurrentThread);
+            if (State.MenuLoop != null || Window is not { Popup: null } || !Win32kHelper.IsOwnedByCurrentThread(Instance, Window)
+                || (Win32kMenu.GetBar(Window) == null && !Win32kMenu.HasSystemMenuStyle(Window)))
+            {
+                Instance.SetRawSyscallReturn(0);
+                return true;
+            }
+
+            if (Instance.WinHelper.BeginClientPfnFetch())
+                return true;
+
+            MenuLoop Loop = new MenuLoop(Instance, Window, null)
+            {
+                RightToLeft = (Window.ExStyle & Win32kHelper.WindowExStyleLayoutRtl) != 0,
+            };
+            Loop.Root = new MenuPopup(Loop, null) { IsMenuBar = true, HasMenuBar = true, Window = Window };
+            State.MenuLoop = Loop;
+            Status = Win32kRoutine.Start(Instance, Routine => Loop.RunBar(Routine, State, Command, LParam));
+            return true;
+        }
+
+        private IEnumerator<RoutineStep> RunBar(Win32kRoutine R, WindowsThreadState State, uint Command, ulong LParam)
+        {
+            try
+            {
+                yield return RoutineStep.Do(E => E.WinHelper.Hooks.Ask(WindowHooks.HcbtSysCommand, Command, LParam, null));
+                if (R.StepResult != 0 || NotifyWindow == null)
+                    yield break;
+
+                yield return RoutineStep.Send(Notify, WM_ENTERMENULOOP, 0, 0);
+                if (Command == ScKeyMenu)
+                    yield return RoutineStep.Call(StartByKey(R, (char)LParam));
+                else
+                    yield return RoutineStep.Call(StartByPress(R, (short)LParam, (short)(LParam >> 16)));
+
+                if (Inside)
+                    yield return RoutineStep.Call(Loop(R));
+            }
+            finally
+            {
+                Leave(State);
+                if (NotifyWindow is { MenuUnderlines: true } Window)
+                    Win32kMenu.SetBarUnderlines(Instance, Window, false);
+            }
+        }
+
+        // NT: the start of xxxMNLoop. A press that is over already opens nothing.
+        private IEnumerator<RoutineStep> StartByPress(Win32kRoutine R, int X, int Y)
+        {
+            if (!IsButtonHeld)
+            {
+                yield return RoutineStep.Send(Notify, WM_EXITMENULOOP, 0, 0);
+                yield break;
+            }
+
+            yield return RoutineStep.Call(StartMenu(R, false));
+            if (R.Answer == 0)
+                yield break;
+
+            Inside = true;
+            yield return RoutineStep.Call(PressAt(R, X, Y));
+        }
+
+        // NT: xxxMNKeyFilter.
+        private IEnumerator<RoutineStep> StartByKey(Win32kRoutine R, char Key)
+        {
+            KeyUsed = true;
+            Win32kMenu.SetBarUnderlines(Instance, NotifyWindow, true);
+            yield return RoutineStep.Call(StartMenu(R, true));
+            if (R.Answer == 0)
+                yield break;
+
+            Inside = true;
+            if (Key == 0)
+            {
+                yield return RoutineStep.Call(Select(R, Root, 0));
+                yield break;
+            }
+
+            if (Key == ' ' || (Key == '-' && Win32kHelper.IsChild(NotifyWindow)))
+            {
+                if (!Root.IsSystemMenu)
+                    yield return RoutineStep.Call(Switch(R));
+                if (Root.IsSystemMenu)
+                {
+                    yield return RoutineStep.Call(Select(R, Root, 0));
+                    yield return RoutineStep.Call(Open(R, Root));
+                    Root.Toggle = false;
+                    yield break;
+                }
+            }
+            else
+            {
+                yield return RoutineStep.Call(PressCharacter(R, Root, Key));
+                if (Root.Selected != -1 || !Inside)
+                    yield break;
+            }
+
+            yield return RoutineStep.Call(Cancel(R, 0, 0, 0));
+        }
+
+        // NT: xxxMNSwitchToAlternateMenu.
+        private IEnumerator<RoutineStep> Switch(Win32kRoutine R)
+        {
+            if (Root.Alternate == null || !Root.IsMenuBar)
+                yield break;
+
+            yield return RoutineStep.Call(Select(R, Root, -1));
+            if (!Root.Gone)
+                Root.SwitchMenus();
+        }
+
         internal static bool IsNotifiedBy(EmulatedThread Thread, ulong Hwnd) => Of(Thread) is { } Loop && Loop.Notify == Hwnd;
 
-        // NT: xxxEndMenu, for WM_CANCELMODE. The loop finds itself ended when it runs again.
-        internal static IEnumerator<RoutineStep> CancelFromWindow(BinaryEmulator Instance, Win32kRoutine R) => Of(Instance.CurrentThread).Cancel(R, 0, 0, 0);
+        // For WM_CANCELMODE. The loop finds itself ended when it runs again.
+        internal static IEnumerator<RoutineStep> CancelFromWindow(BinaryEmulator Instance, Win32kRoutine R) => Of(Instance.CurrentThread).EndFromOutside(R);
+
+        internal static IEnumerator<RoutineStep> DestroyOwner(BinaryEmulator Instance, Win32kRoutine R, ulong Hwnd)
+        {
+            yield return RoutineStep.Call(Of(Instance.CurrentThread).EndFromOutside(R));
+            bool Found = false;
+            yield return RoutineStep.Do(E =>
+            {
+                Found = E.WinHelper.DestroyWindow(Hwnd, 1, out bool Entered);
+                return Entered;
+            });
+            R.ReturnValue = Found ? 1u : 0;
+        }
 
         // NT: xxxMNCloseHierarchy.
         private IEnumerator<RoutineStep> Close(Win32kRoutine R, MenuPopup Popup)
@@ -1022,7 +1299,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     break;
 
                 case VkEscape when Popup.Previous is { } Above:
+                    if (Above.IsMenuBar)
+                        Above.DropNextPopup = false;
                     yield return RoutineStep.Call(Close(R, Above));
+                    break;
+
+                case VkUp when Popup.IsMenuBar:
+                case VkDown when Popup.IsMenuBar:
+                    yield return RoutineStep.Call(Open(R, Popup));
                     break;
 
                 case VkEscape:
@@ -1042,6 +1326,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         yield return RoutineStep.SendData(Notify, WM_HELP, 0, MakeHelp(Popup, Item));
                     break;
 
+                case VkLeft when Popup.IsMenuBar:
+                case VkRight when Popup.IsMenuBar:
+                    yield return RoutineStep.Call(StepOnBar(R, Key == VkLeft ? -1 : 1));
+                    break;
+
                 case VkRight when Popup.Next == null && OpensSubMenu(Item):
                     yield return RoutineStep.Call(Open(R, Popup));
                     break;
@@ -1052,11 +1341,42 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     int Beside = Win32kMenu.FindItemBeside(Popup.Menu, Popup.Selected, Key == VkLeft ? -1 : 1);
                     if (Beside >= 0)
                         yield return RoutineStep.Call(Select(R, Popup, Beside));
+                    else if (Popup.HasMenuBar && (Key == VkRight || Popup.Previous is { IsMenuBar: true }))
+                        yield return RoutineStep.Call(StepOnBar(R, Key == VkLeft ? -1 : 1));
                     else if (Key == VkLeft && Popup.Previous is { } Parent)
                         yield return RoutineStep.Call(Close(R, Parent));
                     break;
                 }
             }
+        }
+
+        // Past its ends a menu bar goes on in the system menu, and that one goes back to the bar.
+        private IEnumerator<RoutineStep> StepOnBar(Win32kRoutine R, int Step)
+        {
+            bool Drops = Root.Next != null || Root.DropNextPopup;
+            int Index = Win32kMenu.FindItemBeside(Root.Menu, Root.Selected, Step, Rows: true);
+            if (Index < 0)
+            {
+                yield return RoutineStep.SendData(Notify, WM_NEXTMENU, Step < 0 ? VkLeft : VkRight, MakeNextMenu());
+                yield return RoutineStep.Call(Switch(R));
+                Index = Win32kMenu.FindNextItem(Root.Menu, -1, Step);
+            }
+
+            if (Index < 0 || !Runs)
+                yield break;
+
+            yield return RoutineStep.Call(Select(R, Root, Index));
+            if (Drops && Runs && Root.Selected == Index)
+                yield return RoutineStep.Call(Open(R, Root));
+        }
+
+        // MDINEXTMENU. NT goes to the menu that the answer names.
+        private byte[] MakeNextMenu()
+        {
+            uint PointerSize = (uint)Instance.WinHelper.PointerSize;
+            byte[] Next = new byte[3 * PointerSize];
+            WinSysHelper.WritePointerField(Next, 0, PointerSize, (Root.IsSystemMenu ? Root.Item(0)?.SubMenu : Root.Menu)?.Handle ?? 0);
+            return Next;
         }
 
         // HELPINFO.
@@ -1083,6 +1403,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private IEnumerator<RoutineStep> PressCharacter(Win32kRoutine R, MenuPopup Popup, char Character)
         {
             int Index = Win32kMenu.FindCharacter(Popup.Menu, Character, Popup.Selected, out bool Only);
+            if (Index == -1 && Popup.IsMenuBar && (Character == ' ' || (Popup.Alternate != null && Win32kMenu.FindCharacter(Popup.Alternate, Character, 0, out _) != -1)))
+            {
+                if (!Popup.IsSystemMenu)
+                    yield return RoutineStep.Call(Switch(R));
+                if (Popup.IsSystemMenu)
+                    (Index, Only) = (0, true);
+            }
+
             if (Index == -2)
             {
                 yield return RoutineStep.Call(Cancel(R, 0, 0, 0));
@@ -1097,6 +1425,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Index = (ushort)R.StepResult;
                 Only = Action == MenuCharExecute;
                 if (Action == MenuCharClose)
+                    yield return RoutineStep.Call(Cancel(R, 0, 0, 0));
+                else if (Action == 0 && Popup.IsMenuBar)
                     yield return RoutineStep.Call(Cancel(R, 0, 0, 0));
                 if (Action is not (MenuCharExecute or MenuCharSelect) || Popup.Gone || Popup.Item(Index) == null)
                     yield break;

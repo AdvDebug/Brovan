@@ -389,13 +389,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static IEnumerator<RoutineStep> RedrawItem(BinaryEmulator Instance, MenuPopup Popup, int Index)
         {
             WinWindow Window = Popup.Window;
-            ulong Hdc = Popup.Gone || !Window.Visible ? 0 : Win32kHelper.CreateDeviceContext(Instance, Window.Hwnd, false);
+            bool Bar = Popup.IsMenuBar;
+            if (Popup.Gone || !Window.Visible || (Bar && Popup.IsSystemMenu))
+                yield break;
+
+            ulong Hdc = Win32kHelper.CreateDeviceContext(Instance, Window.Hwnd, Bar);
             if (Hdc == 0)
                 yield break;
 
             try
             {
-                yield return RoutineStep.Call(MenuDrawing.DrawItem(Instance, Popup.Menu, Popup.Menu.Items[Index], GetCanvas(Instance, Popup, Hdc), GetScroll(Popup.Menu), true));
+                MenuCanvas Canvas = Bar ? Win32kMenu.GetBarCanvas(Instance, Window, Hdc) : GetCanvas(Instance, Popup, Hdc);
+                yield return RoutineStep.Call(MenuDrawing.DrawItem(Instance, Popup.Menu, Popup.Menu.Items[Index], Canvas, Bar ? 0 : GetScroll(Popup.Menu), true));
             }
             finally
             {
