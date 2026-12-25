@@ -23,7 +23,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m28";
+        private const string ProtocolSuffix = "-m29";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;

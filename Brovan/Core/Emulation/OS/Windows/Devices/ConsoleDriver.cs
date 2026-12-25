@@ -196,28 +196,26 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Attach.Length != sizeof(ulong))
                     return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-                WinSysHelper Helper = Instance.WinHelper;
                 ulong Asked = BinaryPrimitives.ReadUInt64LittleEndian(Attach);
-                uint Target = Asked == AttachToParent ? Helper.PPID : Asked <= uint.MaxValue ? (uint)Asked : 0;
-                if (Target == 0 || WinSysHelper.FindProcessById(Helper.GetProcessList(), Target, out _) == null)
+                uint Target = Asked == AttachToParent ? Instance.WinHelper.PPID : Asked <= uint.MaxValue ? (uint)Asked : 0;
+                if (Target == 0)
                     return NTSTATUS.STATUS_INVALID_CID;
+
+                Status = TryReadEa(Instance, in Open, "server"u8, out byte[] Data);
+                return Status == NTSTATUS.STATUS_SUCCESS ? ConsoleAttach.Start(Instance, Target, in Open, Data) : Status;
             }
-            else if (Root == null)
-            {
-                // Only the console broker of a service connects without a console to name.
+
+            // Only the console broker of a service connects without a console to name.
+            if (Root == null)
                 return NTSTATUS.STATUS_SERVER_DISABLED;
-            }
-            else if (ConsoleFile.Of(Root) is { Kind: ConsoleFileKind.Reference } Reference)
+
+            if (ConsoleFile.Of(Root) is { Kind: ConsoleFileKind.Reference } Reference)
             {
                 Status = TryReadEa(Instance, in Open, "server"u8, out byte[] Server);
                 return Status == NTSTATUS.STATUS_SUCCESS ? ConsoleOpenWait.Connect(Instance, Reference.Console, in Open, Server) : Status;
             }
-            else if (Root.ConsoleKind != ConsoleObjectKind.Reference)
-            {
-                return NTSTATUS.STATUS_INVALID_HANDLE;
-            }
 
-            return Publish(Instance, in Open, ConsoleObjectKind.Connect);
+            return Root.ConsoleKind == ConsoleObjectKind.Reference ? Publish(Instance, in Open, ConsoleObjectKind.Connect) : NTSTATUS.STATUS_INVALID_HANDLE;
         }
 
         private static NTSTATUS OpenDefault(BinaryEmulator Instance, in ConsoleOpen Open, WinFile Root, ConsoleObjectKind Kind)
@@ -292,7 +290,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             AccessMask Whole(uint Rights, AccessMask Generic) => ((uint)Access & Rights) == Rights ? Generic : AccessMask.None;
         }
 
-        private static NTSTATUS Publish(BinaryEmulator Instance, in ConsoleOpen Open, ConsoleObjectKind Kind)
+        internal static NTSTATUS Publish(BinaryEmulator Instance, in ConsoleOpen Open, ConsoleObjectKind Kind)
         {
             Publish(Instance, in Open, WinSysHelper.CreateConsoleObject(Kind, NtCreateFile.ModeFromCreateOptions(Open.Options)), 0);
             return NTSTATUS.STATUS_SUCCESS;

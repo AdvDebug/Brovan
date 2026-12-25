@@ -116,6 +116,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         // Before the guest runs.
         internal static void Hide(Func<uint> CodePage) => Volatile.Write(ref _current, new HiddenTerminal(CodePage));
 
+        // False when the input of the other terminal has started, because its records go into the one queue of this process.
+        internal static bool TryUse(bool Hidden, Func<uint> CodePage)
+        {
+            if (Hidden == IsHidden)
+                return true;
+            if (GeneralHelper.HostConsoleInput.Active)
+                return false;
+
+            Volatile.Write(ref _current, Hidden ? new HiddenTerminal(CodePage) : null);
+            return true;
+        }
+
         private static IHostTerminal Create()
         {
             lock (CreateLock)

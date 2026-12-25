@@ -525,35 +525,40 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly ConsoleConnection Console;
         private readonly ConsoleOpen Open;
         private readonly OpenCall Call;
+
+        // What the thread waits on, this or the request before it.
+        private readonly ParkedIoRequest Waiter;
         private bool Parked;
 
         internal override WinFile File => null;
 
         internal override string WaitLabel => "console-open";
 
-        private ConsoleOpenWait(ConsoleConnection Console, in ConsoleOpen Open, byte[] Data)
+        private ConsoleOpenWait(ConsoleConnection Console, in ConsoleOpen Open, byte[] Data, ParkedIoRequest Waiter)
         {
             this.Console = Console;
             this.Open = Open;
+            this.Waiter = Waiter ?? this;
             Call = new OpenCall { Wait = this, Data = Data, InputBytes = (uint)Data.Length };
         }
 
-        internal static NTSTATUS Connect(BinaryEmulator Instance, ConsoleConnection Console, in ConsoleOpen Open, byte[] ServerData)
+        // STATUS_PENDING says that the open completes the request of a thread that waits already.
+        internal static NTSTATUS Connect(BinaryEmulator Instance, ConsoleConnection Console, in ConsoleOpen Open, byte[] ServerData, ParkedIoRequest Waiter = null)
         {
             // The connection counts as a user from the open on, as the driver counts it.
             if (!Console.TryAdd(ConsoleFileKind.Connect, 0))
                 return NTSTATUS.STATUS_PIPE_DISCONNECTED;
 
-            ConsoleOpenWait Wait = new ConsoleOpenWait(Console, in Open, ServerData ?? Array.Empty<byte>());
+            ConsoleOpenWait Wait = new ConsoleOpenWait(Console, in Open, ServerData ?? Array.Empty<byte>(), Waiter);
             Wait.Call.Function = ConsoleFunction.Connect;
-            Wait.Call.Object = (ulong)Math.Max(Instance.CurrentThreadId, 0);
+            Wait.Call.Object = Waiter != null ? Waiter.Thread.ThreadId : (ulong)Math.Max(Instance.CurrentThreadId, 0);
             Wait.Call.OutputBytes = 0x18;
             return Wait.Start(Instance);
         }
 
         internal static NTSTATUS CreateObject(BinaryEmulator Instance, ConsoleFile Connection, in ConsoleOpen Open, uint Kind, byte[] Data)
         {
-            ConsoleOpenWait Wait = new ConsoleOpenWait(Connection.Console, in Open, Data);
+            ConsoleOpenWait Wait = new ConsoleOpenWait(Connection.Console, in Open, Data, null);
             Wait.Call.Function = ConsoleFunction.CreateObject;
             Wait.Call.Object = Kind;
             Wait.Call.Connection = Connection.Connection;
@@ -567,13 +572,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
 
             Parked = true;
-            Instance.WinHelper.ParkForIoRequest(this);
+            if (Waiter == this)
+                Instance.WinHelper.ParkForIoRequest(this);
             return NTSTATUS.STATUS_PENDING;
         }
 
         private void Answered(BinaryEmulator Instance)
         {
-            bool Alive = !Parked || IsLive;
+            bool Alive = !Parked || Waiter.IsLive;
             NTSTATUS Result = Call.Status;
             bool Made = Result == NTSTATUS.STATUS_SUCCESS;
             WinFile Opened = null;
@@ -601,7 +607,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Result = NTSTATUS.STATUS_PIPE_DISCONNECTED;
 
             if (Parked && Alive)
-                Complete(Instance, Result);
+                Waiter.Complete(Instance, Result);
             else
                 Finish(Result);
 

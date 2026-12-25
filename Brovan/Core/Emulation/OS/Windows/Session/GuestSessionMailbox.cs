@@ -69,6 +69,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // Messages for the queues of the target (RemoteWindowPost).
         PostWindowMessages = 50,
+
+        // The console of the target, for an attach to it (ConsoleAttach).
+        QueryConsole = 51,
     }
 
     internal enum MailboxOutcome
