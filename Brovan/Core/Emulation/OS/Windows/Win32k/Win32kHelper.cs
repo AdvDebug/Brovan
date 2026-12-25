@@ -563,6 +563,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // The same time once the process has used the right.
             public long ForegroundTakenTick;
 
+            // The popup menu that has the focus of the host in place of the hidden window that it belongs to.
+            public ulong PopupInFront;
+
             // Alt was the last system key that went down. NT ends such an Alt key with WM_SYSKEYUP.
             public bool AltAlone;
 
@@ -9179,6 +9182,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             // Host focus belongs to the application, so it counts even when its window is gone.
             if (Message == WM_SETFOCUS || Message == WM_KILLFOCUS)
             {
+                if (SourceGone && Source == State.PopupInFront && Message == WM_KILLFOCUS)
+                {
+                    ForgetPopupInFront(Instance, State);
+                    return;
+                }
+
                 ApplyHostFocus(Instance, State, SourceGone ? 0 : Source, Message == WM_SETFOCUS, Event.Tick);
                 return;
             }
@@ -9691,6 +9700,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ApplyHostCursorClip(Instance, State);
 
                 WinWindow Target = Instance.WinHelper.GetWindow(Window);
+                if (Target?.Popup is { } Popup)
+                    Target = Instance.WinHelper.GetWindow(Popup.Loop.NotifyHandle);
                 Target ??= Instance.WinHelper.GetWindow(State.LastActiveWindow);
                 Target ??= Instance.WinHelper.GetWindow(Instance.WinHelper.PresentedWindow);
                 Target ??= Instance.WinHelper.GetWindow(Instance.WinHelper.GetTopVisibleWindow());
@@ -9712,6 +9723,33 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal static void GrantForeground(BinaryEmulator Instance, long HostTick) => GetState(Instance).ForegroundGrantTick = HostTick;
+
+        // The host gives its focus to no hidden window.
+        internal static void BringPopupToFront(BinaryEmulator Instance, WinWindow Popup, ulong Owner)
+        {
+            if (!HoldsForegroundHidden(Instance, Owner))
+                return;
+
+            GetState(Instance).PopupInFront = Popup.Hwnd;
+            Instance.WinHelper.RequestHostActivation(Popup.Hwnd, true);
+        }
+
+        // NT: the hidden window keeps the foreground after its menu, and the click on an item was the last input.
+        internal static void KeepForegroundAfterPopup(BinaryEmulator Instance, ulong Owner)
+        {
+            if (GetState(Instance).PopupInFront != 0 && HoldsForegroundHidden(Instance, Owner))
+                GrantForeground(Instance, Environment.TickCount64);
+        }
+
+        private static bool HoldsForegroundHidden(BinaryEmulator Instance, ulong Owner)
+            => Instance.WinHelper.GetRootWindow(Instance.WinHelper.GetWindow(Owner)) is { Visible: false } Root && Instance.WinHelper.ForegroundWindow == Root.Hwnd;
+
+        private static void ForgetPopupInFront(BinaryEmulator Instance, Win32kState State)
+        {
+            State.PopupInFront = 0;
+            State.HostFocused = false;
+            ReleaseHeldKeys(Instance, State, Instance.WinHelper.ActiveWindow);
+        }
 
         internal static bool CanActivateImplicitly(WinWindow Window)
         {

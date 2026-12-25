@@ -438,8 +438,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     (Flags & TpmBottomAlign) != 0 ? -1 : (Flags & TpmVCenterAlign) != 0 ? 0 : 1, (Flags & TpmVertical) != 0, (Flags & TpmWorkArea) != 0,
                     X, Y, Exclude, out GdiClipRect Rect);
                 yield return RoutineStep.Do(E => MenuWindow.Show(E, Root, Rect, ShowMenuWindow));
+                if (!Root.Gone)
+                    Win32kHelper.BringPopupToFront(Instance, Root.Window, Notify);
                 ButtonIsDown = FirstClick;
                 yield return RoutineStep.Call(Loop(R));
+                Win32kHelper.KeepForegroundAfterPopup(Instance, Notify);
                 R.ReturnValue = ReturnsCommand ? Command : 1;
             }
             finally
