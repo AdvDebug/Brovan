@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using Brovan.Core.Helpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
@@ -6,6 +7,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 {
     internal sealed class NtSetInformationThread : IWinSyscall
     {
+        internal const uint IoPriorityNormal = 2;
+        private const uint IoPriorityHigh = 3;
+        internal const uint PagePriorityNormal = 5;
+        internal const uint PowerThrottlingVersion = 1;
+        internal const int PowerThrottlingBytes = 3 * sizeof(uint);
+        private const uint ThrottleExecutionSpeed = 1;
+
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
             if (Instance._binary.Architecture == BinaryArchitecture.x64)
@@ -201,6 +209,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return NTSTATUS.STATUS_SUCCESS;
                     }
 
+                case THREADINFOCLASS.ThreadIoPriority:
+                case THREADINFOCLASS.ThreadPagePriority:
+                case THREADINFOCLASS.ThreadPowerThrottlingState:
+                    return SetResourcePriority(Instance, ThreadHandle, Thread, InfoClass, ThreadInformationPtr, ThreadInformationLength);
+
                 case THREADINFOCLASS.ThreadNameInformation:
                     {
                         uint UsSize = (uint)(Instance.WinHelper.PointerSize * 2);
@@ -236,6 +249,63 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        private static NTSTATUS SetResourcePriority(BinaryEmulator Instance, ulong ThreadHandle, EmulatedThread Thread, THREADINFOCLASS InfoClass,
+            ulong Information, uint Length)
+        {
+            // NT takes a second value with the I/O priority and reports only the first one.
+            bool LengthFits = InfoClass == THREADINFOCLASS.ThreadPowerThrottlingState ? Length == PowerThrottlingBytes
+                : Length == sizeof(uint) || (InfoClass == THREADINFOCLASS.ThreadIoPriority && Length == 2 * sizeof(uint));
+            if (!LengthFits)
+                return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
+
+            if ((Information & 3) != 0)
+                return NTSTATUS.STATUS_DATATYPE_MISALIGNMENT;
+
+            Span<byte> Values = stackalloc byte[PowerThrottlingBytes];
+            Values = Values.Slice(0, (int)Length);
+            if (!Instance.ReadMemory(Information, Values))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            uint Value = BinaryPrimitives.ReadUInt32LittleEndian(Values);
+            uint Controls = 0;
+            uint Throttled = 0;
+            switch (InfoClass)
+            {
+                case THREADINFOCLASS.ThreadIoPriority:
+                    if (Value > IoPriorityHigh)
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                    // Needs SeIncreaseBasePriorityPrivilege.
+                    if (Value == IoPriorityHigh)
+                        return NTSTATUS.STATUS_PRIVILEGE_NOT_HELD;
+                    break;
+
+                case THREADINFOCLASS.ThreadPagePriority:
+                    if (Value is 0 or > PagePriorityNormal)
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+                    break;
+
+                default:
+                    Controls = BinaryPrimitives.ReadUInt32LittleEndian(Values.Slice(4));
+                    Throttled = BinaryPrimitives.ReadUInt32LittleEndian(Values.Slice(8));
+                    if (Value != PowerThrottlingVersion || (Controls & ~ThrottleExecutionSpeed) != 0 || (Throttled & ~Controls) != 0)
+                        return NTSTATUS.STATUS_INVALID_PARAMETER;
+                    break;
+            }
+
+            if (!WindowsThreadContext64.HasThreadAccess(Instance, ThreadHandle, AccessMask.ThreadSetInformation))
+                return NTSTATUS.STATUS_ACCESS_DENIED;
+
+            WindowsThreadState State = WinEmulatedThread.GetState(Thread);
+            if (InfoClass == THREADINFOCLASS.ThreadIoPriority)
+                State.IoPriority = Value;
+            else if (InfoClass == THREADINFOCLASS.ThreadPagePriority)
+                State.PagePriority = Value;
+            else
+                (State.ThrottledControls, State.ThrottledState) = (Controls, Throttled);
+
+            return NTSTATUS.STATUS_SUCCESS;
+        }
 
         // NT: NtSetInformationThread and PsAssignImpersonationToken, build 26300, in the order of their checks.
         private static NTSTATUS SetImpersonationToken(BinaryEmulator Instance, ulong ThreadHandle, ulong InformationPtr, uint Length)

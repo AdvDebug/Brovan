@@ -112,6 +112,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public ulong Win32ThreadInfo { get; set; }
 
+        internal uint IoPriority = NtSetInformationThread.IoPriorityNormal;
+        internal uint PagePriority = NtSetInformationThread.PagePriorityNormal;
+        internal uint ThrottledControls;
+        internal uint ThrottledState;
+
         // Null until a hook of this thread is set.
         internal Win32k.WindowHookChains Hooks;
         internal Win32k.WindowHookCall RunningHook;

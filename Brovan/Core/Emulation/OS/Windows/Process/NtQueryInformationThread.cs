@@ -182,6 +182,56 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return NTSTATUS.STATUS_SUCCESS;
                     }
 
+                case THREADINFOCLASS.ThreadIoPriority:
+                case THREADINFOCLASS.ThreadPagePriority:
+                    {
+                        if (ThreadInformationLength != sizeof(uint))
+                            return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
+
+                        if ((ThreadInformation & 3) != 0)
+                            return NTSTATUS.STATUS_DATATYPE_MISALIGNMENT;
+
+                        if (!WindowsThreadContext64.HasThreadAccess(Instance, ThreadHandle, AccessMask.ThreadQueryLimitedInformation))
+                            return NTSTATUS.STATUS_ACCESS_DENIED;
+
+                        WindowsThreadState State = WinEmulatedThread.GetState(ThreadObj);
+                        Span<byte> Priority = stackalloc byte[sizeof(uint)];
+                        BinaryPrimitives.WriteUInt32LittleEndian(Priority,
+                            (THREADINFOCLASS)ThreadInformationClass == THREADINFOCLASS.ThreadIoPriority ? State.IoPriority : State.PagePriority);
+                        return WriteExact(Priority);
+                    }
+
+                case THREADINFOCLASS.ThreadPowerThrottlingState:
+                    {
+                        // WOW64 converts the set of this class and not the query.
+                        if (!Is64)
+                            return NTSTATUS.STATUS_INVALID_INFO_CLASS;
+
+                        Span<byte> Throttling = stackalloc byte[NtSetInformationThread.PowerThrottlingBytes];
+                        if (ThreadInformationLength != (uint)Throttling.Length)
+                        {
+                            WriteReturnLength((uint)Throttling.Length);
+                            return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
+                        }
+
+                        if ((ThreadInformation & 3) != 0)
+                            return NTSTATUS.STATUS_DATATYPE_MISALIGNMENT;
+
+                        if (!Instance.ReadMemory(ThreadInformation, Throttling))
+                            return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+                        if (BinaryPrimitives.ReadUInt32LittleEndian(Throttling) != NtSetInformationThread.PowerThrottlingVersion)
+                            return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                        if (!WindowsThreadContext64.HasThreadAccess(Instance, ThreadHandle, AccessMask.ThreadQueryInformation))
+                            return NTSTATUS.STATUS_ACCESS_DENIED;
+
+                        WindowsThreadState State = WinEmulatedThread.GetState(ThreadObj);
+                        BinaryPrimitives.WriteUInt32LittleEndian(Throttling.Slice(4), State.ThrottledControls);
+                        BinaryPrimitives.WriteUInt32LittleEndian(Throttling.Slice(8), State.ThrottledState);
+                        return WriteExact(Throttling);
+                    }
+
                 case THREADINFOCLASS.ThreadIdealProcessorEx:
                     {
                         // PROCESSOR_NUMBER: Group, Number, Reserved.
