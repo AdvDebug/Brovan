@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 {
-    // The LSA policy interface (MS-LSAD), for the privilege lookups.
+    // The LSA policy interface (MS-LSAD), for the privilege lookups, and the credential store that the same interface serves.
     internal static class LsarpcPortHandler
     {
         public const string PortName = "\\RPC Control\\LSARPC_ENDPOINT";
@@ -13,6 +13,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const uint ProcLookupPrivilegeValue = 31;
         private const uint ProcLookupPrivilegeName = 32;
         private const uint ProcOpenPolicy2 = 44;
+
+        private const uint ProcCredRead = 61;
+        private const uint ProcCredEnumerate = 62;
+        private const uint ProcCredDelete = 65;
+        private const uint CredDomainPassword = 2;
+        private const uint CredDomainCertificate = 3;
+        private const uint CredGenericCertificate = 5;
+        private const uint CredEnumerateAll = 1;
 
         private const uint StatusNoSuchPrivilege = 0xC0000060;
 
@@ -37,9 +45,61 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
                 case ProcLookupPrivilegeName:
                     return TryLookupName(Stub, out Reply);
+
+                case ProcCredRead:
+                case ProcCredEnumerate:
+                case ProcCredDelete:
+                    return TryAnswerCredential(ProcNumber, Stub, out Reply);
             }
 
             return false;
+        }
+
+        // The user of the guest has no saved credentials. CredWrite is not served, so there never are any.
+        private static bool TryAnswerCredential(uint ProcNumber, ReadOnlySpan<byte> Stub, out byte[] Reply)
+        {
+            Reply = null;
+            bool Lists = ProcNumber == ProcCredEnumerate;
+            Ndr20Reader Reader = new Ndr20Reader(Stub);
+            uint Named = 1;
+            uint Type = 1;
+            ReadOnlySpan<byte> Name = default;
+            if (!Reader.TryReadUInt32(out uint Server) || Server != 0 || (Lists && !Reader.TryReadUInt32(out Named))
+                || (Named != 0 && (!Reader.TryReadConformantWideChars(out Name, out uint Offset) || Offset != 0)))
+                return false;
+
+            Reader.Align(sizeof(uint));
+            if ((!Lists && !Reader.TryReadUInt32(out Type)) || !Reader.TryReadUInt32(out uint Flags))
+                return false;
+
+            const string TerminalServer = "TERMSRV/";
+            ReadOnlySpan<char> Target = MemoryMarshal.Cast<byte, char>(Name).TrimEnd('\0');
+            NTSTATUS Status = NTSTATUS.STATUS_NOT_FOUND;
+            if (Lists)
+            {
+                if ((Flags & ~CredEnumerateAll) != 0)
+                    Status = NTSTATUS.STATUS_INVALID_PARAMETER_2;
+                else if (Flags != 0 && Named != 0)
+                    Status = NTSTATUS.STATUS_INVALID_PARAMETER_1;
+            }
+            else
+            {
+                // NT: the name of a domain credential is a server name, and the only prefix it takes is TERMSRV.
+                if (Type is CredDomainPassword or CredDomainCertificate && Target.StartsWith(TerminalServer, StringComparison.OrdinalIgnoreCase))
+                    Target = Target.Slice(TerminalServer.Length);
+                if (Flags != 0 || Type is 0 or > CredGenericCertificate || Target.IsEmpty
+                    || (Type is CredDomainPassword or CredDomainCertificate && Target.Contains('/')))
+                    Status = NTSTATUS.STATUS_INVALID_PARAMETER;
+            }
+
+            Ndr20Writer Writer = new Ndr20Writer(12);
+            if (Lists)
+                Writer.WriteUInt32(0);
+            if (ProcNumber != ProcCredDelete)
+                Writer.WriteUInt32(0);
+            Writer.WriteUInt32((uint)Status);
+            Reply = Writer.ToArray();
+            return true;
         }
 
         private static bool TryLookupValue(ReadOnlySpan<byte> Stub, out byte[] Reply)
