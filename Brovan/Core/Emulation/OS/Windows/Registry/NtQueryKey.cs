@@ -1,20 +1,22 @@
 using System;
-using System.Text;
-using static Brovan.Core.Helpers.BinaryHelpers;
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
     internal class NtQueryKey : IWinSyscall
     {
-        private static Span<byte> EncodeUnicodeString(BinaryEmulator Instance, string Value)
-        {
-            int ByteCount = Encoding.Unicode.GetByteCount(Value);
-            Span<byte> Buffer = Instance.WinHelper.Shared.GetSpan((uint)ByteCount);
-            if (ByteCount != 0)
-                Encoding.Unicode.GetBytes(Value.AsSpan(), Buffer);
+        // The fixed part of each class. NT refuses a buffer below it and cuts the name to what fits after it.
+        private const int BasicHeader = 16;
+        private const int NodeHeader = 24;
+        private const int FullHeader = 44;
+        private const int NameHeader = 4;
+        private const int CachedBytes = 40;
+        private const int FlagsBytes = 12;
 
-            return Buffer;
-        }
+        private const uint NoClassOffset = 0xFFFFFFFF;
+        private const uint KeyIsVolatile = 1;
+        private const KEY_INFORMATION_CLASS LastClass = (KEY_INFORMATION_CLASS)8;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -24,28 +26,73 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint Length = (uint)Instance.WinHelper.GetArg(3);
             ulong ResultLengthPtr = Instance.WinHelper.GetArg(4);
 
-            if (ResultLengthPtr == 0)
+            if ((uint)KeyInformationClass > (uint)LastClass)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            if (!Instance.IsRegionMapped(ResultLengthPtr, 4))
+            NTSTATUS Status = OpenForQuery(Instance, KeyHandle, KeyInformationPtr, Length, ResultLengthPtr, out WinRegKey RegKey);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
+            Span<byte> Header = stackalloc byte[FullHeader];
+            Header.Clear();
+            string Name;
+            switch (KeyInformationClass)
+            {
+                case KEY_INFORMATION_CLASS.KeyBasicInformation:
+                case KEY_INFORMATION_CLASS.KeyNodeInformation:
+                case KEY_INFORMATION_CLASS.KeyFullInformation:
+                    return Describe(Instance, RegKey, null, KeyInformationClass, KeyInformationPtr, Length, ResultLengthPtr);
+
+                case KEY_INFORMATION_CLASS.KeyNameInformation:
+                    Name = Instance.WinHelper.NormalizeNtRegistryPath(RegKey.FullPath);
+                    if (string.IsNullOrEmpty(Name))
+                        return NTSTATUS.STATUS_UNSUCCESSFUL;
+
+                    BinaryPrimitives.WriteUInt32LittleEndian(Header, (uint)Name.Length * sizeof(char));
+                    return Reply(Instance, KeyInformationPtr, Length, ResultLengthPtr, Header.Slice(0, NameHeader), Name);
+
+                case KEY_INFORMATION_CLASS.KeyCachedInformation:
+                    if (!Instance.WinHelper.TryQueryRegistryKeyFullInfo(RegKey, out int SubKeyCount, out int ValueCount, out int MaxSubKeyNameChars,
+                        out int MaxValueNameChars, out int MaxValueDataBytes, out Name))
+                        return NTSTATUS.STATUS_UNSUCCESSFUL;
+
+                    BinaryPrimitives.WriteInt64LittleEndian(Header, RegKey.LastWriteTime);
+                    BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(12), SubKeyCount);
+                    BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(16), MaxSubKeyNameChars * sizeof(char));
+                    BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(20), ValueCount);
+                    BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(24), MaxValueNameChars * sizeof(char));
+                    BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(28), MaxValueDataBytes);
+                    BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(32), (Name?.Length ?? 0) * sizeof(char));
+                    return Reply(Instance, KeyInformationPtr, Length, ResultLengthPtr, Header.Slice(0, CachedBytes), string.Empty);
+
+                case KEY_INFORMATION_CLASS.KeyFlagsInformation:
+                    BinaryPrimitives.WriteUInt32LittleEndian(Header, RegKey.Wow64Flags);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Header.Slice(4), RegKey.MemoryKey is { Shadow: false } ? KeyIsVolatile : 0);
+                    BinaryPrimitives.WriteUInt32LittleEndian(Header.Slice(8), RegKey.ControlFlags);
+                    return Reply(Instance, KeyInformationPtr, Length, ResultLengthPtr, Header.Slice(0, FlagsBytes), string.Empty);
+
+                case KEY_INFORMATION_CLASS.KeyHandleTagsInformation:
+                    BinaryPrimitives.WriteUInt32LittleEndian(Header, RegKey.HandleTags);
+                    return Reply(Instance, KeyInformationPtr, Length, ResultLengthPtr, Header.Slice(0, sizeof(uint)), string.Empty);
+
+                default:
+                    return NTSTATUS.STATUS_NOT_SUPPORTED;
+            }
+        }
+
+        internal static NTSTATUS OpenForQuery(BinaryEmulator Instance, ulong KeyHandle, ulong Information, uint Length, ulong ResultLengthPtr, out WinRegKey RegKey)
+        {
+            RegKey = null;
+            if (!Instance.IsMemoryRangeMapped(ResultLengthPtr, sizeof(uint)) || (Length != 0 && !Instance.IsMemoryRangeMapped(Information, Length)))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (Length != 0)
-            {
-                if (KeyInformationPtr == 0)
-                    return NTSTATUS.STATUS_INVALID_PARAMETER;
-
-                if (!Instance.IsRegionMapped(KeyInformationPtr, Length))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-            }
-
-            WinRegKey RegKey = Instance.WinHelper.HandleManager.GetObjectByHandle<WinRegKey>(KeyHandle);
+            RegKey = Instance.WinHelper.HandleManager.GetObjectByHandle<WinRegKey>(KeyHandle);
             if (RegKey == null)
             {
                 if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
                 {
                     IHandleObject Existing = Instance.WinHelper.HandleManager.GetObjectByHandle(KeyHandle);
-                    Instance.TriggerEventMessage($"[!] NtQueryKey: handle 0x{KeyHandle:X} is {(Existing == null ? "unknown" : Existing.ObjectType + " \"" + Existing.ObjectId + "\"")}, not a registry key (class {KeyInformationClass}).", LogFlags.Syscall);
+                    Instance.TriggerEventMessage($"[!] Handle 0x{KeyHandle:X} is {(Existing == null ? "unknown" : Existing.ObjectType + " \"" + Existing.ObjectId + "\"")}, not a registry key.", LogFlags.Syscall);
                 }
 
                 return NTSTATUS.STATUS_INVALID_HANDLE;
@@ -55,272 +102,61 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_KEY_DELETED;
 
             if ((Instance.Settings.Flags & LogFlags.Syscall) != 0)
-                Instance.TriggerEventMessage($"[+] NtQueryKey Running with the FullPath: {RegKey.FullPath}", LogFlags.Syscall);
+                Instance.TriggerEventMessage($"[+] Query of the registry key {RegKey.FullPath}", LogFlags.Syscall);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
 
-            if (KeyInformationClass == KEY_INFORMATION_CLASS.KeyNameInformation)
+        // A subkey that an enumeration names has no key object when only its name is asked for.
+        internal static NTSTATUS Describe(BinaryEmulator Instance, WinRegKey RegKey, string Name, KEY_INFORMATION_CLASS Class, ulong Information, uint Length, ulong ResultLengthPtr)
+        {
+            Span<byte> Header = stackalloc byte[FullHeader];
+            Header.Clear();
+            BinaryPrimitives.WriteInt64LittleEndian(Header, RegKey?.LastWriteTime ?? 0);
+            if (Class == KEY_INFORMATION_CLASS.KeyFullInformation)
             {
-                string Name = Instance.WinHelper.NormalizeNtRegistryPath(RegKey.FullPath);
-                if (string.IsNullOrEmpty(Name))
-                {
-                    Instance._emulator.WriteMemory(ResultLengthPtr, 0u);
+                if (!Instance.WinHelper.TryQueryRegistryKeyFullInfo(RegKey, out int SubKeyCount, out int ValueCount, out int MaxSubKeyNameChars,
+                    out int MaxValueNameChars, out int MaxValueDataBytes))
                     return NTSTATUS.STATUS_UNSUCCESSFUL;
-                }
 
-                Span<byte> NameBytes = EncodeUnicodeString(Instance, Name);
-                uint NameLen = (uint)NameBytes.Length;
-
-                uint HeaderSize = 4;
-                uint Required = HeaderSize + NameLen;
-
-                Instance._emulator.WriteMemory(ResultLengthPtr, Required);
-
-                if (Length < Required || Length == 0)
-                    return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
-
-                if (!Instance.IsRegionMapped(KeyInformationPtr + 0, 4))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(KeyInformationPtr + 0, NameLen))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                ulong NameOut = KeyInformationPtr + HeaderSize;
-
-                if (NameLen != 0)
-                {
-                    if (!Instance.IsRegionMapped(NameOut, NameLen))
-                        return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                    if (!Instance._emulator.WriteMemory(NameOut, NameBytes, NameLen))
-                        return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                }
-
-                return NTSTATUS.STATUS_SUCCESS;
+                BinaryPrimitives.WriteUInt32LittleEndian(Header.Slice(12), NoClassOffset);
+                BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(20), SubKeyCount);
+                BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(24), MaxSubKeyNameChars * sizeof(char));
+                BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(32), ValueCount);
+                BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(36), MaxValueNameChars * sizeof(char));
+                BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(40), MaxValueDataBytes);
+                return Reply(Instance, Information, Length, ResultLengthPtr, Header, string.Empty);
             }
 
-            if (KeyInformationClass == KEY_INFORMATION_CLASS.KeyBasicInformation)
+            if (Name == null && !Instance.WinHelper.TryGetRegistryKeyName(RegKey, out Name))
+                return NTSTATUS.STATUS_UNSUCCESSFUL;
+
+            Name ??= string.Empty;
+            if (Class == KEY_INFORMATION_CLASS.KeyBasicInformation)
             {
-                if (!Instance.WinHelper.TryGetRegistryKeyName(RegKey, out string Name))
-                {
-                    Instance._emulator.WriteMemory(ResultLengthPtr, 0u);
-                    return NTSTATUS.STATUS_UNSUCCESSFUL;
-                }
-
-                Span<byte> NameBytes = EncodeUnicodeString(Instance, Name ?? string.Empty);
-                uint NameLen = (uint)NameBytes.Length;
-
-                uint HeaderSize = 16;
-                uint Required = HeaderSize + NameLen;
-
-                Instance._emulator.WriteMemory(ResultLengthPtr, Required);
-
-                if (Length < Required || Length == 0)
-                    return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
-
-                if (!Instance.IsRegionMapped(KeyInformationPtr + 0, 8))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(KeyInformationPtr + 0, (ulong)RegKey.LastWriteTime))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance.IsRegionMapped(KeyInformationPtr + 8, 4))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(KeyInformationPtr + 8, 0u))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance.IsRegionMapped(KeyInformationPtr + 12, 4))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(KeyInformationPtr + 12, NameLen))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                ulong NameOut = KeyInformationPtr + HeaderSize;
-
-                if (NameLen != 0)
-                {
-                    if (!Instance.IsRegionMapped(NameOut, NameLen))
-                        return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                    if (!Instance._emulator.WriteMemory(NameOut, NameBytes, NameLen))
-                        return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                }
-
-                return NTSTATUS.STATUS_SUCCESS;
+                BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(12), Name.Length * sizeof(char));
+                return Reply(Instance, Information, Length, ResultLengthPtr, Header.Slice(0, BasicHeader), Name);
             }
 
-            if (KeyInformationClass == KEY_INFORMATION_CLASS.KeyNodeInformation)
-            {
-                if (!Instance.WinHelper.TryGetRegistryKeyName(RegKey, out string NodeName))
-                {
-                    Instance._emulator.WriteMemory(ResultLengthPtr, 0u);
-                    return NTSTATUS.STATUS_UNSUCCESSFUL;
-                }
+            BinaryPrimitives.WriteUInt32LittleEndian(Header.Slice(12), NoClassOffset);
+            BinaryPrimitives.WriteInt32LittleEndian(Header.Slice(20), Name.Length * sizeof(char));
+            return Reply(Instance, Information, Length, ResultLengthPtr, Header.Slice(0, NodeHeader), Name);
+        }
 
-                Span<byte> NodeBytes = EncodeUnicodeString(Instance, NodeName ?? string.Empty);
-                uint NodeLen = (uint)NodeBytes.Length;
+        private static NTSTATUS Reply(BinaryEmulator Instance, ulong Information, uint Length, ulong ResultLengthPtr, ReadOnlySpan<byte> Header, string Name)
+        {
+            ReadOnlySpan<byte> NameBytes = MemoryMarshal.AsBytes(Name.AsSpan());
+            uint Required = (uint)(Header.Length + NameBytes.Length);
+            if (!Instance._emulator.WriteMemory(ResultLengthPtr, Required))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-                uint NodeHeader = 24;
-                uint NodeRequired = NodeHeader + NodeLen;
+            if (Length < Header.Length)
+                return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
 
-                Instance._emulator.WriteMemory(ResultLengthPtr, NodeRequired);
+            NameBytes = NameBytes.Slice(0, (int)Math.Min((uint)NameBytes.Length, Length - (uint)Header.Length));
+            if (!Instance.WriteMemory(Information, Header) || (NameBytes.Length != 0 && !Instance.WriteMemory(Information + (uint)Header.Length, NameBytes)))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-                if (Length < NodeRequired || Length == 0)
-                    return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
-
-                if (!Instance.IsRegionMapped(KeyInformationPtr, NodeRequired))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(KeyInformationPtr + 0, (ulong)RegKey.LastWriteTime) ||
-                    !Instance._emulator.WriteMemory(KeyInformationPtr + 8, 0u) ||
-                    !Instance._emulator.WriteMemory(KeyInformationPtr + 12, NodeRequired) ||
-                    !Instance._emulator.WriteMemory(KeyInformationPtr + 16, 0u) ||
-                    !Instance._emulator.WriteMemory(KeyInformationPtr + 20, NodeLen))
-                {
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                }
-
-                if (NodeLen != 0 && !Instance._emulator.WriteMemory(KeyInformationPtr + NodeHeader, NodeBytes, NodeLen))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            if (KeyInformationClass == KEY_INFORMATION_CLASS.KeyFullInformation)
-            {
-                if (!Instance.WinHelper.TryQueryRegistryKeyFullInfo(RegKey, out int SubKeyCount, out int ValueCount, out int MaxSubKeyNameChars, out int MaxValueNameChars, out int MaxValueDataBytes))
-                {
-                    Instance._emulator.WriteMemory(ResultLengthPtr, 0u);
-                    return NTSTATUS.STATUS_UNSUCCESSFUL;
-                }
-
-                const uint HeaderSize = 48;
-
-                Instance._emulator.WriteMemory(ResultLengthPtr, HeaderSize);
-
-                if (Length < HeaderSize || Length == 0)
-                    return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
-
-                ulong P = KeyInformationPtr;
-
-                if (!Instance.IsRegionMapped(P, HeaderSize))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(P + 0, (ulong)RegKey.LastWriteTime))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(P + 8, 0u))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(P + 12, 0u))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(P + 16, 0u))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(P + 20, (uint)SubKeyCount))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(P + 24, (uint)MaxSubKeyNameChars * 2u))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(P + 28, 0u))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(P + 32, (uint)ValueCount))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(P + 36, (uint)MaxValueNameChars * 2u))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(P + 40, (uint)MaxValueDataBytes))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(P + 44, 0u))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            if (KeyInformationClass == KEY_INFORMATION_CLASS.KeyCachedInformation)
-            {
-                if (!Instance.WinHelper.TryQueryRegistryKeyFullInfo(RegKey, out int SubKeyCount, out int ValueCount, out int MaxSubKeyNameChars, out int MaxValueNameChars, out int MaxValueDataBytes, out string Name))
-                {
-                    Instance._emulator.WriteMemory(ResultLengthPtr, 0u);
-                    return NTSTATUS.STATUS_UNSUCCESSFUL;
-                }
-
-                uint NameLen = (uint)Encoding.Unicode.GetByteCount(Name ?? string.Empty);
-
-                uint HeaderSize = 36;
-                Instance._emulator.WriteMemory(ResultLengthPtr, HeaderSize);
-
-                if (Length < HeaderSize || Length == 0)
-                    return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
-
-                ulong P = KeyInformationPtr;
-
-                if (!Instance.IsRegionMapped(P + 0, 8))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                if (!Instance._emulator.WriteMemory(P + 0, (ulong)RegKey.LastWriteTime))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance.IsRegionMapped(P + 8, 4))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                if (!Instance._emulator.WriteMemory(P + 8, 0u))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance.IsRegionMapped(P + 12, 4))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                if (!Instance._emulator.WriteMemory(P + 12, (uint)SubKeyCount))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance.IsRegionMapped(P + 16, 4))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                if (!Instance._emulator.WriteMemory(P + 16, (uint)MaxSubKeyNameChars * 2u))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance.IsRegionMapped(P + 20, 4))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                if (!Instance._emulator.WriteMemory(P + 20, (uint)ValueCount))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance.IsRegionMapped(P + 24, 4))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                if (!Instance._emulator.WriteMemory(P + 24, (uint)MaxValueNameChars * 2u))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance.IsRegionMapped(P + 28, 4))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                if (!Instance._emulator.WriteMemory(P + 28, (uint)MaxValueDataBytes))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance.IsRegionMapped(P + 32, 4))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-                if (!Instance._emulator.WriteMemory(P + 32, NameLen))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            if (KeyInformationClass == KEY_INFORMATION_CLASS.KeyHandleTagsInformation)
-            {
-                uint HeaderSize = 4;
-                Instance._emulator.WriteMemory(ResultLengthPtr, HeaderSize);
-
-                if (Length < HeaderSize || Length == 0)
-                    return NTSTATUS.STATUS_BUFFER_TOO_SMALL;
-
-                if (!Instance.IsRegionMapped(KeyInformationPtr, HeaderSize))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                if (!Instance._emulator.WriteMemory(KeyInformationPtr, RegKey.HandleTags))
-                    return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                return NTSTATUS.STATUS_SUCCESS;
-            }
-
-            Instance._emulator.WriteMemory(ResultLengthPtr, 0u);
-            return NTSTATUS.STATUS_NOT_SUPPORTED;
+            return Length < Required ? NTSTATUS.STATUS_BUFFER_OVERFLOW : NTSTATUS.STATUS_SUCCESS;
         }
     }
 }
