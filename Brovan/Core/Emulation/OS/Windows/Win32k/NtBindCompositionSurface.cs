@@ -115,6 +115,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
+            if (SharedFence is { Fence: null })
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
             DxgkStorage[][] Realizations = new DxgkStorage[Count][];
             for (int Index = 0; Index < Realizations.Length; Index++)
             {

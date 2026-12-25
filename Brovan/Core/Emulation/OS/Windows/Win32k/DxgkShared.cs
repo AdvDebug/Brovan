@@ -414,17 +414,52 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal override void Release(BinaryEmulator Instance, DxgkProcess Process) => Target.GlobalName = null;
     }
 
-    // A fence destroyed by its D3DKMT handle ignores later signals, so nothing needs to be released here.
-    internal sealed class DxgkSharedSyncObject : DxgkNtObject
+    // It stands for a fence of the guest or for a semaphore of the host driver. A fence destroyed by its D3DKMT handle ignores
+    // later signals, so only a host share needs a release here.
+    internal sealed class DxgkSharedSyncObject : DxgkNtObject, IDxgkNamed
     {
         internal DxgkFence Fence;
+        internal DxgkHostShare HostShare;
+        internal bool NtSecuritySharing;
+
+        public DxgkGlobalShare GlobalName { get; set; }
 
         public override HandleType ObjectType => HandleType.DxgkSharedSyncObjectHandle;
 
         internal override string TypeName => "DxgkSharedSyncObject";
 
+        // NT: dxgkrnl's generic mapping for DxgkSharedSyncObject.
+        internal static AccessMask MapAccess(uint Desired) => (AccessMask)NtAccessCheck.ApplyGenericMapping(Desired, 0x20001, 0x20002, 0x120000, 0x1F0003);
+
+        // NT opens every kind of sync object this way but a monitored fence.
+        internal NTSTATUS TryOpen(BinaryEmulator Instance, DxgkProcess Process, out DxgkOpenedSyncObject Opened)
+        {
+            Opened = null;
+            if (Fence != null || IsReleased)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            DxgkOpenedSyncObject Created = new(this);
+            if (!Process.TryAdd(Created, out _))
+                return NTSTATUS.STATUS_NO_MEMORY;
+
+            Reference();
+            Opened = Created;
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
         protected override void OnRelease(BinaryEmulator Instance)
         {
+            DxgkProcess Process = Instance.WinHelper.DxgkProcess;
+            if (GlobalName != null)
+                Process.Destroy(Instance, GlobalName);
+            HostShare?.Close(Process);
         }
+    }
+
+    internal sealed class DxgkOpenedSyncObject(DxgkSharedSyncObject Shared) : DxgkObject
+    {
+        internal readonly DxgkSharedSyncObject Shared = Shared;
+
+        internal override void Release(BinaryEmulator Instance, DxgkProcess Process) => Shared.Unreference(Instance);
     }
 }

@@ -1348,7 +1348,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         WindowStationHandle = 24,
         DesktopHandle = 25,
         UncarriedHandle = 26,
-        KeyedEventHandle = 27
+        KeyedEventHandle = 27,
+        DxgkSharedKeyedMutexHandle = 28
     }
 
     public sealed class WinToken : IHandleObject
