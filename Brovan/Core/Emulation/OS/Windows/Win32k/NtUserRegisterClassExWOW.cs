@@ -5,6 +5,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     internal class NtUserRegisterClassExWOW : IWinSyscall
     {
+        // NT: CSF_ANSIPROC.
+        private const uint ClassFlagAnsi = 0x2;
+
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
 
@@ -75,7 +78,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 SmallIconHandle = WndClass.hIconSm,
                 FunctionId = Win32kHelper.MaskFunctionId(FunctionId),
                 Flags = Flags,
-                Ansi = (Flags & 1) != 0,
+                Ansi = (Flags & ClassFlagAnsi) != 0,
             });
 
             if (RegisteredClass == null)

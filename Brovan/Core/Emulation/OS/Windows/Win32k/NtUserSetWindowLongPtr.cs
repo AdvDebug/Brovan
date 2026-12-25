@@ -31,6 +31,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Index is GWL_STYLE or GWL_EXSTYLE)
                 return Win32kRoutine.Start(Instance, Routine => SetStyle(Instance, Routine, Window, Index, (uint)Value));
 
+            if (Index == GWLP_WNDPROC && Instance.WinHelper.BeginClientPfnFetch())
+                return NTSTATUS.STATUS_SUCCESS;
+
             ulong Previous;
             switch (Index)
             {
@@ -40,8 +43,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     break;
 
                 case GWLP_WNDPROC:
-                    Previous = Window.WndProc;
-                    Window.WndProc = Value;
+                    Previous = ExchangeProcedure(Instance, Window, Value, Instance.WinHelper.GetArg32(3) != 0);
                     break;
 
                 case GWLP_HINSTANCE:
@@ -70,6 +72,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WinHelper.PresentDesktop();
             Instance.SetRawSyscallReturn(Size == sizeof(ulong) ? Previous : (uint)Previous);
             return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        private static ulong ExchangeProcedure(BinaryEmulator Instance, WinWindow Window, ulong Value, bool Ansi)
+        {
+            WinSysHelper Helper = Instance.WinHelper;
+            ushort FunctionId = Helper.GetWindowClassFunctionId(Window);
+
+            // NT keeps the two procedures of an edit control apart.
+            ulong Previous = FunctionId == Win32kHelper.FnidEdit ? Window.WndProc : Helper.GetProcedureOfKind(Window.WndProc, FunctionId, Ansi);
+            if (Previous == Window.WndProc && Ansi != Window.Ansi)
+                Previous = Helper.GetForeignProcedure(Window.ClassAtom, Previous, WinSysHelper.CallProcOfWindow, Ansi);
+
+            Value = Helper.ResolveProcedure(Value, ref Ansi);
+            Window.Ansi = Ansi;
+            Window.WndProc = Helper.GetProcedureOfKind(Value, FunctionId, Ansi);
+            return Previous;
         }
 
         // NT: xxxSetWindowStyle.

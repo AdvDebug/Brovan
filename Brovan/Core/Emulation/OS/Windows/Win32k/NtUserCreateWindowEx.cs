@@ -8,6 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
 
             const uint ERROR_INVALID_WINDOW_HANDLE = 1400;
+            const uint WindowExStyleAnsiCreator = 0x80000000;
 
             ulong exStyleArg = Instance.WinHelper.GetArg(0);
             ulong ClassNamePtr = Instance.WinHelper.GetArg(1);
@@ -69,10 +70,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (WindowClass == null)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_CANNOT_FIND_WND_CLASS);
 
+            bool CreatedByAnsi = ((uint)exStyleArg & WindowExStyleAnsiCreator) != 0;
+            bool Ansi = WindowClass.Ansi || (CreatedByAnsi && Win32kHelper.FollowsCreator(WindowClass));
+            if (Ansi && Instance.WinHelper.BeginClientPfnFetch())
+                return NTSTATUS.STATUS_SUCCESS;
+
             string title = Win32kHelper.ReadLargeString(Instance, WindowNamePtr) ?? string.Empty;
             ulong hwnd = Instance.WinHelper.ReserveUserHandle(WinSysHelper.UserHandleTypeWindow);
 
-            uint ExStyle = (uint)exStyleArg;
+            uint ExStyle = (uint)exStyleArg & ~WindowExStyleAnsiCreator;
 
             // Without WS_CHILD the argument names the owner, not the parent. NT owns by its top-level window.
             ulong OwnerHwnd = 0;
@@ -106,7 +112,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 InstanceHandle = InstanceHandle,
                 CreateParam = CreateParam,
                 OwnerThreadId = Instance.CurrentThread?.ThreadId ?? 0,
-                WndProc = WindowClass.WndProc,
+                Ansi = Ansi,
+                CreatedByAnsi = CreatedByAnsi,
+                WndProc = Instance.WinHelper.GetProcedureOfKind(WindowClass.WndProc, Win32kHelper.MaskFunctionId(WindowClass.FunctionId), Ansi),
                 ActivationContext = Instance.WinHelper.GetArg(16),
                 DpiContext = DpiContext,
                 WindowExtraBytes = WindowClass.WindowExtraBytes,

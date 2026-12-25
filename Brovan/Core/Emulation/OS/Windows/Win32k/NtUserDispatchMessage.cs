@@ -31,7 +31,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (Window != null && Window.WndProc != 0
                 && Win32kHelper.InvokeWindowProc(Instance, Message.Hwnd, Window.WndProc, Message.Message, Message.WParam, Message.LParam,
-                    Caller: Win32kHelper.WindowProcCaller.Dispatch))
+                    Caller: Win32kHelper.WindowProcCaller.Dispatch, Sender: TextKind.None))
                 return NTSTATUS.STATUS_SUCCESS;
 
             ulong FallbackResult = Win32kHelper.DispatchMessage(Instance, Message, out bool Deferred);

@@ -401,6 +401,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: QF_FMENUSTATUS and QF_FF10STATUS. The key that goes up now is the only one that went down.
         internal bool AltAlone;
         internal bool F10Down;
+
+        // While an ANSI procedure answers WM_GETTEXT for a Unicode reader, and while a text is read only to count it.
+        internal bool TextRoomDoubled;
+        internal bool CountsText;
         internal long LastQueueRead;
         internal bool QuitPosted;
         internal uint QuitExitCode;
@@ -482,6 +486,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // The DPI awareness context of the thread, when the window procedure runs in another one.
         internal uint? DpiContext;
+
+        // Guest memory with the converted text of the message.
+        internal ulong TextBuffer;
     }
 
     internal class WinSentMessageReply
@@ -581,7 +588,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
         {
-            return Win32k.Win32kHelper.InvokeWindowProc(Emulator, Hwnd, Callback, Message, Data, Value, DeferredSyscallResult: 1,
+            return Win32k.Win32kHelper.InvokeWindowProc(Emulator, Hwnd, Callback, Message, Data, Value, DeferredSyscallResult: 1, Sender: Win32k.TextKind.None,
                 Caller: Win32k.Win32kHelper.WindowProcCaller.Dispatch);
         }
     }

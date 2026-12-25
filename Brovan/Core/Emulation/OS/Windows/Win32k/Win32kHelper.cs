@@ -386,7 +386,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WM_QUERYOPEN = 0x0013;
         internal const uint WM_MOUSEACTIVATE = 0x0021;
         private const uint WM_VKEYTOITEM = 0x002E;
-        private const uint WM_CHARTOITEM = 0x002F;
+        internal const uint WM_CHARTOITEM = 0x002F;
         private const uint WM_POWERBROADCAST = 0x0218;
         private const uint WM_DEVICECHANGE = 0x0219;
         internal const uint WM_MOVE = 0x0003;
@@ -432,6 +432,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WM_SYSDEADCHAR = 0x0107;
         internal const uint WM_DPICHANGED = 0x02E0;
         internal const uint WM_SETTINGCHANGE = 0x001A;
+        private const uint WM_NOTIFYFORMAT = 0x0055;
+        private const ulong NfQuery = 3;
+        private const ulong NfrAnsi = 1;
+        private const ulong NfrUnicode = 2;
         internal const uint WM_DISPLAYCHANGE = 0x007E;
         internal const uint WM_INPUT = 0x00FF;
         internal const uint WM_MOUSEMOVE = 0x0200;
@@ -484,7 +488,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int MSG32_SIZE = 28;
         private const int PAINTSTRUCT64_SIZE = 72;
         private const int PAINTSTRUCT32_SIZE = 64;
-        private const int MaxWindowTextBytes = 0x100000;
         private const long MaxBitmapBytes = 0x40000000;
         private const long MaxBlitPixels = MaxBitmapBytes / 4;
         private const uint BitmapCopyChunkBytes = 0x10000;
@@ -6999,9 +7002,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
 
             ulong Address = ArgumentBuffer + WindowProcArgumentHeaderSize;
-            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, WParam, Address);
-            if (!Instance.WriteMemory(Address, Send.Data) || !EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, Message, WParam, Address, Caller,
-                null, new WindowHookFrame(ArgumentBuffer, SyscallRetryRip, DeferredSyscallResult, Send)))
+            WindowProcEntry Entry = new WindowProcEntry(Callback, ArgumentBuffer, Window.Hwnd, Window, Window.WndProc, Message, WParam, Address, TextKind.None, false);
+            if (!Instance.WriteMemory(Address, Send.Data)
+                || !EnterWindowProc(Instance, Entry, Caller, null, new WindowHookFrame(ArgumentBuffer, SyscallRetryRip, DeferredSyscallResult, Send)))
             {
                 return false;
             }
@@ -7292,11 +7295,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
             }
 
-            ulong WndProc = Entry.Reply is { Ansi: true }
-                ? Instance.WinHelper.GetAnsiWindowProc(Window.WndProc, Instance.WinHelper.GetWindowClassFunctionId(Window))
-                : Window.WndProc;
-            if (InvokeWindowProc(Instance, Notification.Hwnd, WndProc, Notification.Message, Notification.WParam, Notification.LParam,
-                SyscallRetryRip: SyscallRetryRip, DeferredSyscallResult: Result, ReceivedSend: Entry.Reply, Caller: Caller))
+            if (InvokeWindowProc(Instance, Notification.Hwnd, Window.WndProc, Notification.Message, Notification.WParam, Notification.LParam,
+                SyscallRetryRip: SyscallRetryRip, DeferredSyscallResult: Result, ReceivedSend: Entry.Reply, Caller: Caller,
+                Sender: Entry.Reply is { Ansi: true } ? TextKind.Ansi : TextKind.Unicode))
             {
                 return true;
             }
@@ -8964,7 +8965,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         /// <summary>
         /// Writes a WNDCLASSEXW in the layout of the guest architecture.
         /// </summary>
-        internal static bool TryWriteWindowClass(BinaryEmulator Instance, ulong Address, WinWindowClass Class)
+        internal static bool TryWriteWindowClass(BinaryEmulator Instance, ulong Address, WinWindowClass Class, ulong Procedure)
         {
             uint PointerSize = (uint)Instance.WinHelper.PointerSize;
             if (Address == 0 || Class == null || !Instance.IsRegionMapped(Address, WindowClassSize(Instance)))
@@ -8972,7 +8973,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             return Instance._emulator.WriteMemory(Address + 0, WindowClassSize(Instance))
                 && Instance._emulator.WriteMemory(Address + 4, Class.Style)
-                && Instance.WinHelper.WritePointer(Address + 8, Class.WndProc)
+                && Instance.WinHelper.WritePointer(Address + 8, Procedure)
                 && Instance._emulator.WriteMemory(Address + 8 + PointerSize, (uint)Class.ClassExtraBytes)
                 && Instance._emulator.WriteMemory(Address + 12 + PointerSize, (uint)Class.WindowExtraBytes)
                 && Instance.WinHelper.WritePointer(Address + 16 + PointerSize, Class.InstanceHandle)
@@ -12901,7 +12902,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // DispatchMessage-shaped entry beside it carries no lParam, only a pointer to the MSG.
         internal const uint WindowProcCallbackIndex = 2;
         private const ulong WindowProcArgumentReserve = 0x400;
-        private const int WindowProcArgumentHeaderSize = 0x30;
+        internal const int WindowProcArgumentHeaderSize = 0x30;
+        internal const int WindowProcTextRoom = (int)WindowProcArgumentReserve - WindowProcArgumentHeaderSize;
         private const int WindowProcArgumentBlockSize = 0x40;
         private const int CreateStructSize = 0x50;
         private const int CreateStructSize32 = 0x30;
@@ -12909,14 +12911,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // The syscall in progress does not answer. The procedure's result becomes its return value.
         internal static bool InvokeWindowProc(BinaryEmulator Instance, ulong Hwnd, ulong WndProc, uint Message, ulong WParam, ulong LParam,
             WinCallbackContinuation Continuation = null, ulong SyscallRetryRip = 0, ulong? DeferredSyscallResult = null,
-            WinSentMessageReply ReceivedSend = null, WindowProcCaller Caller = WindowProcCaller.Send)
+            WinSentMessageReply ReceivedSend = null, WindowProcCaller Caller = WindowProcCaller.Send, TextKind Sender = TextKind.Unicode, bool? ToAnsi = null)
         {
             if (!TryBeginWindowProcCallback(Instance, WndProc, out ulong Callback, out ulong ArgumentBuffer))
                 return false;
 
-            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Hwnd, WndProc, Message, WParam, LParam);
-            return EnterWindowProc(Instance, Callback, ArgumentBuffer, Instance.WinHelper.GetWindow(Hwnd), Message, WParam, LParam, Caller, Continuation,
-                new WindowHookFrame(ArgumentBuffer, SyscallRetryRip, DeferredSyscallResult, ReceivedSend));
+            WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
+            WindowProcEntry Entry = new WindowProcEntry(Callback, ArgumentBuffer, Hwnd, Window, WndProc, Message, WParam, LParam, Sender, ToAnsi ?? Window is { Ansi: true });
+            return EnterWindowProc(Instance, Entry, Caller, Continuation, new WindowHookFrame(ArgumentBuffer, SyscallRetryRip, DeferredSyscallResult, ReceivedSend));
         }
 
         internal enum WindowProcCaller
@@ -12928,33 +12930,33 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Dispatch,
         }
 
+        // For a message with a structure that win32k has made for the procedure.
         private static bool EnterWindowProc(BinaryEmulator Instance, ulong Callback, ulong ArgumentBuffer, WinWindow Window, uint Message, ulong WParam, ulong LParam,
             WinCallbackContinuation Continuation, ulong SyscallRetryRip = 0, ulong? DeferredSyscallResult = null)
         {
-            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, WParam, LParam);
-            return EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, Message, WParam, LParam, WindowProcCaller.Send, Continuation,
-                new WindowHookFrame(ArgumentBuffer, SyscallRetryRip, DeferredSyscallResult));
+            WindowProcEntry Entry = new WindowProcEntry(Callback, ArgumentBuffer, Window.Hwnd, Window, Window.WndProc, Message, WParam, LParam, TextKind.None, false);
+            return EnterWindowProc(Instance, Entry, WindowProcCaller.Send, Continuation, new WindowHookFrame(ArgumentBuffer, SyscallRetryRip, DeferredSyscallResult));
         }
 
-        private static bool EnterWindowProc(BinaryEmulator Instance, ulong Callback, ulong ArgumentBuffer, WinWindow Window, uint Message, ulong WParam, ulong LParam,
-            WindowProcCaller Caller, WinCallbackContinuation Continuation, in WindowHookFrame Frame)
+        private static bool EnterWindowProc(BinaryEmulator Instance, in WindowProcEntry Entry, WindowProcCaller Caller, WinCallbackContinuation Continuation,
+            in WindowHookFrame Frame)
         {
-            if (Caller != WindowProcCaller.Dispatch && Instance.WinHelper.Hooks.WatchesSends && Window is { ClientWindowAddress: not 0 })
+            if (Caller != WindowProcCaller.Dispatch && Instance.WinHelper.Hooks.WatchesSends && Entry.Window is { ClientWindowAddress: not 0 })
             {
                 WindowHookEvent Event = new WindowHookEvent
                 {
                     Kind = WindowHookKind.CallWindowProc,
-                    WParam = WParam,
-                    LParam = LParam,
-                    Window = Window,
-                    Message = Message,
+                    WParam = Entry.WParam,
+                    LParam = Entry.LParam,
+                    Sender = Entry.Sender,
+                    Window = Entry.Window,
+                    Message = Entry.Message,
                     FromOtherThread = Caller == WindowProcCaller.SendOfOtherThread,
                 };
-                return new WindowHookedSend(Callback, Frame, Event, Continuation).Begin(Instance);
+                return new WindowHookedSend(Entry, Frame, Event, Continuation).Begin(Instance);
             }
 
-            return Instance.WinHelper.EnterUserCallback(Callback, WindowProcCallbackIndex, ArgumentBuffer, Continuation, Frame.SyscallRetryRip,
-                Frame.DeferredSyscallResult, Frame.ReceivedSend, Window);
+            return MessageText.Enter(Instance, Entry, Frame, Continuation);
         }
 
         // NT: xxxUpdateWindow2. A window paints before its children, top of the z-order first. A null window is the desktop.
@@ -13125,14 +13127,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             string Name = Creation.Named ? Window.Title : null;
             string ClassName = Creation.ClassAtom != 0 ? null : Window.ClassName;
-            ulong Reserve = WindowProcArgumentReserve + CallbackStringSize(Name) + CallbackStringSize(ClassName);
+            byte[] NameText = Instance.WinHelper.EncodeText(Name, Window.Ansi);
+            byte[] ClassText = Instance.WinHelper.EncodeText(ClassName, Window.Ansi);
+            ulong Reserve = WindowProcArgumentReserve + (ulong)((NameText?.Length ?? 0) + (ClassText?.Length ?? 0) + sizeof(char));
             if (!TryBeginWindowProcCallback(Instance, Window.WndProc, out ulong Callback, out ulong ArgumentBuffer, Reserve))
                 return false;
 
             ulong CreateStruct = ArgumentBuffer + WindowProcArgumentHeaderSize;
             ulong NameAddress = CreateStruct + CreateStructSize;
-            ulong ClassAddress = NameAddress + CallbackStringSize(Name);
-            if (!WriteCallbackString(Instance, NameAddress, Name) || !WriteCallbackString(Instance, ClassAddress, ClassName))
+            ulong ClassAddress = (NameAddress + (ulong)(NameText?.Length ?? 0) + 1) & ~1UL;
+            if ((NameText != null && !Instance.WriteMemory(NameAddress, NameText)) || (ClassText != null && !Instance.WriteMemory(ClassAddress, ClassText)))
                 return false;
 
             if (Name == null)
@@ -13204,7 +13208,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // The 32-bit __fnDWORD calls the procedure at +0x18 with the six DWORDs before it.
-        private static void WriteWindowProcCallbackArguments(BinaryEmulator Instance, ulong ArgumentBuffer,
+        internal static void WriteWindowProcCallbackArguments(BinaryEmulator Instance, ulong ArgumentBuffer,
             ulong Hwnd, ulong WndProc, uint Message, ulong WParam, ulong LParam)
         {
             if (!Is64(Instance))
@@ -13226,17 +13230,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance._emulator.WriteMemory(ArgumentBuffer + 0x18, LParam, 8);
             Instance._emulator.WriteMemory(ArgumentBuffer + 0x20, 0UL, 8);
             Instance._emulator.WriteMemory(ArgumentBuffer + 0x28, WndProc, 8);
-        }
-
-        private static ulong CallbackStringSize(string Text) => Text == null ? 0 : ((ulong)Text.Length + 1) * sizeof(char);
-
-        private static bool WriteCallbackString(BinaryEmulator Instance, ulong Address, string Text)
-        {
-            if (Text == null)
-                return true;
-
-            ReadOnlySpan<byte> Bytes = MemoryMarshal.AsBytes(Text.AsSpan());
-            return (Bytes.IsEmpty || Instance.WriteMemory(Address, Bytes)) && Instance._emulator.WriteMemory(Address + (ulong)Bytes.Length, 0, sizeof(char));
         }
 
         // The messages whose default does more than one call to the program.
@@ -13323,6 +13316,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 case WM_GETTEXTLENGTH:
                     return WindowTextLength(Instance, Window.Title ?? string.Empty, Ansi);
+
+                case WM_NOTIFYFORMAT:
+                    return LParam != NfQuery ? 0 : Window.CreatedByAnsi ? NfrAnsi : NfrUnicode;
 
                 case WM_NCLBUTTONDOWN:
                 case WM_NCLBUTTONUP:
@@ -13763,38 +13759,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static string ReadWindowTextPointer(BinaryEmulator Instance, ulong Address, bool Ansi)
         {
-            return Address != 0 && TryMeasureText(Instance, Address, Ansi, out int Bytes) ? ReadText(Instance, Address, Bytes, Ansi) : null;
+            return Address != 0 && MessageText.TryReadText(Instance, Address, Ansi, out string Text) ? Text : null;
         }
 
-        private static bool TryMeasureText(BinaryEmulator Instance, ulong Address, bool Ansi, out int Bytes)
-        {
-            const int PageBytes = 0x1000;
-            int CharacterBytes = Ansi ? 1 : 2;
-            Span<byte> Page = Instance.WinHelper.Shared.GetSpan(PageBytes);
-            Bytes = 0;
-            while (Bytes < MaxWindowTextBytes)
-            {
-                // The page after the terminator need not be mapped.
-                ulong Cursor = Address + (uint)Bytes;
-                int Left = PageBytes - (int)(Cursor & (PageBytes - 1));
-                Span<byte> Part = Page.Slice(0, Math.Max(Left & -CharacterBytes, CharacterBytes));
-                if (!Instance.ReadMemory(Cursor, Part))
-                    return false;
-
-                int End = Ansi ? SimdStringHelpers.IndexOfZeroByte(Part) : SimdStringHelpers.IndexOfUtf16Nul(Part);
-                if (End >= 0)
-                {
-                    Bytes += End;
-                    return true;
-                }
-
-                Bytes += Part.Length;
-            }
-
-            return true;
-        }
-
-        private static ulong WindowTextLength(BinaryEmulator Instance, string Text, bool Ansi)
+        internal static ulong WindowTextLength(BinaryEmulator Instance, string Text, bool Ansi)
             => (ulong)(Ansi ? Instance.WinHelper.ToAnsiBytes(Text).Length : Text.Length);
 
         internal static ulong WriteWindowText(BinaryEmulator Instance, string Text, ulong BufferAddress, ulong CapacityCharacters, bool Ansi)
@@ -13898,6 +13866,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             (FnidSwitch, IclsSwitch, (ushort)32771, "#32771"),
             (FnidIconTitle, IclsIconTitle, (ushort)32772, "#32772"),
         };
+
+        // NT: a window of these classes is of the kind of its creator.
+        internal static bool FollowsCreator(WinWindowClass Class) => MaskFunctionId(Class.FunctionId)
+            is FnidButton or FnidEdit or FnidStatic or FnidListBox or FnidComboBox or FnidMdiClient or FnidComboLBox or FnidIme or FnidDialog;
+
+        internal static ulong GetClassProcedure(BinaryEmulator Instance, WinWindowClass Class, bool Ansi)
+        {
+            ulong Procedure = Instance.WinHelper.GetProcedureOfKind(Class.WndProc, MaskFunctionId(Class.FunctionId), Ansi);
+            return Procedure == Class.WndProc && Ansi != Class.Ansi
+                ? Instance.WinHelper.GetForeignProcedure(Class.Atom, Procedure, WinSysHelper.CallProcOfClass, Ansi)
+                : Procedure;
+        }
 
         internal static bool TryGetSystemClassIndex(uint FunctionId, out int Index)
         {

@@ -27,7 +27,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            if (!Win32kHelper.TryWriteWindowClass(Instance, WndClassPtr, WindowClass))
+            if (Instance.WinHelper.BeginClientPfnFetch())
+                return NTSTATUS.STATUS_SUCCESS;
+
+            ulong Procedure = Win32kHelper.GetClassProcedure(Instance, WindowClass, Instance.WinHelper.GetArg32(4) != 0);
+            if (!Win32kHelper.TryWriteWindowClass(Instance, WndClassPtr, WindowClass, Procedure))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             // user32 copies this straight into WNDCLASSEXW.lpszMenuName.

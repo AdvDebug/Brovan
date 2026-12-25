@@ -100,6 +100,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal string ClassName;
 
         // Of a send.
+        internal TextKind Sender;
         internal WinWindow Window;
         internal uint Message;
         internal ulong Result;
@@ -165,15 +166,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             After,
         }
 
-        private readonly ulong Callback;
+        private readonly WindowProcEntry Entry;
         private readonly WindowHookFrame Frame;
         private readonly WindowHookEvent Event;
         private readonly WinCallbackContinuation Then;
         private Step Done;
 
-        internal WindowHookedSend(ulong Callback, in WindowHookFrame Frame, WindowHookEvent Event, WinCallbackContinuation Then)
+        internal WindowHookedSend(in WindowProcEntry Entry, in WindowHookFrame Frame, WindowHookEvent Event, WinCallbackContinuation Then)
         {
-            this.Callback = Callback;
+            this.Entry = Entry;
             this.Frame = Frame;
             this.Event = Event;
             this.Then = Then;
@@ -189,8 +190,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private bool EnterProcedure(BinaryEmulator Emulator)
         {
             Done = Step.Procedure;
-            return Emulator.WinHelper.EnterUserCallback(Callback, Win32kHelper.WindowProcCallbackIndex, Frame.Below, this, Frame.SyscallRetryRip, Frame.DeferredSyscallResult,
-                Frame.ReceivedSend, Event.Window);
+            return MessageText.Enter(Emulator, Entry, Frame, this);
         }
 
         internal override bool Resume(BinaryEmulator Emulator, ref ulong Value)
@@ -514,6 +514,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Kind = Next.Kind,
                 WParam = WParam,
                 LParam = LParam,
+                Sender = CurrentState.RunningHook.Hook.Ansi ? TextKind.Ansi : TextKind.Unicode,
                 Window = Window,
                 Message = Message,
                 Result = Result,
@@ -547,12 +548,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int NameField = Win32kHelper.CreateStructNameField(Wide);
             Span<byte> Arguments = stackalloc byte[MaxArgumentSize];
             Arguments.Clear();
-            int Size = WriteArguments(Arguments, Callback, Hook, Event, Dispatch, Wide, out int Data);
+            ulong WParam = Event.WParam;
+            byte[] Text = null;
+            if (Callback == CallbackSend && !MessageText.TryConvertForHook(Emulator, Event, Hook.Ansi, out WParam, out Text))
+                return false;
 
-            byte[] Name = EncodeText(Event.Name, Hook.Ansi);
-            byte[] ClassName = EncodeText(Event.ClassName, Hook.Ansi);
+            int Size = WriteArguments(Arguments, Callback, Hook, Event, WParam, Dispatch, Wide, out int Data);
+
+            byte[] Name = Helper.EncodeText(Event.Name, Hook.Ansi);
+            byte[] ClassName = Helper.EncodeText(Event.ClassName, Hook.Ansi);
             ulong Texts = (ulong)(Size + 15 & ~15);
-            ulong Reserve = Texts + (ulong)((Name?.Length ?? 0) + (ClassName?.Length ?? 0));
+            bool Long = Text?.Length > Win32kHelper.WindowProcTextRoom;
+            ulong Reserve = Texts + (ulong)((Name?.Length ?? 0) + (ClassName?.Length ?? 0) + (Long ? 0 : Text?.Length ?? 0));
             if (Frame.Below != 0)
                 Reserve += Helper.ReadStackPointer() - Frame.Below;
 
@@ -565,12 +572,30 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (ClassName != null && !WriteText(Arguments.Slice(Data), NameField + 1, ClassName, Buffer + Texts + (ulong)(Name?.Length ?? 0)))
                 return false;
 
-            if (!Emulator.WriteMemory(Buffer, Arguments.Slice(0, Size)))
+            ulong TextBuffer = 0;
+            if (Long)
+            {
+                TextBuffer = Helper.MapCallbackText(Text, Text.Length);
+                if (TextBuffer == 0)
+                    return false;
+
+                WinSysHelper.WritePointerField(Arguments.Slice(Wide ? 0x18 : 0x10), 0, (uint)Helper.PointerSize, TextBuffer);
+            }
+            else if (Text != null && !WriteText(Arguments.Slice(Wide ? 0x18 : 0x10), 0, Text, Buffer + Texts))
+            {
                 return false;
+            }
+
+            if (!Emulator.WriteMemory(Buffer, Arguments.Slice(0, Size)))
+            {
+                if (TextBuffer != 0)
+                    Emulator.UnmapMemoryRegion(TextBuffer);
+                return false;
+            }
 
             WindowHookCall Call = new WindowHookCall(Hook, State.RunningHook, FindNext(Hook)?.Handle ?? 0, Event, Data == 0 ? 0 : Buffer + (ulong)Data, Then);
             if (!Helper.EnterUserCallback(Entry, Callback, Buffer, Call, Frame.SyscallRetryRip, Frame.DeferredSyscallResult, Frame.ReceivedSend,
-                DpiContext: Win32kDpi.GetProcessContext(Emulator)))
+                DpiContext: Win32kDpi.GetProcessContext(Emulator), TextBuffer: TextBuffer))
                 return false;
 
             Hook.Runs++;
@@ -598,15 +623,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return Emulator.WriteMemory(Address, Text);
         }
 
-        private byte[] EncodeText(string Text, bool Ansi)
-        {
-            if (Text == null)
-                return null;
-
-            Text += '\0';
-            return Ansi ? Emulator.WinHelper.ToAnsiBytes(Text) : Encoding.Unicode.GetBytes(Text);
-        }
-
         private static uint CallbackOf(WindowHookEvent Event) => Event.Kind switch
         {
             WindowHookKind.CallWindowProc or WindowHookKind.CallWindowProcResult => CallbackSend,
@@ -626,7 +642,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // The size of the arguments, and where the event's structure lies in them, or 0. The hook procedure and the dispatcher that
         // calls it follow a structure of 16 bytes or less, and go before a larger one.
-        private static int WriteArguments(Span<byte> Arguments, uint Callback, WindowHook Hook, WindowHookEvent Event, ulong Dispatch, bool Wide, out int Data)
+        private static int WriteArguments(Span<byte> Arguments, uint Callback, WindowHook Hook, WindowHookEvent Event, ulong WParam, ulong Dispatch, bool Wide, out int Data)
         {
             uint PointerSize = Wide ? 8u : 4u;
             uint Code = (uint)(ushort)Event.Code | (uint)Hook.Kind << 16;
@@ -638,7 +654,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     BinaryPrimitives.WriteUInt64LittleEndian(Arguments, Event.Window.ClientWindowAddress);
                     BinaryPrimitives.WriteUInt32LittleEndian(Arguments.Slice(8), Event.Message);
                     Span<byte> Rest = Arguments.Slice(Wide ? 0x10 : 0xC);
-                    WinSysHelper.WritePointerField(Rest, 0, PointerSize, Event.WParam);
+                    WinSysHelper.WritePointerField(Rest, 0, PointerSize, WParam);
                     WinSysHelper.WritePointerField(Rest, 1, PointerSize, Event.LParam);
                     WinSysHelper.WritePointerField(Rest, 2, PointerSize, Hook.Procedure);
                     WinSysHelper.WritePointerField(Rest, 3, PointerSize, Dispatch);

@@ -780,6 +780,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Frame.ReceivedSend?.EndDelivery(Emulator, 0, ReceiverDied: true);
                 Frame.ReceivedSend = null;
+                if (Frame.TextBuffer != 0)
+                    Emulator.UnmapMemoryRegion(Frame.TextBuffer);
+                Frame.TextBuffer = 0;
             }
         }
 
@@ -5667,7 +5670,18 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// <param name="ArgumentBuffer">Must lie in a frame that <see cref="TryMapUserCallbackFrame"/> accepted.</param>
         internal bool EnterUserCallback(ulong Callback, uint CallbackIndex, ulong ArgumentBuffer, WinCallbackContinuation Continuation = null,
             ulong SyscallRetryRip = 0, ulong? DeferredSyscallResult = null, WinSentMessageReply ReceivedSend = null, WinWindow Window = null,
-            uint? DpiContext = null)
+            uint? DpiContext = null, ulong TextBuffer = 0)
+        {
+            if (TryEnterUserCallback(Callback, CallbackIndex, ArgumentBuffer, Continuation, SyscallRetryRip, DeferredSyscallResult, ReceivedSend, Window, DpiContext, TextBuffer))
+                return true;
+
+            if (TextBuffer != 0)
+                Emulator.UnmapMemoryRegion(TextBuffer);
+            return false;
+        }
+
+        private bool TryEnterUserCallback(ulong Callback, uint CallbackIndex, ulong ArgumentBuffer, WinCallbackContinuation Continuation, ulong SyscallRetryRip,
+            ulong? DeferredSyscallResult, WinSentMessageReply ReceivedSend, WinWindow Window, uint? DpiContext, ulong TextBuffer)
         {
             EmulatedThread Thread = Emulator.CurrentThread;
             if (Thread == null || Callback == 0)
@@ -5689,6 +5703,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Frame.Continuation = Continuation;
             Frame.DeferredSyscallResult = DeferredSyscallResult;
             Frame.ReceivedSend = ReceivedSend;
+            Frame.TextBuffer = TextBuffer;
 
             ulong DispatcherSp = UserCallbackDispatcherSp(ArgumentBuffer);
             if (PointerSize == 4)
@@ -5789,8 +5804,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             ClientPfnAnsi = Ansi;
             ClientPfnUnicode = Unicode;
 
-            // The shared tables hold 64-bit procedures, which a 32-bit guest does not have.
-            ulong ServerInfo = PointerSize == 8 ? EnsureUserServerInfo() : 0;
+            // NT puts the 64-bit procedures there for every process, and the 32-bit user32 gives its own for them.
+            ulong ServerInfo = EnsureUserServerInfo();
             if (ServerInfo == 0 || Unicode == 0)
                 return;
 
@@ -5813,16 +5828,17 @@ namespace Brovan.Core.Emulation.OS.Windows
                 : (ushort)0;
         }
 
-        // user32 publishes each system class procedure in an ANSI and a Unicode table. Which table the
-        // procedure came from is the only thing that marks the message ANSI.
-        public ulong GetAnsiWindowProc(ulong WndProc, ushort Fnid)
+        internal ulong GetSystemProcedure(ushort Fnid, bool Ansi) => GetClientProcedure(Fnid - Win32kHelper.FnidScrollBar, Ansi);
+
+        // NT: MapClientNeuterToClientPfn. user32 publishes each system class procedure in an ANSI and a Unicode table.
+        internal ulong GetProcedureOfKind(ulong Procedure, ushort Fnid, bool Ansi)
         {
             int Index = Fnid - Win32kHelper.FnidScrollBar;
-            if (WndProc == 0 || Index < 0 || Index >= ClientPfnTableBytes / 8 || GetClientProcedure(Index, Ansi: false) != WndProc)
-                return WndProc;
+            if (Procedure == 0 || Index < 0 || Index >= ClientPfnTableBytes / 8 || GetClientProcedure(Index, !Ansi) != Procedure)
+                return Procedure;
 
-            ulong Procedure = GetClientProcedure(Index, Ansi: true);
-            return Procedure != 0 ? Procedure : WndProc;
+            ulong Twin = GetClientProcedure(Index, Ansi);
+            return Twin != 0 ? Twin : Procedure;
         }
 
         private void CopyGuestBytes(ulong From, ulong To, int Length)
@@ -6004,6 +6020,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         // user32 reads CALLPROCDATA at +0x10 (procedure) and +0x18 (flags).
         private const uint CallProcObjectSize = 0x20;
         private const uint CallProcTag = 0xFFFF0000;
+        private const ushort CallProcToUnicode = 0x01;
+        private const ushort CallProcToAnsi = 0x02;
+        internal const ushort CallProcOfClass = 0x10;
+        internal const ushort CallProcOfWindow = 0x20;
+        internal const ushort CallProcOfDialog = 0x40;
+
+        // What user32 asks for in GetClassLongPtr.
+        internal const ushort CallProcOfWindowClass = 0x80;
 
         private readonly record struct CallProc(ushort ClassAtom, ulong Procedure, ushort Options);
 
@@ -6012,9 +6036,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private ulong CallProcObjectPool;
 
         // user32 recognizes CALLPROCDATA handles by the all-ones uniqueness tag.
-        public ulong GetCallProcHandle(WinWindow Window, ulong Procedure, ushort Options)
+        public ulong GetCallProcHandle(ushort ClassAtom, ulong Procedure, ushort Options)
         {
-            CallProc Key = new CallProc(Window.ClassAtom, Procedure, Options);
+            CallProc Key = new CallProc(ClassAtom, Procedure, Options);
             if (CallProcIndexes.TryGetValue(Key, out ushort Existing))
                 return CallProcTag | Existing;
 
@@ -6048,14 +6072,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             return CallProcTag | Index;
         }
 
-        public bool TryGetCallProc(ulong Value, out ulong Procedure)
+        // A handle names a procedure and its kind.
+        internal ulong ResolveProcedure(ulong Value, ref bool Ansi)
         {
-            Procedure = 0;
             if (((uint)Value & CallProcTag) != CallProcTag || !CallProcsByIndex.TryGetValue((ushort)Value, out CallProc Entry))
-                return false;
+                return Value;
 
-            Procedure = Entry.Procedure;
-            return true;
+            Ansi = (Entry.Options & CallProcToAnsi) != 0;
+            return Entry.Procedure;
+        }
+
+        // What a caller of one kind gets for a procedure of the other. Without a handle left it gets the procedure.
+        internal ulong GetForeignProcedure(ushort ClassAtom, ulong Procedure, ushort Options, bool Ansi)
+        {
+            ulong Handle = GetCallProcHandle(ClassAtom, Procedure, (ushort)(Options | (Ansi ? CallProcToUnicode : CallProcToAnsi)));
+            return Handle != 0 ? Handle : Procedure;
         }
 
         private void ReleaseCallProcs(ushort ClassAtom)
@@ -6091,6 +6122,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!State.UserCallbackFrames.TryPop(out WinUserCallbackFrame Frame))
                 return false;
 
+            FinishUserCallback(Thread, State, Frame, ResultAddress, ResultLength);
+            if (Frame.TextBuffer != 0)
+                Emulator.UnmapMemoryRegion(Frame.TextBuffer);
+            return true;
+        }
+
+        private void FinishUserCallback(EmulatedThread Thread, WindowsThreadState State, WinUserCallbackFrame Frame, ulong ResultAddress, uint ResultLength)
+        {
             if (Frame.DpiContext is uint Previous)
                 Win32kDpi.LeaveCallbackContext(Emulator, State, Previous);
 
@@ -6119,26 +6158,36 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
 
                 if (Frame.Continuation != null && Frame.Continuation.Resume(Emulator, ref ResultValue))
-                    return true;
+                    return;
 
                 Frame.Routine?.EndOperation(Frame.DeferredSyscallResult ?? ResultValue);
                 ResumeAt(Frame.SyscallRetryRip);
                 Emulator.SuppressSyscallStatusWrite = true;
-                return true;
+                return;
             }
 
             if (PointerSize == 8)
                 Emulator.WriteRegister(Registers.UC_X86_REG_RSP, Frame.SavedRsp);
 
             if (Frame.Continuation != null && Frame.Continuation.Resume(Emulator, ref ResultValue))
-                return true;
+                return;
 
             ResultValue = Frame.DeferredSyscallResult ?? ResultValue;
             if (Win32kHelper.SendNotifications(Emulator, ResultValue))
-                return true;
+                return;
 
             ReturnFromUserCallback(Frame, ResultValue);
-            return true;
+        }
+
+        // Memory for the text of a callback that is too long for its frame. EnterUserCallback takes it over.
+        internal ulong MapCallbackText(byte[] Data, int Size)
+        {
+            ulong Address = Emulator.MapUniqueAddress((ulong)Size, MemoryProtection.ReadWrite);
+            if (Address == 0 || Data == null || Emulator.WriteMemory(Address, Data))
+                return Address;
+
+            Emulator.UnmapMemoryRegion(Address);
+            return 0;
         }
 
         private void ReturnFromUserCallback(WinUserCallbackFrame Frame, ulong ResultValue)
@@ -8373,6 +8422,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
+        internal byte[] EncodeText(string Text, bool Ansi)
+        {
+            if (Text == null)
+                return null;
+
+            Text += '\0';
+            return Ansi ? ToAnsiBytes(Text) : Encoding.Unicode.GetBytes(Text);
+        }
+
         // NT: RtlUnicodeToMultiByteN writes the code page's default character for any character it cannot map.
         internal byte[] ToAnsiBytes(string Text)
         {
@@ -9419,6 +9477,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int UserWindowActivationContextOffset = 0xE0;
         private const int UserWindowStateOffset = 0x12;
         private const byte UserWindowStateDialog = 0x01;
+        private const byte UserWindowStateAnsi = 0x08;
+
+        // In the next byte.
+        private const byte UserWindowStateAnsiCreator = 0x20;
         internal const uint UserWindowStateVisible = 0x800;
 
         private ulong UserDesktopWindowAddress;
@@ -9639,7 +9701,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             // recorded.
             ulong StateAddress = Window.ClientWindowAddress + (ulong)UserWindowStateOffset;
             byte State = (byte)Emulator.ReadMemoryUInt(StateAddress);
-            State = Window.IsDialog ? (byte)(State | UserWindowStateDialog) : (byte)(State & ~UserWindowStateDialog);
+            State = (byte)(State & ~(UserWindowStateDialog | UserWindowStateAnsi));
+            State |= (byte)((Window.IsDialog ? UserWindowStateDialog : 0) | (Window.Ansi ? UserWindowStateAnsi : 0));
+            Emulator._emulator.WriteMemory(StateAddress + 1, Window.CreatedByAnsi ? UserWindowStateAnsiCreator : (byte)0, 1);
             Emulator._emulator.WriteMemory(StateAddress, State, 1);
 
             ulong ExtraBytes = GetWindowExtraBytesAddress(Window);
@@ -9776,14 +9840,18 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator.WriteMemory(Address + UserClassObjectSize, Name);
             Emulator._emulator.WriteMemory(Address + UserClassAnsiNameOffset, Address + UserClassObjectSize, 8);
             Emulator._emulator.WriteMemory(Address + 0x00, Window.ClassAtom, 2);
-            Emulator._emulator.WriteMemory(Address + 0x04, (ushort)0, 2);
             PublishUserClass(Window);
             return Window.ClientClassAddress;
         }
 
         // user32!_GetClassData answers GetClassLongPtr from these offsets of the client class object.
         private const ulong UserClassAtomOffset = 0x02;
+        private const ulong UserClassFnidOffset = 0x04;
+        private const ulong UserClassFlagsOffset = 0x06;
+        private const ushort UserClassFlagAnsi = 0x02;
         private const ulong UserClassStyleOffset = 0x08;
+        private const ulong UserClassExtraOffset = 0x0C;
+        private const ulong UserClassProcedureOffset = 0x20;
         private const ulong UserClassAnsiNameOffset = 0x30;
         private const ulong UserClassSmallIconOffset = 0x38;
         private const ulong UserClassModuleOffset = 0x40;
@@ -9807,7 +9875,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             Emulator._emulator.WriteMemory(Address + UserClassAtomOffset, Class.Atom, 2);
+            Emulator._emulator.WriteMemory(Address + UserClassFnidOffset, Win32kHelper.MaskFunctionId(Class.FunctionId), 2);
+            Emulator._emulator.WriteMemory(Address + UserClassFlagsOffset, Class.Ansi ? UserClassFlagAnsi : (ushort)0, 2);
             Emulator._emulator.WriteMemory(Address + UserClassStyleOffset, Class.Style, 4);
+            Emulator._emulator.WriteMemory(Address + UserClassExtraOffset, (uint)Class.ClassExtraBytes, 4);
+            Emulator._emulator.WriteMemory(Address + UserClassProcedureOffset, Class.WndProc, 8);
             Emulator._emulator.WriteMemory(Address + UserClassSmallIconOffset, Class.SmallIconHandle, 8);
             Emulator._emulator.WriteMemory(Address + UserClassModuleOffset, Class.InstanceHandle, 8);
             Emulator._emulator.WriteMemory(Address + UserClassBackgroundOffset, Class.BackgroundBrush, 8);

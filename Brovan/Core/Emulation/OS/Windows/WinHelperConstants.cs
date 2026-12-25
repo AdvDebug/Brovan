@@ -3312,6 +3312,10 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         public ulong Hwnd;
 
+        // NT: WFANSIPROC.
+        internal bool Ansi;
+        internal bool CreatedByAnsi;
+
         // Of a window that a menu opened.
         internal Win32k.MenuPopup Popup;
         internal bool MenuUnderlines;

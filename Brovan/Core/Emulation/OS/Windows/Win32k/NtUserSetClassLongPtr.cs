@@ -14,11 +14,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int GclStyle = -26;
         private const int GclpHiconSm = -34;
 
-        public NTSTATUS Handle(BinaryEmulator Instance)
+        public NTSTATUS Handle(BinaryEmulator Instance) => Set(Instance, sizeof(ulong));
+
+        internal static NTSTATUS Set(BinaryEmulator Instance, uint Size)
         {
             ulong Hwnd = Instance.WinHelper.GetArg(0);
             int Index = unchecked((int)Instance.WinHelper.GetArg32(1));
-            ulong Value = Instance.WinHelper.GetArg(2);
+            ulong Value = Size == sizeof(ulong) ? Instance.WinHelper.GetArg(2) : Instance.WinHelper.GetArg32(2);
 
             WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
             WinWindowClass Class = Window == null || Window.ClassAtom == 0
@@ -31,6 +33,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Instance.SetRawSyscallReturn(0);
                 return NTSTATUS.STATUS_SUCCESS;
             }
+
+            if (Index == GclpWndProc && Instance.WinHelper.BeginClientPfnFetch())
+                return NTSTATUS.STATUS_SUCCESS;
 
             ulong Previous;
             switch (Index)
@@ -56,8 +61,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Class.InstanceHandle = Value;
                     break;
                 case GclpWndProc:
-                    Previous = Class.WndProc;
-                    Class.WndProc = Value;
+                    bool Ansi = Instance.WinHelper.GetArg32(3) != 0;
+
+                    // NT takes the procedure of a handle here, but not its kind.
+                    bool OfValue = Ansi;
+                    Previous = Win32kHelper.GetClassProcedure(Instance, Class, Ansi);
+                    Class.WndProc = Instance.WinHelper.ResolveProcedure(Value, ref OfValue);
+                    Class.Ansi = Ansi;
                     break;
                 case GclStyle:
                     Previous = Class.Style;
@@ -79,7 +89,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Instance.WinHelper.PublishUserClass(Class.Atom);
             Instance.SetLastWinError(Win32kHelper.ERROR_SUCCESS);
-            Instance.SetRawSyscallReturn(Previous);
+            Instance.SetRawSyscallReturn(Size == sizeof(ulong) ? Previous : (uint)Previous);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }
