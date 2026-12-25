@@ -230,8 +230,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return "Directory";
             if (HandleObject is WinProcess)
                 return "Process";
-            if (HandleObject is WinFile File)
-                return File.Device ? "Device" : "File";
+            if (HandleObject is WinFile)
+                return "File";
             if (HandleObject is WinMutex)
                 return "Mutant";
             if (HandleObject is WinRegKey)
@@ -259,7 +259,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (HandleObject is WinToken)
                 return "Token";
             if (HandleObject is WinPort)
-                return "Port";
+                return "ALPC Port";
             if (HandleObject is WinIoCompletion)
                 return "IoCompletion";
             if (HandleObject is WinWorkerFactory)
