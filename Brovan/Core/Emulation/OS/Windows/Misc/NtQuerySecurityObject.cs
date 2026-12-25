@@ -115,7 +115,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Mapping is not { } Row || HandleManager.Grants((AccessMask)NtAccessCheck.ApplyGenericMapping((uint)Held, Row), AccessMask.ReadControl);
         }
 
-        private static bool IsSpecialHandle(ulong Handle)
+        internal static bool IsSpecialHandle(ulong Handle)
         {
             return HandleManager.IsCurrentProcessPseudoHandle(Handle) ||
                    HandleManager.IsCurrentThreadPseudoHandle(Handle) ||

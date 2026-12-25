@@ -13,7 +13,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (SecurityDescriptorPtr == 0)
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            if (!Instance.WinHelper.HandleManager.TryGetLiveHandle(Handle, out _, out _))
+            if (!Instance.WinHelper.HandleManager.TryGetLiveHandle(Handle, out _, out _) && !NtQuerySecurityObject.IsSpecialHandle(Handle))
                 return NTSTATUS.STATUS_INVALID_HANDLE;
 
             // One user owns everything here, so the descriptor never changes.
