@@ -703,6 +703,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             WinEmulatedThread.TryGetState(Thread)?.DropHostWork();
             Clipboard?.ThreadEnded(Thread.ThreadId);
+            Dde.ThreadEnded(Thread.ThreadId);
             Hooks.ThreadEnded(Thread);
             Win32kHelper.DropSendsTo(Emulator, Thread.ThreadId);
             Win32kHelper.DropThreadMessages(Emulator, Thread.ThreadId, DestroyThreadWindows(Thread.ThreadId));
@@ -3685,6 +3686,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<string, ushort> WinWindowClassAtomsByKey = new(StringComparer.OrdinalIgnoreCase);
         private ushort NextWindowClassAtom = 0xC000;
         private readonly Dictionary<ushort, ushort> ReservedSystemClassAtoms = new();
+        private readonly Dictionary<string, ushort> NamedSystemClassAtoms = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<ushort, string> ReservedSystemClassNames = new();
         // Bottom of the z-order first.
         public readonly List<ulong> TopLevelWindows = new();
@@ -3908,6 +3910,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private uint PrimaryDisplayFrequency;
         internal Win32kClipboard Clipboard;
         internal readonly WindowHooks Hooks;
+        internal readonly DdeInstances Dde;
 
         // A null handle names it. The session has one, but keys of two processes never meet.
         internal readonly WinKeyedEvent SystemKeyedEvent = new WinKeyedEvent { Name = "SystemKeyedEvent" };
@@ -3918,6 +3921,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const byte UserHandleTypeHook = 5;
         private const byte UserHandleTypeCallProc = 7;
         internal const byte UserHandleTypeAccelerator = 8;
+        internal const byte UserHandleTypeDdeAccess = 9;
         private const byte UserHandleTypeMonitor = 0xC;
         private ulong UserPrimaryMonitorHandle;
         private ulong UserServerInfoAddress;
@@ -3960,6 +3964,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             HostJobs = new HostJobs(Emulator.WakeSignal);
             RemoteThreads = new RemoteThreads(Emulator);
             Hooks = new WindowHooks(Emulator);
+            Dde = new DdeInstances(Emulator);
             SyntheticVolumeGuid = Guid.NewGuid().ToString("D").ToLowerInvariant();
 
             GlobalDosDevices = new WinObjectDirectory(GlobalDosDevicesPath, AccessMask.ReadControl | AccessMask.DirectoryQuery | AccessMask.DirectoryTraverse, AccessMask.None, AccessMask.ReadControl | AccessMask.SymbolicLinkQuery);
@@ -8635,6 +8640,15 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 PublishSystemClassAtom(Index, Atom);
             }
+
+            foreach ((int Index, string Name) in Win32kHelper.DdeClasses)
+            {
+                if (!NamedSystemClassAtoms.TryAdd(Name, NextWindowClassAtom))
+                    continue;
+
+                ReservedSystemClassNames[NextWindowClassAtom] = Name;
+                PublishSystemClassAtom(Index, NextWindowClassAtom++);
+            }
         }
 
         // user32 takes each message box button caption and control id from these slots.
@@ -8672,9 +8686,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Text;
 
             EnsureDesktopDisplay();
-            Text.Font = CreateHostFont(new FontDescription(
-                GetSystemFontHeight(Dpi),
-                0, MessageFontWeight, false, false, false, MessageFontCharSet, 0, MessageFontFace, OutPrecision: 0, Quality: 0));
+            Text.Font = CreateHostFont(DescribeMessageFont(Dpi, false));
 
             return Text;
         }
@@ -9707,6 +9719,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint UserWindowStateInternalPaint = 0x00001000;
         private const uint UserWindowStateUpdateDirty = 0x00002000;
 
+        // user32 takes a message for such a window to win32k, which has its procedure.
+        private const uint UserWindowStateServerSide = 0x00040000;
+
         public void PublishWindowPaintState(WinWindow Window)
         {
             if (Window == null || Window.ClientWindowAddress == 0)
@@ -9716,6 +9731,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint State = Emulator.ReadMemoryUInt(Window.ClientWindowAddress + UserWindowPaintStateOffset);
             State = Window.PaintPending ? State | PaintBits : State & ~PaintBits;
             State = (State & ~Win32kHelper.FramePartBits) | Win32kHelper.GetFrameParts(Emulator, Window);
+            State = Window.WndProc == 0 ? State | UserWindowStateServerSide : State & ~UserWindowStateServerSide;
 
             Emulator._emulator.WriteMemory(Window.ClientWindowAddress + (ulong)UserWindowPaintStateOffset, State, 4);
         }
@@ -10269,7 +10285,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // A class named "#nnnnn" keeps nnnnn as its atom, which is how a dialog template names the dialog
             // class by the bare atom 32770. An atom another class already answers for is not free.
-            if (!TryReserveSystemClassAtom(WindowClass.FunctionId, out ushort Atom) &&
+            if (!TryReserveSystemClassAtom(WindowClass.FunctionId, WindowClass.Name, out ushort Atom) &&
                 !TryTakeIntegerAtomName(WindowClass.Name, out Atom))
             {
                 Atom = NextWindowClassAtom++;
@@ -10288,12 +10304,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Lands the registration on the value the ICLS slot has been answering with.
-        private bool TryReserveSystemClassAtom(uint FunctionId, out ushort Atom)
+        private bool TryReserveSystemClassAtom(uint FunctionId, string Name, out ushort Atom)
         {
             Atom = 0;
 
             ushort Fnid = Win32kHelper.MaskFunctionId(FunctionId);
-            if (!ReservedSystemClassAtoms.TryGetValue(Fnid, out ushort Reserved))
+            if (!ReservedSystemClassAtoms.TryGetValue(Fnid, out ushort Reserved) && !NamedSystemClassAtoms.TryGetValue(Name, out Reserved))
                 return false;
 
             if (WinWindowClassesByAtom.ContainsKey(Reserved))
@@ -11220,6 +11236,29 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Window;
 
             return null;
+        }
+
+        // A window of win32k's own. No procedure of the program runs for it.
+        internal WinWindow CreateSystemWindow(string ClassName, uint Style)
+        {
+            ulong Hwnd = ReserveUserHandle(UserHandleTypeWindow);
+            if (Hwnd == 0)
+                return null;
+
+            WinWindow Window = new WinWindow
+            {
+                Hwnd = Hwnd,
+                ClassAtom = NamedSystemClassAtoms.GetValueOrDefault(ClassName),
+                ClassName = ClassName,
+                Title = string.Empty,
+                Style = Style,
+                OwnerThreadId = Emulator.CurrentThread?.ThreadId ?? 0,
+                DpiContext = Win32kDpi.GetCreationContext(Emulator, null),
+                Dirty = false,
+            };
+            RegisterWindow(Window);
+            LinkTopLevelWindow(Window);
+            return Window;
         }
 
         public void RegisterWindow(WinWindow Window)

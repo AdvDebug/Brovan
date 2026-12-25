@@ -13974,6 +13974,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int IclsComboBox = 5;
         private const int IclsMdiClient = 6;
         private const int IclsComboLBox = 7;
+        private const int IclsDdeEvent = 8;
         private const int IclsIme = 15;
         private const int IclsGhost = 16;
         private const int IclsDesktop = 17;
@@ -14025,6 +14026,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ? Instance.WinHelper.GetForeignProcedure(Class.Atom, Procedure, WinSysHelper.CallProcOfClass, Ansi)
                 : Procedure;
         }
+
+        // user32 registers these when a program first uses DDE, and it finds each one by the atom in its slot.
+        internal static readonly (int Index, string Name)[] DdeClasses =
+        {
+            (IclsDdeEvent, DdeInstances.EventClass),
+            (9, "DDEMLMom"),
+            (10, "DMGClass"),
+            (11, "DDEMLAnsiClient"),
+            (12, "DDEMLUnicodeClient"),
+            (13, "DDEMLAnsiServer"),
+            (14, "DDEMLUnicodeServer"),
+        };
 
         internal static bool TryGetSystemClassIndex(uint FunctionId, out int Index)
         {
