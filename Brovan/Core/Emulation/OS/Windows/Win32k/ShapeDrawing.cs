@@ -48,7 +48,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             private readonly DcTransform Transform;
 
             // NT rounds to whole pixels in GM_COMPATIBLE only.
-            private readonly bool Advanced;
+            internal readonly bool Advanced;
             private readonly bool IsOpaque;
             private readonly (long X, long Y) PenAcross;
             private readonly (long X, long Y) PenUp;
@@ -101,7 +101,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             private RegionPath NewTrace(bool KeepsCurves) => new RegionPath { Trace = new List<PathSegment>(), KeepsCurves = KeepsCurves, PointUnit = 1 };
 
-            private bool TryPlace(int X, int Y, out (long X, long Y) Point)
+            internal (int X, int Y) ToLogical((long X, long Y) Point)
+                => Transform.ToLogical((int)(Point.X >> 4) + Transform.OriginX, (int)(Point.Y >> 4) + Transform.OriginY);
+
+            // NT: EBOX orders the sides by the device in GM_COMPATIBLE and by their numbers in GM_ADVANCED.
+            internal GdiClipRect OrderSides(GdiClipRect Rect, bool Clockwise)
+            {
+                bool Mirrors = !Advanced && Transform.MirrorsX;
+                bool Flips = !Advanced && Transform.MirrorsY;
+                if (Rect.Left > Rect.Right != Mirrors)
+                    (Rect.Left, Rect.Right) = (Rect.Right, Rect.Left);
+                if (Rect.Top > Rect.Bottom != (Flips != Clockwise))
+                    (Rect.Top, Rect.Bottom) = (Rect.Bottom, Rect.Top);
+                return Rect;
+            }
+
+            internal bool TryPlace(int X, int Y, out (long X, long Y) Point)
                 => Transform.TryToPath(X, Y, MaxShapeCoordinate * 16L, !Advanced, out Point) && IsShapeCoordinate(X) && IsShapeCoordinate(Y);
 
             internal bool TryPlace(Span<GdiPoint> Points)
@@ -165,9 +180,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             internal bool WidensCurves => IsWide && (Brush.IsNull || Mix != MixCopyPen);
 
             // Trace is an outline that is followed already, and a frame is the outline of a wide pen.
-            internal bool Draw(RegionPath Inside, bool Winding, scoped in ShapeFigures Figures, List<PathSegment> Trace = null, RegionPath Frame = null)
+            internal bool Draw(RegionPath Inside, bool Winding, scoped in ShapeFigures Figures, List<PathSegment> Trace = null, RegionPath Frame = null,
+                bool TraceIsOpen = false)
             {
-                bool Drawn = DrawParts(Inside, Winding, Figures, Trace, Frame);
+                bool Drawn = DrawParts(Inside, Winding, Figures, Trace, Frame, TraceIsOpen);
                 Trim(Area);
                 Trim(Edge);
                 Trim(Rest);
@@ -181,7 +197,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Scratch.Capacity = 0;
             }
 
-            private bool DrawParts(RegionPath Inside, bool Winding, scoped in ShapeFigures Figures, List<PathSegment> Trace, RegionPath Frame)
+            private bool DrawParts(RegionPath Inside, bool Winding, scoped in ShapeFigures Figures, List<PathSegment> Trace, RegionPath Frame, bool TraceIsOpen)
             {
                 bool Fills = Inside != null && !Brush.IsNull;
 
@@ -193,7 +209,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     if (IsPenTooWide)
                         return FailTooLarge();
 
-                    RegionPath Outline = Frame ?? Widen(Figures, Trace);
+                    RegionPath Outline = Frame ?? Widen(Figures, Trace, TraceIsOpen);
                     if (Outline == null || !Outline.TryFill(true, Edge, RegionPath.MaxDrawnRects))
                         return FailTooLarge();
                 }
@@ -253,12 +269,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             private bool IsPenTooWide => Math.Max(Math.Max(Math.Abs(PenAcross.X), Math.Abs(PenAcross.Y)), Math.Max(Math.Abs(PenUp.X), Math.Abs(PenUp.Y)))
                 > WidePen.MaxWidth * 16L;
 
-            private RegionPath Widen(scoped in ShapeFigures Figures, List<PathSegment> Trace)
+            private RegionPath Widen(scoped in ShapeFigures Figures, List<PathSegment> Trace, bool TraceIsOpen)
             {
                 RegionPath Outline = NewPath();
                 WidePen Wide = new WidePen(PenAcross, PenUp);
                 if (Trace != null)
-                    AddWide(Wide, Trace, true, Trace[0].From, Outline);
+                    AddWide(Wide, Trace, !TraceIsOpen, Trace[0].From, Outline);
 
                 int First = 0;
                 foreach (uint Count in Figures.Counts)
@@ -488,6 +504,53 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Path.AddEllipse(Box);
                 return Path;
             }
+        }
+
+        internal static bool DrawArc(BinaryEmulator Instance, ulong Hdc, ArcKind Kind, GdiClipRect Rect, in GdiPoint From, in GdiPoint To)
+        {
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+                return false;
+
+            ShapePainter Painter = new ShapePainter(Instance, Hdc);
+            Rect = Painter.OrderSides(Rect, Dc.ArcsClockwise);
+            if (!Painter.TryPlaceBox(Rect, true, out PathBox Box, out bool IsEmpty))
+                return false;
+            if (IsEmpty)
+                return true;
+
+            // NT: GM_COMPATIBLE sorts the corners, so the turned way comes after it.
+            if (Dc.ArcsClockwise && Box.LeftTop.Y < Box.LeftBottom.Y && !Painter.Advanced)
+                Box = new PathBox(Box.RightBottom, Box.LeftBottom, Box.LeftTop);
+
+            (long X, long Y) Start = default;
+            if (Kind == ArcKind.ArcTo)
+            {
+                Instance.WinHelper.ReadDcCurrentPosition(Hdc, out int X, out int Y);
+                if (!Painter.TryPlace(X, Y, out Start))
+                    return false;
+            }
+
+            bool Closed = Kind is ArcKind.Chord or ArcKind.Pie;
+            (ArcPoint First, ArcPoint Last) = ArcPoint.Along(Rect, From, To);
+            RegionPath Outline = new RegionPath { Trace = new List<PathSegment>(), KeepsCurves = Closed ? Painter.WidensCurves : Painter.IsWide };
+            (long X, long Y) End = Outline.AddArc(Box, Kind, First, Last, Start);
+            RegionPath Inside = null;
+            if (Closed)
+            {
+                Inside = Painter.NewPath();
+                Inside.AddArc(Box, Kind, First, Last, Start);
+            }
+
+            if (!Painter.Draw(Inside, false, default, Painter.Pen.IsNull ? null : Outline.Trace, TraceIsOpen: !Closed))
+                return false;
+
+            if (Kind == ArcKind.ArcTo)
+            {
+                (int X, int Y) = Painter.ToLogical(End);
+                Instance.WinHelper.WriteDcCurrentPosition(Hdc, X, Y);
+            }
+
+            return true;
         }
 
         // Each figure has a point at least. The points become device points.

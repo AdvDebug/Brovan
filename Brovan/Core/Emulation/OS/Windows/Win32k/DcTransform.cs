@@ -63,6 +63,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         internal bool KeepsAxes => M12 == 0 && M21 == 0;
+        internal bool MirrorsX => M11 < 0;
+        internal bool MirrorsY => M22 < 0;
 
         // The device pixel of logical 0,0.
         internal int OriginX => unchecked((int)((FixX + 8) >> 4));

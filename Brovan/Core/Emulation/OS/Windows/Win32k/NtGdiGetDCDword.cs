@@ -17,7 +17,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private const uint NotJournaling = 1;
         private const uint RelAbsAbsolute = 1;
-        private const uint ArcCounterClockwise = 1;
         private const uint GcpError = 0x8000;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
@@ -51,7 +50,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return true;
 
                 case IndexArcDirection:
-                    Value = ArcCounterClockwise;
+                    Value = Win32kHelper.GetDcArcDirection(Instance, Hdc);
                     return true;
 
                 case IndexBreakExtra:

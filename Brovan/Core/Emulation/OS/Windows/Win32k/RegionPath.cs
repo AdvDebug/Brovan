@@ -4,6 +4,15 @@ using Brovan.Core.Emulation.OS.SharedHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
+    // NT: ARCTYPE.
+    internal enum ArcKind : uint
+    {
+        Arc,
+        ArcTo,
+        Chord,
+        Pie,
+    }
+
     // Three corners of a box that can be turned, in 1/16 pixels.
     internal readonly record struct PathBox((long X, long Y) RightTop, (long X, long Y) LeftTop, (long X, long Y) LeftBottom)
     {
@@ -102,27 +111,107 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             (long X, long Y) RightTop = Box.RightTop, LeftTop = Box.LeftTop, LeftBottom = Box.LeftBottom, RightBottom = Box.RightBottom;
             (long X, long Y) Across = Radius(RightTop, LeftTop, ShareX);
             (long X, long Y) Up = Radius(LeftTop, LeftBottom, ShareY);
-            (long X, long Y) NearAcross = ((CornerControl * Across.X) >> 32, (CornerControl * Across.Y) >> 32);
-            (long X, long Y) NearUp = ((CornerControl * Up.X) >> 32, (CornerControl * Up.Y) >> 32);
 
             MoveTo(HasSides ? Minus(RightTop, Up) : Plus(RightBottom, Up));
-            CurveTo(Minus(RightTop, NearUp), Minus(RightTop, NearAcross), Minus(RightTop, Across));
+            RoundCorner(Box, 0, Across, Up);
             if (HasSides)
                 LineTo(Plus(LeftTop, Across));
-            CurveTo(Plus(LeftTop, NearAcross), Minus(LeftTop, NearUp), Minus(LeftTop, Up));
+            RoundCorner(Box, 1, Across, Up);
             if (HasSides)
                 LineTo(Plus(LeftBottom, Up));
-            CurveTo(Plus(LeftBottom, NearUp), Plus(LeftBottom, NearAcross), Plus(LeftBottom, Across));
+            RoundCorner(Box, 2, Across, Up);
             if (HasSides)
                 LineTo(Minus(RightBottom, Across));
-            CurveTo(Minus(RightBottom, NearAcross), Plus(RightBottom, NearUp), Plus(RightBottom, Up));
+            RoundCorner(Box, 3, Across, Up);
             Close();
 
             static (long X, long Y) Radius((long X, long Y) To, (long X, long Y) From, float Share)
             {
-                (long X, long Y) Half = ((To.X - From.X + 1) >> 1, (To.Y - From.Y + 1) >> 1);
+                (long X, long Y) Half = HalfOf(To, From);
                 return Share == 1 ? Half
                     : ((long)MathF.Round(Half.X * Share, MidpointRounding.AwayFromZero), (long)MathF.Round(Half.Y * Share, MidpointRounding.AwayFromZero));
+            }
+        }
+
+        private static (long X, long Y) HalfOf((long X, long Y) To, (long X, long Y) From) => ((To.X - From.X + 1) >> 1, (To.Y - From.Y + 1) >> 1);
+
+        private void RoundCorner(in PathBox Box, int Quadrant, (long X, long Y) Across, (long X, long Y) Up)
+        {
+            (long X, long Y) NearAcross = ((CornerControl * Across.X) >> 32, (CornerControl * Across.Y) >> 32);
+            (long X, long Y) NearUp = ((CornerControl * Up.X) >> 32, (CornerControl * Up.Y) >> 32);
+            switch (Quadrant)
+            {
+                case 0:
+                    CurveTo(Minus(Box.RightTop, NearUp), Minus(Box.RightTop, NearAcross), Minus(Box.RightTop, Across));
+                    break;
+                case 1:
+                    CurveTo(Plus(Box.LeftTop, NearAcross), Minus(Box.LeftTop, NearUp), Minus(Box.LeftTop, Up));
+                    break;
+                case 2:
+                    CurveTo(Plus(Box.LeftBottom, NearUp), Plus(Box.LeftBottom, NearAcross), Plus(Box.LeftBottom, Across));
+                    break;
+                default:
+                    CurveTo(Minus(Box.RightBottom, NearAcross), Plus(Box.RightBottom, NearUp), Plus(Box.RightBottom, Up));
+                    break;
+            }
+        }
+
+        // NT: bPartialArc.
+        internal (long X, long Y) AddArc(in PathBox Box, ArcKind Kind, in ArcPoint From, in ArcPoint To, (long X, long Y) Start)
+        {
+            (long X, long Y) Across = HalfOf(Box.RightTop, Box.LeftTop);
+            (long X, long Y) Up = HalfOf(Box.LeftTop, Box.LeftBottom);
+            (long X, long Y) Center = Plus(Plus(Box.LeftBottom, Across), Up);
+
+            (long X, long Y) First = Place(From.X, From.Y);
+            MoveTo(Kind == ArcKind.ArcTo ? Start : First);
+            if (Kind == ArcKind.ArcTo)
+                LineTo(First);
+
+            if (From.Quadrant == To.Quadrant && To.Angle > From.Angle)
+            {
+                CurveWithin(From, To);
+            }
+            else
+            {
+                int Quadrant = (From.Quadrant + 1) & 3;
+                CurveWithin(From, ArcPoint.OfAxis(Quadrant));
+                for (; Quadrant != To.Quadrant; Quadrant = (Quadrant + 1) & 3)
+                    RoundCorner(Box, Quadrant, Across, Up);
+                CurveWithin(ArcPoint.OfAxis(Quadrant), To);
+            }
+
+            (long X, long Y) End = Current;
+            if (Kind == ArcKind.Pie)
+                LineTo(Center);
+            if (Kind is ArcKind.Pie or ArcKind.Chord)
+                Close();
+            return End;
+
+            (long X, long Y) Place(float X, float Y)
+                => (Center.X + ToLong(Up.X * Y + Across.X * X), Center.Y + ToLong(Up.Y * Y + Across.Y * X));
+
+            static long ToLong(float Value) => (long)MathF.Round(Value, MidpointRounding.AwayFromZero);
+
+            // NT: bPartialQuadrantArc. The control points are on the way to the point where the two tangents meet.
+            void CurveWithin(in ArcPoint Begin, in ArcPoint Finish)
+            {
+                const float Epsilon = 1 / 65536f;
+                float Cross = MathF.Abs(Begin.X * Finish.Y - Begin.Y * Finish.X);
+                (float X, float Y) Control1 = (Begin.X, Begin.Y);
+                (float X, float Y) Control2 = (Finish.X, Finish.Y);
+                if (Epsilon < Cross)
+                {
+                    float MeetX = (Finish.Y - Begin.Y) / Cross;
+                    float MeetY = (Begin.X - Finish.X) / Cross;
+                    float Cosine = MathF.Abs(ArcPoint.Cos((Finish.Angle - Begin.Angle) * 0.5f));
+                    float Share = 4 / 3f * Cosine / (Cosine + 1);
+                    float Kept = 1 - Share;
+                    Control1 = (Kept * Begin.X + Share * MeetX, Kept * Begin.Y + Share * MeetY);
+                    Control2 = (Kept * Finish.X + Share * MeetX, Kept * Finish.Y + Share * MeetY);
+                }
+
+                CurveTo(Place(Control1.X, Control1.Y), Place(Control2.X, Control2.Y), Place(Finish.X, Finish.Y));
             }
         }
 

@@ -767,6 +767,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public GdiClipRect[] Clip;
             public WorldTransform World;
             public uint MapMode;
+            public bool ArcsClockwise;
 
             // Rented, DcAttributeSaveSize bytes used.
             public byte[] Attributes;
@@ -792,6 +793,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             public WorldTransform World = WorldTransform.Identity;
             public uint MapMode = WinSysHelper.MapModeText;
+            public bool ArcsClockwise;
 
             // Logical units are pixels.
             public bool IsPlain => MapMode == WinSysHelper.MapModeText && World.IsShift;
@@ -5445,6 +5447,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return World.M11 * World.M22 - World.M12 * World.M21 != 0;
         }
 
+        private const uint ArcCounterClockwise = 1;
+        private const uint ArcClockwise = 2;
+
+        internal static uint GetDcArcDirection(BinaryEmulator Instance, ulong Hdc)
+            => GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc) && Dc.ArcsClockwise ? ArcClockwise : ArcCounterClockwise;
+
+        internal static uint SetDcArcDirection(BinaryEmulator Instance, ulong Hdc, uint Direction)
+        {
+            if (!GetState(Instance).DeviceContexts.TryGetValue(Hdc, out Win32kDeviceContext Dc))
+                return 0;
+
+            if (Direction is not (ArcCounterClockwise or ArcClockwise))
+            {
+                Instance.SetLastWinError(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+
+            uint Previous = GetDcArcDirection(Instance, Hdc);
+            Dc.ArcsClockwise = Direction == ArcClockwise;
+            return Previous;
+        }
+
         // NT: DC::iSetMapMode. The old mode comes back, or 0 for one that does not exist.
         internal static uint SetDcMapMode(BinaryEmulator Instance, ulong Hdc, uint Mode)
         {
@@ -5517,7 +5541,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             HoldObject(Instance, Hdc, Dc.SelectedBitmap);
             Dc.SavedStates.Add(new Win32kDcState
             {
-                Bitmap = Dc.SelectedBitmap, Font = Dc.SelectedFont, Clip = Dc.Clip, World = Dc.World, MapMode = Dc.MapMode, Attributes = Attributes,
+                Bitmap = Dc.SelectedBitmap, Font = Dc.SelectedFont, Clip = Dc.Clip, World = Dc.World, MapMode = Dc.MapMode, ArcsClockwise = Dc.ArcsClockwise,
+                Attributes = Attributes,
             });
             return Dc.SavedStates.Count;
         }
@@ -5541,6 +5566,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Dc.Clip = Saved.Clip;
             Dc.World = Saved.World;
             Dc.MapMode = Saved.MapMode;
+            Dc.ArcsClockwise = Saved.ArcsClockwise;
 
             ulong AttributeBlock = Instance.WinHelper.GetDcAttributeAddress(Hdc);
             if (Saved.Attributes != null && AttributeBlock != 0)
