@@ -79,7 +79,9 @@ namespace Brovan.Core.Emulation
         {
             GlobalHandle = 0;
             Hold = null;
-            if (!DxgkSharedResource.TryCreateGpuShare(this, WinHelper.DxgkProcess, Host, Source, out DxgkSharedResource Resource))
+            DxgkProcess Process = WinHelper.DxgkProcess;
+            if (!DxgkHostShare.TryCreate(Process, Host, Source, out DxgkHostShare Share)
+                || !DxgkSharedResource.TryCreateGpuShare(this, Process, Share, out DxgkSharedResource Resource))
                 return false;
 
             GlobalHandle = Resource.GlobalName.GlobalHandle;
@@ -92,10 +94,22 @@ namespace Brovan.Core.Emulation
 
         object? IGuestMemory.ReferenceGpuShare(ulong GuestValue, bool NtHandle, out SafeHandle? Host, out object? Source, out uint GlobalHandle)
         {
-            DxgkSharedResource Resource = DxgkSharedResource.ReferenceGpuShare(this, GuestValue, NtHandle);
-            Host = Resource?.Storage[0].HostShare;
-            Source = Resource?.HostSource;
-            GlobalHandle = Resource?.GlobalName?.GlobalHandle ?? 0;
+            DxgkSharedResource Resource = null;
+            if (NtHandle)
+                Resource = WinHelper.HandleManager.GetObjectByHandle<DxgkSharedResource>(GuestValue);
+            else if (GuestValue <= uint.MaxValue)
+                DxgkGlobalShare.TryFind(WinHelper.DxgkProcess, (uint)GuestValue, out Resource);
+
+            Host = null;
+            Source = null;
+            GlobalHandle = 0;
+            if (Resource is not { IsReleased: false, GpuShare: DxgkHostShare Share })
+                return null;
+
+            Resource.Reference();
+            Host = Share.Host;
+            Source = Share.Source;
+            GlobalHandle = Resource.GlobalName?.GlobalHandle ?? 0;
             return Resource;
         }
 

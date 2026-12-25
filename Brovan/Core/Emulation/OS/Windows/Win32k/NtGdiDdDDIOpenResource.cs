@@ -25,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             DxgkProcess Process = Instance.WinHelper.DxgkProcess;
             if (!Process.TryGet(BinaryPrimitives.ReadUInt32LittleEndian(Arguments), out DxgkDevice Device)
-                || !DxgkSharedResource.TryFindByGlobalHandle(Process, BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetGlobalShare)), out DxgkSharedResource Shared))
+                || !DxgkGlobalShare.TryFind(Process, BinaryPrimitives.ReadUInt32LittleEndian(Arguments.Slice(OffsetGlobalShare)), out DxgkSharedResource Shared))
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
             DxgkOpenRequest Request = new(

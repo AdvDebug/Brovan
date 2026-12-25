@@ -3,6 +3,37 @@ using System.Runtime.InteropServices;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
+    // A host handle or fd that BrovVulk exported, and the record of what it exported.
+    internal sealed class DxgkHostShare
+    {
+        internal readonly SafeHandle Host;
+        internal readonly object Source;
+
+        private DxgkHostShare(SafeHandle Host, object Source)
+        {
+            this.Host = Host;
+            this.Source = Source;
+        }
+
+        // Takes ownership of Host, and disposes it on failure.
+        internal static bool TryCreate(DxgkProcess Process, SafeHandle Host, object Source, out DxgkHostShare Share)
+        {
+            Share = new DxgkHostShare(Host, Source);
+            if (Process.TryAddHostGpuShare(Share))
+                return true;
+
+            Host.Dispose();
+            Share = null;
+            return false;
+        }
+
+        internal void Close(DxgkProcess Process)
+        {
+            Host.Dispose();
+            Process.RemoveHostGpuShare(this);
+        }
+    }
+
     internal sealed class DxgkStorage
     {
         internal readonly IntPtr Memory;
@@ -13,8 +44,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal uint Format;
         private int References = 1;
 
-        // The host export handle or fd takes the place of CPU backing.
-        internal readonly SafeHandle HostShare;
+        // Takes the place of CPU backing.
+        internal readonly DxgkHostShare HostShare;
 
         private DxgkStorage(IntPtr Memory, ulong Size)
         {
@@ -22,26 +53,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             this.Size = Size;
         }
 
-        private DxgkStorage(SafeHandle HostShare)
+        internal DxgkStorage(DxgkHostShare HostShare)
         {
             this.HostShare = HostShare;
         }
 
         internal bool HasHostMemory => HostShare == null;
-
-        // Takes ownership of HostShare, and disposes it on failure.
-        internal static bool TryCreateHostShare(DxgkProcess Process, SafeHandle HostShare, out DxgkStorage Storage)
-        {
-            Storage = new DxgkStorage(HostShare);
-            if (!Process.TryAddHostGpuShare(Storage))
-            {
-                HostShare.Dispose();
-                Storage = null;
-                return false;
-            }
-
-            return true;
-        }
 
         internal static bool TryCreate(BinaryEmulator Instance, DxgkProcess Process, ulong Size, out DxgkStorage Storage)
         {
@@ -79,8 +96,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (HostShare != null)
             {
-                HostShare.Dispose();
-                Process.RemoveHostGpuShare(this);
+                HostShare.Close(Process);
                 return;
             }
 
@@ -136,7 +152,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     }
 
     // NT: an object ShareObjects returns keeps what it names until its last handle closes.
-    internal sealed class DxgkSharedResource : DxgkNtObject
+    internal sealed class DxgkSharedResource : DxgkNtObject, IDxgkNamed
     {
         // D3DDDI_OPENALLOCATIONINFO2
         private const int OpenAllocationInfo2Size64 = 80;
@@ -149,7 +165,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal byte[][] AllocationDriverData = [];
         private ulong OpenDataBytes;
 
-        internal DxgkGlobalShare GlobalName;
+        public DxgkGlobalShare GlobalName { get; set; }
 
         public override HandleType ObjectType => HandleType.DxgkSharedResourceHandle;
 
@@ -179,60 +195,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             DxgkStorage.AddReferences(Storage);
             Created.InsertHeld(Instance);
 
-            DxgkGlobalShare Name = new() { Resource = Created };
-            if (!Process.TryAdd(Name, out _))
+            if (!DxgkGlobalShare.TryName(Process, Created))
             {
                 Created.Unreference(Instance);
                 return false;
             }
 
-            Created.GlobalName = Name;
             Resource = Created;
             return true;
         }
 
-        // Takes ownership of HostShare. The share belongs to the display adapter.
-        internal static bool TryCreateGpuShare(BinaryEmulator Instance, DxgkProcess Process, SafeHandle HostShare, object Source,
-            out DxgkSharedResource Resource)
+        // The share belongs to the display adapter.
+        internal static bool TryCreateGpuShare(BinaryEmulator Instance, DxgkProcess Process, DxgkHostShare Share, out DxgkSharedResource Resource)
         {
-            Resource = null;
-            if (!DxgkStorage.TryCreateHostShare(Process, HostShare, out DxgkStorage Storage))
-                return false;
-
+            DxgkStorage Storage = new DxgkStorage(Share);
             bool Created = TryCreate(Instance, Process, Win32kDxgk.Display, [Storage], [], [[]], out Resource);
             Storage.Release(Instance, Process);
-            if (Created)
-            {
-                Resource.IsGpuShare = true;
-                Resource.HostSource = Source;
-            }
             return Created;
         }
 
-        internal bool IsGpuShare { get; private set; }
+        internal bool IsGpuShare => GpuShare != null;
 
-        internal object HostSource { get; private set; }
-
-        internal static bool TryFindByGlobalHandle(DxgkProcess Process, uint Handle, out DxgkSharedResource Resource)
-        {
-            Resource = DxgkGlobalShare.TryGetLocalHandle(Handle, out uint Local) && Process.TryGet(Local, out DxgkGlobalShare Name) ? Name.Resource : null;
-            return Resource != null;
-        }
-
-        internal static DxgkSharedResource ReferenceGpuShare(BinaryEmulator Instance, ulong GuestValue, bool NtHandle)
-        {
-            DxgkSharedResource Resource = null;
-            if (NtHandle)
-                Resource = Instance.WinHelper.HandleManager.GetObjectByHandle<DxgkSharedResource>(GuestValue);
-            else if (GuestValue <= uint.MaxValue)
-                TryFindByGlobalHandle(Instance.WinHelper.DxgkProcess, (uint)GuestValue, out Resource);
-
-            if (Resource is not { IsGpuShare: true, IsReleased: false })
-                return null;
-
-            Resource.Reference();
-            return Resource;
-        }
+        internal DxgkHostShare GpuShare => Storage.Length != 0 ? Storage[0].HostShare : null;
 
         // NT: dxgkrnl's generic mapping for DxgkSharedResource.
         private const uint MappedRead = 0x20000;
@@ -376,7 +360,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
     internal readonly record struct DxgkOpenRequest(uint Count, ulong Infos, ulong RuntimeData, uint RuntimeSize, uint ResourceDriverSize, ulong TotalDriverData, uint TotalSize);
 
-    // A D3DKMT global share handle. It names its resource and does not hold it.
+    internal interface IDxgkNamed
+    {
+        DxgkGlobalShare GlobalName { get; set; }
+    }
+
+    // A D3DKMT global share handle. It names its object and does not hold it.
     internal sealed class DxgkGlobalShare : DxgkObject
     {
         // NT: a global share handle has 2 in its low six bits, and lookups ignore those bits.
@@ -388,19 +377,41 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Does not compile when the session slots do not fit in the spare bits.
         private const uint SpareSlotValues = (1u << DxgkProcess.SpareBits) - 1 - GuestSession.SlotCount;
 
-        internal DxgkSharedResource Resource;
+        private readonly IDxgkNamed Target;
+
+        private DxgkGlobalShare(IDxgkNamed Target)
+        {
+            this.Target = Target;
+        }
+
+        internal static bool TryName(DxgkProcess Process, IDxgkNamed Target)
+        {
+            DxgkGlobalShare Name = new(Target);
+            if (!Process.TryAdd(Name, out _))
+                return false;
+
+            Target.GlobalName = Name;
+            return true;
+        }
+
+        // A name of another kind of object fails as an unknown handle.
+        internal static bool TryFind<T>(DxgkProcess Process, uint Value, out T Target) where T : class, IDxgkNamed
+        {
+            Target = TryGetLocalHandle(Value, out uint Local) && Process.TryGet(Local, out DxgkGlobalShare Name) ? Name.Target as T : null;
+            return Target != null;
+        }
 
         internal uint GlobalHandle => Handle | SessionValue | GlobalHandleTag;
 
         private static uint SessionValue => (uint)(GuestSession.OwnSlot + 1) << DxgkProcess.SpareShift;
 
-        internal static bool TryGetLocalHandle(uint Value, out uint Handle)
+        private static bool TryGetLocalHandle(uint Value, out uint Handle)
         {
             Handle = Value & ~SessionMask;
             return (Value & SessionMask) == SessionValue;
         }
 
-        internal override void Release(BinaryEmulator Instance, DxgkProcess Process) => Resource.GlobalName = null;
+        internal override void Release(BinaryEmulator Instance, DxgkProcess Process) => Target.GlobalName = null;
     }
 
     // A fence destroyed by its D3DKMT handle ignores later signals, so nothing needs to be released here.

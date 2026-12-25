@@ -65,7 +65,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal ulong AllocatedBytes;
         internal int BorrowedPresents;
         private int FenceReferences;
-        private readonly HashSet<DxgkStorage> HostGpuShares = new();
+        private readonly HashSet<DxgkHostShare> HostGpuShares = new();
         private ulong SubRectBytes;
         internal uint PreferredNodeCounter;
         internal readonly byte[] DefaultHighPerformanceAdapter = new byte[PreferredAdapterSize];
@@ -257,15 +257,15 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal void ReleaseFenceReferences(int Count) => FenceReferences -= Count;
 
-        internal bool TryAddHostGpuShare(DxgkStorage Storage) => HostGpuShares.Count < MemoryBudget.HostGpuShares && HostGpuShares.Add(Storage);
+        internal bool TryAddHostGpuShare(DxgkHostShare Share) => HostGpuShares.Count < MemoryBudget.HostGpuShares && HostGpuShares.Add(Share);
 
-        internal void RemoveHostGpuShare(DxgkStorage Storage) => HostGpuShares.Remove(Storage);
+        internal void RemoveHostGpuShare(DxgkHostShare Share) => HostGpuShares.Remove(Share);
 
         // Guest exit closes the host handles even if shares still have references.
         internal void CloseHostGpuShares()
         {
-            foreach (DxgkStorage Storage in HostGpuShares)
-                Storage.HostShare.Dispose();
+            foreach (DxgkHostShare Share in HostGpuShares)
+                Share.Host.Dispose();
         }
 
         internal bool TryReserveSubRectBytes(ulong Bytes)
