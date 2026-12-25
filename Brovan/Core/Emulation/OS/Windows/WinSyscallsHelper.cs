@@ -8581,7 +8581,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             Emulator._emulator.WriteMemory(ServerInfo + UserServerInfoDpiMetricsOffset, Cache);
         }
 
-        internal static int MinimizedWidth(uint Dpi) => ScaleMetric(MinimizedWidth96, Dpi) + MinimizedExtra;
+        internal static int MinimizedTitleWidth(uint Dpi) => ScaleMetric(MinimizedWidth96, Dpi);
+
+        internal static int MinimizedWidth(uint Dpi) => MinimizedTitleWidth(Dpi) + MinimizedExtra;
 
         internal static int MinimizedHeight(uint Dpi) => ScaleDpiMetric(DpiMetricCaptionHeight, Dpi) + MinimizedExtra;
 

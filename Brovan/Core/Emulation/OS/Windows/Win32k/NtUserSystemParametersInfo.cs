@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Brovan.Core.Emulation.OS.SharedHelpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
@@ -8,6 +9,65 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     internal class NtUserSystemParametersInfo : IWinSyscall
     {
         private const uint SpiGetBeep = 0x0001;
+        private const uint SpiGetBorder = 0x0005;
+        private const uint SpiGetScreenSaveTimeout = 0x000E;
+        private const uint SpiGetGridGranularity = 0x0012;
+        private const uint SpiGetIconTitleWrap = 0x0019;
+        private const uint SpiGetMenuDropAlignment = 0x001B;
+        private const uint SpiGetFastTaskSwitch = 0x0023;
+        private const uint SpiGetDragFullWindows = 0x0026;
+        private const uint SpiGetMinimizedMetrics = 0x002B;
+        private const uint SpiGetFilterKeys = 0x0032;
+        private const uint SpiGetToggleKeys = 0x0034;
+        private const uint SpiGetMouseKeys = 0x0036;
+        private const uint SpiGetShowSounds = 0x0038;
+        private const uint SpiGetStickyKeys = 0x003A;
+        private const uint SpiGetAccessTimeout = 0x003C;
+        private const uint SpiGetKeyboardPref = 0x0044;
+        private const uint SpiGetAnimation = 0x0048;
+        private const uint SpiGetLowPowerTimeout = 0x004F;
+        private const uint SpiGetPowerOffTimeout = 0x0050;
+        private const uint SpiGetLowPowerActive = 0x0053;
+        private const uint SpiGetPowerOffActive = 0x0054;
+        private const uint SpiGetDefaultInputLang = 0x0059;
+        private const uint SpiGetWindowsExtension = 0x005C;
+        private const uint SpiGetMouseTrails = 0x005E;
+        private const uint SpiGetSnapToDefButton = 0x005F;
+        private const uint SpiGetMenuShowDelay = 0x006A;
+        private const uint SpiGetShowImeUi = 0x006E;
+        private const uint SpiGetScreenSaverRunning = 0x0072;
+        private const uint SpiGetAudioDescription = 0x0074;
+        private const uint SpiGetScreenSaveSecure = 0x0076;
+        private const uint SpiGetHungAppTimeout = 0x0078;
+        private const uint SpiGetWaitToKillTimeout = 0x007A;
+        private const uint SpiGetWaitToKillServiceTimeout = 0x007C;
+        private const uint SpiGetMouseDockThreshold = 0x007E;
+        private const uint SpiGetPenDockThreshold = 0x0080;
+        private const uint SpiGetWinArranging = 0x0082;
+        private const uint SpiGetMouseDragOutThreshold = 0x0084;
+        private const uint SpiGetPenDragOutThreshold = 0x0086;
+        private const uint SpiGetMouseSideMoveThreshold = 0x0088;
+        private const uint SpiGetPenSideMoveThreshold = 0x008A;
+        private const uint SpiGetDragFromMaximize = 0x008C;
+        private const uint SpiGetSnapSizing = 0x008E;
+        private const uint SpiGetDockMoving = 0x0090;
+        private const uint SpiGetForegroundLockTimeout = 0x2000;
+        private const uint SpiGetActiveWindowTrackingTimeout = 0x2002;
+        private const uint SpiGetForegroundFlashCount = 0x2004;
+        private const uint SpiGetCaretWidth = 0x2006;
+        private const uint SpiGetMouseClickLockTime = 0x2008;
+        private const uint SpiGetFocusBorderWidth = 0x200E;
+        private const uint SpiGetFocusBorderHeight = 0x2010;
+        private const uint SpiGetContactVisualization = 0x2018;
+        private const uint SpiGetGestureVisualization = 0x201A;
+        private const uint SpiGetMouseWheelRouting = 0x201C;
+        private const uint SpiGetPenVisualization = 0x201E;
+        private const uint SpiGetPenArbitrationType = 0x2020;
+        private const uint SpiGetCaretTimeout = 0x2022;
+        private const uint SpiGetHandedness = 0x2024;
+        private const uint ArrangeHide = 8;
+        private const uint AnimationInfoBytes = 8;
+        private const uint ErrorInvalidSpiValue = 1439;
         private const uint SpiGetMouse = 0x0003;
         private const uint SpiGetKeyboardSpeed = 0x000A;
         private const uint SpiGetScreenSaveActive = 0x0010;
@@ -74,6 +134,25 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (UiParam != 0 && IsPreferenceGetter(Action) && Action != SpiGetBlockSendInputResets)
                 return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
 
+            // NT: wow64win knows none of these three.
+            if (Action is SpiGetHungAppTimeout or SpiGetWaitToKillTimeout or SpiGetWaitToKillServiceTimeout && Instance.WinHelper.PointerSize == 4)
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_CALL_NOT_IMPLEMENTED);
+
+            if (TryGetNumber(Action, out uint Number))
+            {
+                Instance.SetRawSyscallReturn(TryWriteDwords(Instance, ParameterPtr, [Number]) ? 1u : 0u);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            if (GetRecord(Action) is { } Record)
+            {
+                // The first field is cbSize. NT refuses another size without an error.
+                Span<uint> Size = stackalloc uint[1];
+                bool Fits = ParameterPtr != 0 && (Action != SpiGetAnimation || UiParam == AnimationInfoBytes) && Instance.ReadMemory(ParameterPtr, MemoryMarshal.AsBytes(Size)) && Size[0] == sizeof(uint) * (uint)(Record.Length + 1);
+                Instance.SetRawSyscallReturn(Fits && TryWriteDwords(Instance, ParameterPtr + sizeof(uint), Record) ? 1u : 0u);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
             switch (Action)
             {
                 case SpiGetWorkArea:
@@ -97,57 +176,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return NTSTATUS.STATUS_SUCCESS;
                 }
 
-                case SpiGetBeep:
-                case SpiGetScreenSaveActive:
-                case SpiGetScreenReader:
+                // NT writes the 0 and fails.
+                case SpiGetGridGranularity:
+                    return TryWriteDwords(Instance, ParameterPtr, [0]) ? Win32kHelper.FailWithError(Instance, ErrorInvalidSpiValue) : NTSTATUS.STATUS_SUCCESS;
+
+                case SpiGetWindowsExtension:
+                    return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_INVALID_PARAMETER);
+
+                case SpiGetDefaultInputLang:
                 {
-                    Span<uint> Disabled = stackalloc uint[1] { 0 };
-                    if (!TryWriteDwords(Instance, ParameterPtr, Disabled))
-                        break;
+                    IReadOnlyList<uint> Layouts = Win32kHelper.GetKeyboardLayouts(Instance);
+                    if (!Instance.WinHelper.WritePointer(ParameterPtr, Layouts.Count != 0 ? Layouts[0] : 0))
+                        return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOACCESS);
 
                     Instance.SetRawSyscallReturn(1);
                     return NTSTATUS.STATUS_SUCCESS;
                 }
 
-                case SpiGetKeyboardSpeed:
-                case SpiGetKeyboardDelay:
-                case SpiGetMouseHoverWidth:
-                case SpiGetMouseHoverHeight:
-                case SpiGetMouseHoverTime:
-                case SpiGetWheelScrollLines:
-                case SpiGetWheelScrollChars:
-                case SpiGetMouseSpeed:
-                case SpiGetMessageDuration:
-                case SpiGetFontSmoothing:
-                case SpiGetFontSmoothingType:
-                case SpiGetFontSmoothingContrast:
-                case SpiGetFontSmoothingOrientation:
-                {
-                    uint Value = Action switch
-                    {
-                        SpiGetKeyboardSpeed => DefaultKeyboardSpeed,
-                        SpiGetKeyboardDelay => DefaultKeyboardDelay,
-                        SpiGetMouseHoverWidth or SpiGetMouseHoverHeight => MouseTrack.HoverSize,
-                        SpiGetMouseHoverTime => MouseTrack.DefaultHoverTime,
-                        SpiGetWheelScrollLines => DefaultWheelScrollLines,
-                        SpiGetWheelScrollChars => DefaultWheelScrollChars,
-                        SpiGetMessageDuration => DefaultMessageDuration,
-                        SpiGetFontSmoothing => DefaultFontSmoothing,
-                        SpiGetFontSmoothingType => FontSmoothingClearType,
-                        SpiGetFontSmoothingContrast => DefaultFontSmoothingContrast,
-                        SpiGetFontSmoothingOrientation => FontSmoothingOrientationRgb,
-                        _ => DefaultMouseSpeed,
-                    };
-
-                    Span<uint> Single = stackalloc uint[1] { Value };
-                    if (!TryWriteDwords(Instance, ParameterPtr, Single))
-                        break;
-
-                    Instance.SetRawSyscallReturn(1);
-                    return NTSTATUS.STATUS_SUCCESS;
-                }
-
-                case >= SpiFirstPreferenceBit and <= SpiLastPreferenceBit when (Action & 1) == 0 && Action != SpiGetBlockSendInputResets:
+                case >= SpiFirstPreferenceBit and <= SpiLastPreferenceBit when (Action & 1) == 0:
                 {
                     Span<uint> Preference = stackalloc uint[1] { GetPreference(Win32kHelper.GetUserPreferencesMask(Instance), Action) ? 1u : 0u };
                     if (!TryWriteDwords(Instance, ParameterPtr, Preference))
@@ -242,6 +288,64 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.SetRawSyscallReturn(0);
             return NTSTATUS.STATUS_SUCCESS;
         }
+
+        // The values of a user who changed no setting, measured on build 26100.
+        private static bool TryGetNumber(uint Action, out uint Value)
+        {
+            Value = Action switch
+            {
+                SpiGetBeep or SpiGetBorder or SpiGetIconTitleWrap or SpiGetFastTaskSwitch or SpiGetDragFullWindows or SpiGetShowImeUi => 1,
+                SpiGetWinArranging or SpiGetDragFromMaximize or SpiGetSnapSizing or SpiGetDockMoving => 1,
+                SpiGetScreenSaveTimeout or SpiGetScreenSaveActive or SpiGetMenuDropAlignment or SpiGetShowSounds or SpiGetKeyboardPref or SpiGetScreenReader => 0,
+                SpiGetLowPowerTimeout or SpiGetPowerOffTimeout or SpiGetLowPowerActive or SpiGetPowerOffActive or SpiGetMouseTrails => 0,
+                SpiGetSnapToDefButton or SpiGetScreenSaverRunning or SpiGetScreenSaveSecure or SpiGetBlockSendInputResets => 0,
+                SpiGetKeyboardSpeed => DefaultKeyboardSpeed,
+                SpiGetKeyboardDelay => DefaultKeyboardDelay,
+                SpiGetMouseHoverWidth or SpiGetMouseHoverHeight => MouseTrack.HoverSize,
+                SpiGetMouseHoverTime => MouseTrack.DefaultHoverTime,
+                SpiGetWheelScrollLines => DefaultWheelScrollLines,
+                SpiGetWheelScrollChars => DefaultWheelScrollChars,
+                SpiGetMenuShowDelay => Win32kHelper.MenuShowDelay,
+                SpiGetMouseSpeed => DefaultMouseSpeed,
+                SpiGetHungAppTimeout or SpiGetWaitToKillTimeout or SpiGetWaitToKillServiceTimeout => 5000,
+                SpiGetMouseDockThreshold or SpiGetMouseSideMoveThreshold => 64,
+                SpiGetPenDockThreshold => 72,
+                SpiGetMouseDragOutThreshold => 138,
+                SpiGetPenDragOutThreshold or SpiGetPenSideMoveThreshold => 144,
+                SpiGetFontSmoothing => DefaultFontSmoothing,
+                SpiGetForegroundLockTimeout => 200000,
+                SpiGetActiveWindowTrackingTimeout => 0,
+                SpiGetForegroundFlashCount => 7,
+                SpiGetCaretWidth or SpiGetFocusBorderWidth or SpiGetFocusBorderHeight or SpiGetContactVisualization => 1,
+                SpiGetMouseClickLockTime => 1200,
+                SpiGetFontSmoothingType => FontSmoothingClearType,
+                SpiGetFontSmoothingContrast => DefaultFontSmoothingContrast,
+                SpiGetFontSmoothingOrientation => FontSmoothingOrientationRgb,
+                SpiGetMessageDuration => DefaultMessageDuration,
+                SpiGetGestureVisualization => 0x1F,
+                SpiGetMouseWheelRouting => 2,
+                SpiGetPenVisualization => 0x23,
+                SpiGetPenArbitrationType => 3,
+                SpiGetCaretTimeout => 5000,
+                SpiGetHandedness => 0,
+                _ => uint.MaxValue,
+            };
+            return Value != uint.MaxValue;
+        }
+
+        // The fields after cbSize.
+        private static uint[] GetRecord(uint Action) => Action switch
+        {
+            SpiGetMinimizedMetrics => [(uint)WinSysHelper.MinimizedTitleWidth(HostDisplayMetrics.SystemDpi), 0, 0, ArrangeHide],
+            SpiGetFilterKeys => [0x7E, 1000, 1000, 500, 0],
+            SpiGetToggleKeys => [0x3E],
+            SpiGetMouseKeys => [0x3E, 80, 3000, 0, 0, 0],
+            SpiGetStickyKeys => [0x1FE],
+            SpiGetAccessTimeout => [2, 300000],
+            SpiGetAnimation => [1],
+            SpiGetAudioDescription => [0, 0],
+            _ => null,
+        };
 
         private static bool IsPreferenceGetter(uint Action)
         {
