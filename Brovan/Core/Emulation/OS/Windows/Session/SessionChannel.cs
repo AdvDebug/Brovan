@@ -3,6 +3,7 @@ using System.Numerics;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
 using Brovan.Core.Helpers;
+using Microsoft.Win32.SafeHandles;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
@@ -16,7 +17,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal long Length { get; }
 
-        internal Microsoft.Win32.SafeHandles.SafeFileHandle BackingFile => Stream?.SafeFileHandle;
+        internal SafeFileHandle BackingFile => Stream?.SafeFileHandle;
 
         internal ushort ReadUInt16(int Offset) => Volatile.Read(ref *(ushort*)(Base + Offset));
 
@@ -140,6 +141,106 @@ namespace Brovan.Core.Emulation.OS.Windows
             Map = null;
             Stream = null;
             Base = null;
+        }
+    }
+
+    // A session file with a large place for each of its parts, of which most are never used. A write through a view has no answer
+    // for a full disk, so a part gets its place on the disk through the file first. The head says which parts have one, and it is
+    // there from the start.
+    internal sealed unsafe class SessionParts
+    {
+        private static readonly byte[] Zeros = new byte[0x10000];
+
+        // Only host tests set it.
+        internal static Func<SafeFileHandle, long, int, bool> WriteZeros = TryWriteZeros;
+
+        internal readonly SessionMapping Mapping;
+        private readonly string Location;
+        private readonly long First;
+        private readonly int PartBytes;
+        private bool RefusalReported;
+
+        private SessionParts(SessionMapping Mapping, string Location, long First, int PartBytes)
+        {
+            this.Mapping = Mapping;
+            this.Location = Location;
+            this.First = First;
+            this.PartBytes = PartBytes;
+        }
+
+        /// <param name="HeadBytes">One byte for each part, and what the client keeps before the parts.</param>
+        internal static SessionParts Open(string Location, int HeadBytes, int PartBytes, int Parts)
+        {
+            long Length = HeadBytes + (long)PartBytes * Parts;
+            if (!File.Exists(Location) && !TryCreate(Location, HeadBytes, Length))
+                return null;
+
+            SessionMapping Mapping = SessionMapping.OpenFile(Location, FileMode.Open, Length);
+            return Mapping == null ? null : new SessionParts(Mapping, Location, HeadBytes, PartBytes);
+        }
+
+        // The name appears with the whole head behind it, so nobody opens half a file.
+        private static bool TryCreate(string Location, int HeadBytes, long Length)
+        {
+            string Temporary = Location + "." + Environment.ProcessId.ToString("X") + ".tmp";
+            try
+            {
+                using (FileStream Stream = new FileStream(Temporary, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+                {
+                    if (!GeneralHelper.TryMakeSparse(Stream.SafeFileHandle))
+                        Utils.LogError($"[SessionParts] {Path.GetFileName(Location)} takes {Length >> 20} MB, because this disk has no sparse files.");
+
+                    Stream.SetLength(Length);
+                    if (!TryWriteZeros(Stream.SafeFileHandle, 0, HeadBytes))
+                        throw new IOException("There is no space on the disk.");
+                }
+
+                File.Move(Temporary, Location, false);
+                return true;
+            }
+            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
+            {
+                bool Exists = File.Exists(Location);
+                if (!Exists)
+                    Utils.LogError($"[SessionParts] Cannot create {Location}: {Error.Message}");
+                SessionNames.Delete(Temporary);
+                return Exists;
+            }
+        }
+
+        internal bool IsPlaced(int Part) => Volatile.Read(ref Mapping.Base[Part]) != 0;
+
+        // One caller at a time for a part. Nobody reads a part before it has its place.
+        internal bool TryPlace(int Part)
+        {
+            if (IsPlaced(Part))
+                return true;
+
+            if (!WriteZeros(Mapping.BackingFile, First + (long)Part * PartBytes, PartBytes))
+            {
+                if (!RefusalReported)
+                    Utils.LogError($"[SessionParts] The disk has no space for {PartBytes >> 10} KB of {Path.GetFileName(Location)}.");
+                RefusalReported = true;
+                return false;
+            }
+
+            Volatile.Write(ref Mapping.Base[Part], 1);
+            return true;
+        }
+
+        private static bool TryWriteZeros(SafeFileHandle File, long Offset, int Length)
+        {
+            try
+            {
+                for (int Done = 0; Done < Length; Done += Zeros.Length)
+                    RandomAccess.Write(File, Zeros.AsSpan(0, Math.Min(Zeros.Length, Length - Done)), Offset + Done);
+
+                return true;
+            }
+            catch (IOException)
+            {
+                return false;
+            }
         }
     }
 

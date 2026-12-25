@@ -60,7 +60,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int ObjectsOffset = RegistrationsOffset + RegistrationCapacity * RegistrationEntryStride;
         private const int RegionBytes = ObjectsOffset + ObjectCapacity * ObjectEntryStride;
 
-        // Launch cells follow the regions. Only a holder of the session lock writes a cell.
+        // The launch cells lie in the head of the file, before the regions. Only a holder of the session lock writes a cell.
         internal const int LaunchCellCapacity = 16;
         private const int CellStateField = 0x00;
         private const int CellPerAppField = 0x08;
@@ -74,8 +74,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int CellPackageField = (CellSidField + NtQueryInformationToken.MaxSidLength + 7) & ~7;
         private const int CellBytes = CellPackageField + PackageNameChars * sizeof(char);
         private const int CellStride = (CellBytes + 63) & ~63;
-        private const long CellsOffset = (long)GuestSession.SlotCount * RegionBytes;
-        private const long TableBytes = CellsOffset + (long)LaunchCellCapacity * CellStride;
+        private const int CellsOffset = (GuestSession.SlotCount + 63) & ~63;
+        private const int HeadBytes = (CellsOffset + LaunchCellCapacity * CellStride + 0xFFF) & ~0xFFF;
 
         // The state word of a cell: the status in the high half, then the generation and the state.
         internal const uint CellFree = 0;
@@ -88,7 +88,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // A leaf lock. Every region write holds it, and nothing else is taken while it is held.
         private static readonly object Sync = new();
-        private static SessionMapping _table;
+        private static SessionParts _table;
         private static bool _unavailable;
         private static bool _ended;
 
@@ -464,7 +464,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 for (int Slot = 0; Slot < GuestSession.SlotCount; Slot++)
                 {
-                    ulong Holder = Volatile.Read(ref *(ulong*)(RegionAt(Slot) + HolderField));
+                    ulong Holder = _table.IsPlaced(Slot) ? Volatile.Read(ref *(ulong*)(RegionAt(Slot) + HolderField)) : 0;
                     if (Holder != 0 && (uint)Holder == HostProcessId)
                         return Holder;
                 }
@@ -482,7 +482,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 _ended = true;
                 int Slot = GuestSession.OwnSlot;
-                if (_table == null || Slot < 0)
+                if (_table == null || Slot < 0 || !_table.IsPlaced(Slot))
                     return;
 
                 ref ulong Holder = ref *(ulong*)(RegionAt(Slot) + HolderField);
@@ -497,7 +497,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             lock (Sync)
             {
-                _table?.Dispose();
+                _table?.Mapping.Dispose();
                 _table = null;
             }
         }
@@ -520,7 +520,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (_unavailable || _ended || Location == null || GuestSession.OwnSlot < 0)
                 return false;
 
-            _table = SessionMapping.OpenFile(Location, FileMode.OpenOrCreate, TableBytes);
+            _table = SessionParts.Open(Location, HeadBytes, RegionBytes, GuestSession.SlotCount);
             _unavailable = _table == null;
             return _table != null;
         }
@@ -528,7 +528,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // A slot that a member left keeps its entries until the next owner clears them, so the new holder goes in last.
         private static byte* OwnRegion(string Location)
         {
-            if (_ended || !TryOpenLocked(Location))
+            if (_ended || !TryOpenLocked(Location) || !_table.TryPlace(GuestSession.OwnSlot))
                 return null;
 
             byte* Region = RegionAt(GuestSession.OwnSlot);
@@ -548,7 +548,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static byte* OtherRegion(int Slot, out ulong Holder)
         {
             Holder = 0;
-            if (Slot == GuestSession.OwnSlot)
+            if (Slot == GuestSession.OwnSlot || !_table.IsPlaced(Slot))
                 return null;
 
             byte* Region = RegionAt(Slot);
@@ -556,7 +556,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Holder == 0 ? null : Region;
         }
 
-        private static byte* RegionAt(int Slot) => _table.Base + (long)Slot * RegionBytes;
+        private static byte* RegionAt(int Slot) => _table.Mapping.Base + HeadBytes + (long)Slot * RegionBytes;
 
         private static byte* OxidEntryAt(byte* Region, int Index) => Region + RegionHeaderBytes + (long)Index * OxidEntryStride;
 
@@ -582,7 +582,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static byte* CellAt(int Index) => _table.Base + CellsOffset + (long)Index * CellStride;
+        private static byte* CellAt(int Index) => _table.Mapping.Base + CellsOffset + (long)Index * CellStride;
 
         private static byte* CellEntry(LaunchCell Cell)
         {

@@ -84,12 +84,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int SharedLane = GuestSession.SlotCount;
         internal const int LaneSize = 0x10000;
 
-        private const int TargetSize = LaneCount * LaneSize;
+        private const int HeadSize = (GuestSession.SlotCount * LaneCount + 0xFFF) & ~0xFFF;
 
         internal const int ResponseTimeoutMilliseconds = 5000;
 
-        private static SessionMapping? _mapping;
-        private static SessionMapping? _detached;
+        private static SessionParts? _mapping;
+        private static SessionParts? _detached;
         private static int _leases;
         private static bool _unavailable;
         private static volatile bool _admissionStopped;
@@ -101,7 +101,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static int _activeSender = -1;
         private static int _activeLane;
         private static ulong _activeToken;
-        private static SessionMapping? _activeMapping;
+        private static SessionParts? _activeMapping;
 
         // Requests between receive and their end. Retirement waits for none.
         private static int _inService;
@@ -130,8 +130,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!TryOpen())
                 return Claim.Unavailable;
 
-            SessionMapping? Mapping = Lease();
-            if (Mapping == null)
+            SessionParts? Lanes = Lease();
+            if (Lanes == null)
                 return Claim.Unavailable;
 
             try
@@ -142,7 +142,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return Claim.Unavailable;
 
                 int Sender = GuestSession.OwnSlot;
-                int Lane = LaneOffset(TargetOffset(Target.Slot), Sender);
+                int Index = LaneIndex(Target.Slot, Sender);
+                if (!Lanes.TryPlace(Index))
+                    return Claim.Unavailable;
+
+                SessionMapping Mapping = Lanes.Mapping;
+                int Lane = LaneOffset(Index);
                 if (Sender < 0)
                     MailboxLane.ReclaimStale(Mapping, Lane, ResponseTimeoutMilliseconds);
 
@@ -171,13 +176,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             Result = 0;
             Answered = false;
 
-            SessionMapping? Mapping = Lease();
+            SessionMapping? Mapping = Lease()?.Mapping;
             if (Mapping == null)
                 return true;
 
             try
             {
-                int Lane = LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot);
+                int Lane = LaneOffset(LaneIndex(Target.Slot, GuestSession.OwnSlot));
                 MailboxLane.Take Ended = MailboxLane.TryTake(Mapping, Lane, Token, PayloadSpan(Mapping, Lane), Output, out Status, out OutputLength,
                     out Result);
                 if (Ended == MailboxLane.Take.Pending)
@@ -201,14 +206,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (InputLength > MaxPayloadBytes || OutputLength > MaxPayloadBytes)
                 return 0;
 
-            SessionMapping? Mapping = Lease();
-            if (Mapping == null)
+            SessionParts? Lanes = Lease();
+            if (Lanes == null)
                 return 0;
 
             try
             {
-                int Lane = LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot);
-                MailboxLane.State Current = MailboxLane.StateOf(MailboxLane.Claim(Mapping, Lane));
+                int Index = LaneIndex(Target.Slot, GuestSession.OwnSlot);
+                if (!Lanes.IsPlaced(Index))
+                    return 0;
+
+                MailboxLane.State Current = MailboxLane.StateOf(MailboxLane.Claim(Lanes.Mapping, LaneOffset(Index)));
                 return Current == MailboxLane.State.Free || GuestSession.OwnSlot < 0 ? 0 : int.MaxValue;
             }
             finally
@@ -226,14 +234,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             OutputLength = 0;
             Result = 0;
 
-            SessionMapping? Mapping = Lease();
+            SessionMapping? Mapping = Lease()?.Mapping;
             if (Mapping == null)
                 return Reason;
 
             MailboxOutcome Outcome;
             try
             {
-                int Lane = LaneOffset(TargetOffset(Target.Slot), GuestSession.OwnSlot);
+                int Lane = LaneOffset(LaneIndex(Target.Slot, GuestSession.OwnSlot));
                 MailboxLane.Take Ended = MailboxLane.Abandon(Mapping, Lane, Token, PayloadSpan(Mapping, Lane), Output, out Status, out OutputLength,
                     out Result);
                 Settle(Ended, Reason, out Outcome, out Certainty);
@@ -268,28 +276,29 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // Pairs with StopAdmission: either this sees the stop or retirement sees this request.
             Interlocked.Increment(ref _inService);
-            SessionMapping? Mapping = _admissionStopped ? null : Lease();
-            if (Mapping == null)
+            SessionParts? Lanes = _admissionStopped ? null : Lease();
+            if (Lanes == null)
             {
                 Interlocked.Decrement(ref _inService);
                 return false;
             }
 
-            int Target = TargetOffset(Own.Slot);
             for (int i = 0; i < LaneCount; i++)
             {
-                int Index = (_nextLane + i) % LaneCount;
-                int Lane = LaneOffset(Target, Index);
-                if (!MailboxLane.TryBegin(Mapping, Lane, Own, out ulong Token, out Sender, out Operation, out Address, out Argument, out Length))
+                int Place = (_nextLane + i) % LaneCount;
+                int Index = LaneIndex(Own.Slot, Place);
+                int Lane = LaneOffset(Index);
+                if (!Lanes.IsPlaced(Index)
+                    || !MailboxLane.TryBegin(Lanes.Mapping, Lane, Own, out ulong Token, out Sender, out Operation, out Address, out Argument, out Length))
                     continue;
 
                 Length = Math.Min(Length, MaxPayloadBytes);
-                Payload = PayloadSpan(Mapping, Lane);
-                _activeSender = Index;
+                Payload = PayloadSpan(Lanes.Mapping, Lane);
+                _activeSender = Place;
                 _activeLane = Lane;
                 _activeToken = Token;
-                _activeMapping = Mapping;
-                _nextLane = (Index + 1) % LaneCount;
+                _activeMapping = Lanes;
+                _nextLane = (Place + 1) % LaneCount;
                 return true;
             }
 
@@ -301,7 +310,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // False when the sender gave the request up. The caller then undoes what it made and calls EndAbandoned.
         internal static bool Complete(NTSTATUS Status, ulong Result, int Length)
         {
-            SessionMapping? Mapping = _activeMapping;
+            SessionMapping? Mapping = _activeMapping?.Mapping;
             int Sender = _activeSender;
             if (Mapping == null || Sender < 0)
                 return false;
@@ -318,7 +327,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void EndAbandoned()
         {
-            SessionMapping? Mapping = _activeMapping;
+            SessionMapping? Mapping = _activeMapping?.Mapping;
             if (Mapping == null || _activeSender < 0)
                 return;
 
@@ -340,19 +349,24 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!TryOpen())
                 return false;
 
-            SessionMapping? Mapping = Lease();
-            if (Mapping == null)
+            SessionParts? Lanes = Lease();
+            if (Lanes == null)
                 return false;
 
             bool Moved = false;
             try
             {
-                int Target = TargetOffset(Member.Slot);
                 for (int Sender = 0; Sender < LaneCount; Sender++)
-                    Moved |= MailboxLane.FenceTarget(Mapping, LaneOffset(Target, Sender), Member, Dead);
+                {
+                    int Index = LaneIndex(Member.Slot, Sender);
+                    Moved |= Lanes.IsPlaced(Index) && MailboxLane.FenceTarget(Lanes.Mapping, LaneOffset(Index), Member, Dead);
+                }
 
                 for (int Other = 0; Other < GuestSession.SlotCount; Other++)
-                    Moved |= MailboxLane.FenceSender(Mapping, LaneOffset(TargetOffset(Other), Member.Slot), Member);
+                {
+                    int Index = LaneIndex(Other, Member.Slot);
+                    Moved |= Lanes.IsPlaced(Index) && MailboxLane.FenceSender(Lanes.Mapping, LaneOffset(Index), Member);
+                }
             }
             finally
             {
@@ -380,15 +394,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             lock (Lifetime)
             {
-                SessionMapping? Mapping = _mapping;
+                SessionParts? Lanes = _mapping;
                 _mapping = null;
-                if (Mapping == null)
+                if (Lanes == null)
                     return;
 
                 if (_leases == 0)
-                    Mapping.Dispose();
+                    Lanes.Mapping.Dispose();
                 else
-                    _detached = Mapping;
+                    _detached = Lanes;
             }
         }
 
@@ -415,7 +429,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private static SessionMapping? Lease()
+        private static SessionParts? Lease()
         {
             lock (Lifetime)
             {
@@ -433,7 +447,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (--_leases == 0 && _detached != null)
                 {
-                    _detached.Dispose();
+                    _detached.Mapping.Dispose();
                     _detached = null;
                 }
             }
@@ -460,8 +474,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return false;
                 }
 
-                _mapping = SessionMapping.OpenFile(Path.Combine(GuestSession.Directory, FileName), FileMode.OpenOrCreate,
-                    (long)GuestSession.SlotCount * TargetSize);
+                _mapping = SessionParts.Open(Path.Combine(GuestSession.Directory, FileName), HeadSize, LaneSize, GuestSession.SlotCount * LaneCount);
                 if (_mapping == null)
                     _unavailable = true;
 
@@ -471,9 +484,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static unsafe Span<byte> PayloadSpan(SessionMapping Mapping, int Lane) => new(Mapping.Base + Lane + MailboxLane.HeaderSize, MaxPayloadBytes);
 
-        private static int TargetOffset(int Slot) => Slot * TargetSize;
+        private static int LaneIndex(int Target, int Sender) => Target * LaneCount + (Sender >= 0 ? Sender : SharedLane);
 
-        private static int LaneOffset(int Target, int Sender)
-            => Target + (Sender >= 0 ? Sender : SharedLane) * LaneSize;
+        private static int LaneOffset(int Index) => HeadSize + Index * LaneSize;
     }
 }

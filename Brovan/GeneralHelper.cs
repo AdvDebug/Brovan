@@ -262,6 +262,15 @@ namespace Brovan
         [SupportedOSPlatformGuard("windows")]
         public static readonly bool IsWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
 
+        private const uint FileDeviceFileSystem = 9;
+        private const uint SetSparseFunction = 49;
+        private const uint FileSpecialAccess = 0;
+        private const uint FsctlSetSparse = (FileDeviceFileSystem << 16) | (FileSpecialAccess << 14) | (SetSparseFunction << 2);
+
+        // The other hosts leave a hole where nothing was written.
+        internal static bool TryMakeSparse(SafeFileHandle File)
+            => !IsWindows || NativeWinImports.DeviceIoControl(File, FsctlSetSparse, IntPtr.Zero, 0, null, 0, out _, IntPtr.Zero);
+
         // Windows sleeps in units of the system timer, 15.6 ms by default, so a wait of a few milliseconds
         // overshoots. The request is per process from Windows 10 2004.
         // Windows 11 may ignore it without a visible window unless the process opts out of timer throttling.
