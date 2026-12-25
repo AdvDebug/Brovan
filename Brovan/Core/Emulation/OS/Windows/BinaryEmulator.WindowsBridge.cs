@@ -2749,7 +2749,8 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
-        internal NTSTATUS CheckSecuredRange(ulong BaseAddress, ulong Size, NTSTATUS Refusal, bool RefuseNoChange = false)
+        // NT: a view that takes no change still takes the protection that it has.
+        internal NTSTATUS CheckSecuredRange(ulong BaseAddress, ulong Size, NTSTATUS Refusal, uint? NewProtection = null)
         {
             AddressSpace.AssertLocked(nameof(CheckSecuredRange));
             ulong End = GetRangeEnd(BaseAddress, Size);
@@ -2759,7 +2760,7 @@ namespace Brovan.Core.Emulation
             for (int i = First; i < Last; i++)
             {
                 MemoryRegion Region = _memory[i];
-                NoChange |= Region.IsNoChange;
+                NoChange |= Region.IsNoChange && NewProtection != null && NewProtection != Region.Protect;
                 if (!Region.IsSecured)
                     continue;
 
@@ -2768,7 +2769,7 @@ namespace Brovan.Core.Emulation
                     : Refusal;
             }
 
-            return RefuseNoChange && NoChange ? Refusal : NTSTATUS.STATUS_SUCCESS;
+            return NoChange ? Refusal : NTSTATUS.STATUS_SUCCESS;
         }
 
         /// <summary>

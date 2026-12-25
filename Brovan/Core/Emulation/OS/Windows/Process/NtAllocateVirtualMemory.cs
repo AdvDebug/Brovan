@@ -352,7 +352,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (!Reserve)
             {
-                NTSTATUS Secured = Instance.CheckSecuredRange(BaseAddress, RegionSize, NTSTATUS.STATUS_INVALID_PAGE_PROTECTION);
+                NTSTATUS Secured = Instance.CheckSecuredRange(BaseAddress, RegionSize, NTSTATUS.STATUS_INVALID_PAGE_PROTECTION, Protect);
                 if (Secured != NTSTATUS.STATUS_SUCCESS)
                     return Secured;
             }

@@ -122,6 +122,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             Instance.WinHelper.TrackSectionRange(Address, Bytes, WinSysHelper.SectionRangeKind.System);
+            Instance.MarkNoChangeView(Address);
             return true;
         }
 
