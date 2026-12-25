@@ -506,6 +506,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         // What the sending syscall needs again when it runs with the result.
         internal object Context;
 
+        // The structure behind lParam. It lies in the callback frame of the receiver while the procedure runs.
+        internal byte[] Data;
+        internal ulong DataAddress;
+
         internal WinSentMessageReply(EmulatedThread Sender, int Depth, ulong Hwnd, uint Message, bool Ansi)
         {
             this.Sender = Sender;
@@ -520,6 +524,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             if (Replied)
                 return;
+
+            if (DataAddress != 0)
+                Emulator.ReadMemory(DataAddress, Data);
 
             this.ReceiverDied = ReceiverDied;
             Result = Value;

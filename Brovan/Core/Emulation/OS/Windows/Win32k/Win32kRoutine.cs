@@ -42,7 +42,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static RoutineStep Send(ulong Hwnd, uint Message, ulong WParam, ulong LParam)
             => new(RoutineStepKind.Send, Hwnd, Message, new WindowMessageParameters(WParam, LParam));
 
-        // The structure behind lParam. It takes what the window procedure makes of it. For a window of this thread.
+        // The structure behind lParam. It takes what the window procedure makes of it.
         internal static RoutineStep SendData(ulong Hwnd, uint Message, ulong WParam, byte[] Data)
             => new(RoutineStepKind.Send, Hwnd, Message, new WindowMessageParameters(WParam, 0), Data);
 
@@ -62,8 +62,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private readonly ulong StackPointer;
         private readonly ulong[] Arguments = new ulong[4];
         private RoutineStepKind Step;
-        private byte[] SentData;
-        private ulong SentAddress;
 
         internal ulong StepResult { get; private set; }
 
@@ -179,12 +177,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             switch (Next.Kind)
             {
                 case RoutineStepKind.Send:
-                    SentData = Next.Data;
                     WinWindow Window = Instance.WinHelper.GetWindow(Next.Hwnd);
                     if (Window == null)
                         Step = RoutineStepKind.None;
-                    else if (SentData != null)
-                        SentAddress = Win32kHelper.StartDataSend(Instance, Window, Next.Message, Next.Parameters.WParam, SentData);
+                    else if (Next.Data != null)
+                        Win32kHelper.StartDataSend(Instance, Window, Next.Message, Next.Parameters.WParam, Next.Data);
                     else
                         Win32kHelper.StartSend(Instance, SessionWindow.Of(Instance, Window), Next.Message, Next.Parameters, 0);
                     return false;
@@ -212,9 +209,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         return false;
 
                     StepResult = Send.Result;
-                    if (SentData != null && SentAddress != 0)
-                        Instance.ReadMemory(SentAddress, SentData);
-                    SentData = null;
                     break;
 
                 case RoutineStepKind.Receive:

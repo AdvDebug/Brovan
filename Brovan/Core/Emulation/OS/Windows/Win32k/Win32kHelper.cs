@@ -6976,26 +6976,38 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        // The structure lies in the callback frame, above the arguments. The caller reads it back from the address.
         private const int MaxSentStructSize = 0x100;
 
-        internal static ulong StartDataSend(BinaryEmulator Instance, WinWindow Window, uint Message, ulong WParam, ReadOnlySpan<byte> Data)
+        internal static void StartDataSend(BinaryEmulator Instance, WinWindow Window, uint Message, ulong WParam, byte[] Data)
         {
             WinSentMessageReply Send = AddSend(Instance, Window.Hwnd, Message, false, 0, 0);
-            if (IsOwnedByCurrentThread(Instance, Window) && Data.Length <= MaxSentStructSize
-                && TryBeginWindowProcCallback(Instance, Window.WndProc, out ulong Callback, out ulong ArgumentBuffer))
+            Send.Data = Data;
+            if (!IsOwnedByCurrentThread(Instance, Window))
+                QueueSend(Instance, Window.Hwnd, Message, WParam, 0, Send);
+            else if (!InvokeWindowProcWithData(Instance, Window, Message, WParam, Send, WindowProcCaller.Send, Instance.WinHelper.GetSyscallRip(), null))
+                Send.EndDelivery(Instance, 0);
+        }
+
+        // The structure lies above the arguments of the callback.
+        private static bool InvokeWindowProcWithData(BinaryEmulator Instance, WinWindow Window, uint Message, ulong WParam, WinSentMessageReply Send,
+            WindowProcCaller Caller, ulong SyscallRetryRip, ulong? DeferredSyscallResult)
+        {
+            if (Send.Data.Length > MaxSentStructSize
+                || !TryBeginWindowProcCallback(Instance, Window.WndProc, out ulong Callback, out ulong ArgumentBuffer))
             {
-                ulong Address = ArgumentBuffer + WindowProcArgumentHeaderSize;
-                WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, WParam, Address);
-                if (Instance.WriteMemory(Address, Data) && EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, Message, WParam, Address,
-                    WindowProcCaller.Send, null, new WindowHookFrame(ArgumentBuffer, Instance.WinHelper.GetSyscallRip(), null, Send)))
-                {
-                    return Address;
-                }
+                return false;
             }
 
-            Send.EndDelivery(Instance, 0);
-            return 0;
+            ulong Address = ArgumentBuffer + WindowProcArgumentHeaderSize;
+            WriteWindowProcCallbackArguments(Instance, ArgumentBuffer, Window.Hwnd, Window.WndProc, Message, WParam, Address);
+            if (!Instance.WriteMemory(Address, Send.Data) || !EnterWindowProc(Instance, Callback, ArgumentBuffer, Window, Message, WParam, Address, Caller,
+                null, new WindowHookFrame(ArgumentBuffer, SyscallRetryRip, DeferredSyscallResult, Send)))
+            {
+                return false;
+            }
+
+            Send.DataAddress = Address;
+            return true;
         }
 
         internal enum SendProgress
@@ -7270,12 +7282,21 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             WinWindow Window = Instance.WinHelper.GetWindow(Notification.Hwnd);
             uint ThreadId = Instance.CurrentThread?.ThreadId ?? 0;
             bool FromOtherThread = Entry.Reply != null ? Entry.Reply.Sender?.ThreadId != ThreadId : Entry.Sender != 0 && Entry.Sender != ThreadId;
+            WindowProcCaller Caller = FromOtherThread ? WindowProcCaller.SendOfOtherThread : WindowProcCaller.Send;
+            if (Entry.Reply is { Data: not null })
+            {
+                if (InvokeWindowProcWithData(Instance, Window, Notification.Message, Notification.WParam, Entry.Reply, Caller, SyscallRetryRip, Result))
+                    return true;
+
+                Entry.Reply.EndDelivery(Instance, 0);
+                return false;
+            }
+
             ulong WndProc = Entry.Reply is { Ansi: true }
                 ? Instance.WinHelper.GetAnsiWindowProc(Window.WndProc, Instance.WinHelper.GetWindowClassFunctionId(Window))
                 : Window.WndProc;
             if (InvokeWindowProc(Instance, Notification.Hwnd, WndProc, Notification.Message, Notification.WParam, Notification.LParam,
-                SyscallRetryRip: SyscallRetryRip, DeferredSyscallResult: Result, ReceivedSend: Entry.Reply,
-                Caller: FromOtherThread ? WindowProcCaller.SendOfOtherThread : WindowProcCaller.Send))
+                SyscallRetryRip: SyscallRetryRip, DeferredSyscallResult: Result, ReceivedSend: Entry.Reply, Caller: Caller))
             {
                 return true;
             }
@@ -11318,7 +11339,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: xxxSetWindowStyle masks a new extended style, which also drops the client-side visible state bit.
-        private const uint SetWindowLongExStyleMask = 0x0A7F77FF;
+        internal const uint SetWindowLongExStyleMask = 0x0A7F77FF;
+
+        // NT computes the frame again when one of these changes.
+        internal const uint MirrorExStyles = 0x00407000;
+
+        internal static uint GetChangedExStyle(WinWindow Window, uint New)
+            => (New & SetWindowLongExStyleMask & ~WindowExStyleTopmost) | (Window.ExStyle & WindowExStyleTopmost);
+
+        internal static bool CanChangeExStyle(WinWindow Window, uint New)
+            => ((Window.ExStyle ^ New) & WindowExStyleNoRedirectionBitmap) == 0
+                && ((New & WindowExStyleNoRedirectionBitmap) == 0 || (New & WindowExStyleComposited) == 0);
 
         internal static void SetWindowLongStyle(BinaryEmulator Instance, WinWindow Window, uint Style)
         {
@@ -11332,7 +11363,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void SetWindowLongExStyle(BinaryEmulator Instance, WinWindow Window, uint ExStyle)
         {
             WindowInsets Before = GetFrameInsets(Instance, Window);
-            SetExStyle(Window, ExStyle & SetWindowLongExStyleMask);
+            SetExStyle(Window, ExStyle);
+            KeepFrame(Instance, Window, Before);
+        }
+
+        internal static void RestoreWindowEdge(BinaryEmulator Instance, WinWindow Window)
+        {
+            WindowInsets Before = GetFrameInsets(Instance, Window);
             UpdateWindowEdge(Window);
             KeepFrame(Instance, Window, Before);
         }
