@@ -1,10 +1,12 @@
+using System.Buffers.Binary;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     internal class NtGdiPolyPatBlt : IWinSyscall
     {
-        private const int EntryRectBytes = 16;
+        // POLYPATBLT has the same layout for an x86 caller, with the brush at eight bytes.
+        private const int EntryBytes = 24;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -20,19 +22,17 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            // POLYPATBLT ends with a pointer-sized HBRUSH.
-            uint EntrySize = EntryRectBytes + (uint)Instance.WinHelper.PointerSize;
+            Span<byte> Entry = stackalloc byte[EntryBytes];
             for (uint i = 0; i < Count; i++)
             {
-                ulong EntryAddr = SrcPtr + (ulong)i * EntrySize;
-                if (!Instance.IsRegionMapped(EntryAddr, EntrySize))
+                if (!Instance.ReadMemory(SrcPtr + (ulong)i * EntryBytes, Entry))
                     break;
 
-                int X = unchecked((int)Instance.ReadMemoryUInt(EntryAddr + 0x00));
-                int Y = unchecked((int)Instance.ReadMemoryUInt(EntryAddr + 0x04));
-                int Width = unchecked((int)Instance.ReadMemoryUInt(EntryAddr + 0x08));
-                int Height = unchecked((int)Instance.ReadMemoryUInt(EntryAddr + 0x0C));
-                ulong BrushHandle = Instance.WinHelper.ReadPointer(EntryAddr + EntryRectBytes);
+                int X = BinaryPrimitives.ReadInt32LittleEndian(Entry);
+                int Y = BinaryPrimitives.ReadInt32LittleEndian(Entry.Slice(4));
+                int Width = BinaryPrimitives.ReadInt32LittleEndian(Entry.Slice(8));
+                int Height = BinaryPrimitives.ReadInt32LittleEndian(Entry.Slice(12));
+                ulong BrushHandle = BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(16));
 
                 // An entry with no brush of its own paints with the one selected into the DC.
                 if (BrushHandle == 0)
