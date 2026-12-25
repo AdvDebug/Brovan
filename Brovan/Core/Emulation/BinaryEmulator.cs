@@ -2173,6 +2173,39 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
+        internal bool TryFindHighestFreeBaseAddress(ulong Size, ulong Alignment, ulong MinAddress, ulong EndAddress, out ulong Result)
+        {
+            AddressSpace.AssertLocked(nameof(TryFindHighestFreeBaseAddress));
+            Result = 0;
+            if (Size == 0 || Alignment == 0 || Size > EndAddress)
+                return false;
+
+            ulong Mask = ~(Alignment - 1);
+            ulong Candidate = (EndAddress - Size) & Mask;
+            ReadOnlySpan<MemoryRegion> Regions = _memory.AsSpan();
+            for (int i = FindFirstRegionStartingBefore(Candidate + Size); i >= 0; i--)
+            {
+                ref readonly MemoryRegion Region = ref Regions[i];
+                if (GetRangeEnd(Region.BaseAddress, Region.Size) <= Candidate)
+                    break;
+
+                // The alignment leaves a gap under the last region, and this one can be in it.
+                if (Region.BaseAddress >= Candidate + Size)
+                    continue;
+
+                if (Region.BaseAddress < Size)
+                    return false;
+
+                Candidate = (Region.BaseAddress - Size) & Mask;
+            }
+
+            if (Candidate < MinAddress)
+                return false;
+
+            Result = Candidate;
+            return true;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static int GallopLastRegionStartingBefore(ReadOnlySpan<MemoryRegion> Regions, int First, ulong Address, out ulong LastEnd)
         {

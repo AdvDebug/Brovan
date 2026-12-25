@@ -451,7 +451,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return FillStatus;
 
             using RankedLock.Scope AddressHold = Instance.AddressSpace.Hold();
-            if (Window.Limited)
+            if ((AllocationType & MemTopDown) != 0 && RequestedBase == 0)
+            {
+                ulong Lowest = Window.Lowest != 0 ? Window.Lowest : NtAllocateVirtualMemory.LowSearchStart;
+                ulong End = Window.Limited ? Math.Min(Window.Highest + 1, UserEnd) : UserEnd;
+                if (!Instance.TryFindHighestFreeBaseAddress(ReturnedSize, WinSysHelper.AllocationGranularity, Lowest, End, out RequestedBase))
+                    return NTSTATUS.STATUS_NO_MEMORY;
+            }
+            else if (Window.Limited)
             {
                 ulong Lowest = Window.Lowest != 0 ? Window.Lowest : NtAllocateVirtualMemory.LowSearchStart;
                 // HighestEndingAddress is inclusive, the search end is not.

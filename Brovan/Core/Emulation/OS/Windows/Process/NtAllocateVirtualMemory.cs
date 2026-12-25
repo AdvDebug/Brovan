@@ -322,9 +322,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                     : Requirements.Limited || Instance.WinHelper.PointerSize != 8 ? LowSearchStart : WinSysHelper.LowestPrivate64;
                 ulong Alignment = Math.Max(Requirements.Alignment, WinSysHelper.AllocationGranularity);
 
+                Lowest = BinaryEmulator.AlignUp(Lowest, WinSysHelper.AllocationGranularity);
                 // HighestEndingAddress is inclusive, the search end is not.
-                if (!Instance.TryFindFreeBaseAddress(RegionSize, Alignment, BinaryEmulator.AlignUp(Lowest, WinSysHelper.AllocationGranularity), Highest + 1, out BaseAddress) ||
-                    BaseAddress + RegionSize - 1 > Highest)
+                bool Found = (AllocationType & MemTopDown) != 0
+                    ? Instance.TryFindHighestFreeBaseAddress(RegionSize, Alignment, Lowest, Math.Min(Highest + 1, Instance.UserAddressEnd), out BaseAddress)
+                    : Instance.TryFindFreeBaseAddress(RegionSize, Alignment, Lowest, Highest + 1, out BaseAddress);
+                if (!Found || BaseAddress + RegionSize - 1 > Highest)
                 {
                     return Requirements.Limited ? NTSTATUS.STATUS_CONFLICTING_ADDRESSES : NTSTATUS.STATUS_NO_MEMORY;
                 }
