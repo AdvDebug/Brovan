@@ -474,7 +474,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int MSG32_SIZE = 28;
         private const int PAINTSTRUCT64_SIZE = 72;
         private const int PAINTSTRUCT32_SIZE = 64;
-        private const int MaxWindowTextBytes = 0x1000;
+        private const int MaxWindowTextBytes = 0x100000;
         private const long MaxBitmapBytes = 0x40000000;
         private const long MaxBlitPixels = MaxBitmapBytes / 4;
         private const uint BitmapCopyChunkBytes = 0x10000;
@@ -12560,7 +12560,35 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static string ReadWindowTextPointer(BinaryEmulator Instance, ulong Address, bool Ansi)
         {
-            return Address == 0 ? null : ReadText(Instance, Address, MaxWindowTextBytes, Ansi);
+            return Address != 0 && TryMeasureText(Instance, Address, Ansi, out int Bytes) ? ReadText(Instance, Address, Bytes, Ansi) : null;
+        }
+
+        private static bool TryMeasureText(BinaryEmulator Instance, ulong Address, bool Ansi, out int Bytes)
+        {
+            const int PageBytes = 0x1000;
+            int CharacterBytes = Ansi ? 1 : 2;
+            Span<byte> Page = Instance.WinHelper.Shared.GetSpan(PageBytes);
+            Bytes = 0;
+            while (Bytes < MaxWindowTextBytes)
+            {
+                // The page after the terminator need not be mapped.
+                ulong Cursor = Address + (uint)Bytes;
+                int Left = PageBytes - (int)(Cursor & (PageBytes - 1));
+                Span<byte> Part = Page.Slice(0, Math.Max(Left & -CharacterBytes, CharacterBytes));
+                if (!Instance.ReadMemory(Cursor, Part))
+                    return false;
+
+                int End = Ansi ? SimdStringHelpers.IndexOfZeroByte(Part) : SimdStringHelpers.IndexOfUtf16Nul(Part);
+                if (End >= 0)
+                {
+                    Bytes += End;
+                    return true;
+                }
+
+                Bytes += Part.Length;
+            }
+
+            return true;
         }
 
         private static ulong WindowTextLength(BinaryEmulator Instance, string Text, bool Ansi)
