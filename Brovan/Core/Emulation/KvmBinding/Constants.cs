@@ -119,7 +119,7 @@ namespace Brovan.Core.Emulation
         public const ulong PageMask = PageSize - 1;
         public const ulong HugePageSize = 2UL << 20;
 
-        public const ulong InternalPageTableBase = 0x0000007000000000UL;
+        public const ulong GuestAddressEnd = InternalPages.PhysicalBase;
         public const ulong PageTableEntryNoExecute = GuestPageEntries.NoExecute;
 
         public const ushort KernelCodeSelector = 0x08;

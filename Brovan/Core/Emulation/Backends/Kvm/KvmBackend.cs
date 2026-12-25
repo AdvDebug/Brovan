@@ -24,7 +24,7 @@ namespace Brovan.Core.Emulation
         public BackendError GetLastError() => TranslateError(Inner.GetLastError());
 
         // Guest pages must stay below the internal page tables, which the partition maps above them.
-        public ulong MaxMappableAddress => KvmConstants.InternalPageTableBase - 1;
+        public ulong MaxMappableAddress => KvmConstants.GuestAddressEnd - 1;
 
         public bool TimestampCounterIsEmulated => false;
         public CpuIdSource CpuIdSource => CpuIdSource.Processor;

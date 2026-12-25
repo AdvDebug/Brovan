@@ -25,16 +25,16 @@ namespace Brovan.Core.Emulation
         public const ulong FaultWrite = 1UL << 1;
         public const ulong FaultFetch = 1UL << 4;
 
-        public static ulong Leaf(ulong pageBase, bool present, bool writable, bool executable, ulong internalBase)
+        public static ulong Leaf(ulong address, ulong physicalPage, bool present, bool writable, bool executable)
         {
             if (!present)
                 return 0;
 
-            ulong entry = pageBase | Present;
+            ulong entry = physicalPage | Present;
             if (writable)
                 entry |= Writable;
 
-            if (pageBase < internalBase)
+            if (address < InternalPages.AddressBase)
                 entry |= User;
             else if (!executable)
                 entry |= NoExecute;

@@ -34,7 +34,7 @@ namespace Brovan.Core.Emulation
         private const ulong ExceptionStackPages = 2;
         private const uint Wow64SystemCallVector = 0x2E;
 
-        private readonly GuestPageMap _mappedPages = new(InternalPages.PageLimit(WhpConstants.InternalPageTableBase));
+        private readonly GuestPageMap _mappedPages = InternalPages.CreateMap(WhpConstants.GuestAddressEnd);
         private readonly BackingTable<BackingAllocation> _backings = new();
         private readonly BackingFrees<BackingAllocation> _frees;
         private readonly PageBackings<BackingAllocation> _pageBackings;
@@ -90,7 +90,7 @@ namespace Brovan.Core.Emulation
         private const int MaxDirtyRanges = 16;
 
         private readonly bool _guest64;
-        private ulong _nextInternalGpa = WhpConstants.InternalPageTableBase;
+        private ulong _nextInternalPage = InternalPages.AddressBase;
 
         private IntPtr _internalPoolPtr = IntPtr.Zero;
         private const ulong InternalPoolSize = 16 * 1024 * 1024;
@@ -474,7 +474,7 @@ namespace Brovan.Core.Emulation
             _pool = new ProcessorPool(this);
             _gate = new GuestEntryGate(this, _pool);
             _deadlines = new SliceDeadlines(_pool, processor => CancelRun((VirtualProcessor)processor), "WhpSliceDeadlines", RefreshMmioBackedRegions);
-            _paging = new GuestPaging(this, _gate, _mappedPages, WhpConstants.InternalPageTableBase);
+            _paging = new GuestPaging(this, _gate, _mappedPages);
             FreeSite freeSite = new FreeSite(this);
             _frees = new BackingFrees<BackingAllocation>(_backings, freeSite);
             _pageBackings = new PageBackings<BackingAllocation>(_backings, _frees, freeSite, _paging);
@@ -526,7 +526,7 @@ namespace Brovan.Core.Emulation
         }
 
         private static bool IsGuestRange(ulong address, ulong size)
-            => InternalPages.IsGuestRange(address, size, WhpConstants.InternalPageTableBase);
+            => InternalPages.IsGuestRange(address, size, WhpConstants.GuestAddressEnd);
 
         private static bool IsGuestPageRange(ulong address, ulong size)
             => (address & WhpConstants.PageMask) == 0 && (size & WhpConstants.PageMask) == 0 && IsGuestRange(address, size);
@@ -2535,7 +2535,7 @@ namespace Brovan.Core.Emulation
         {
             vp.SyscallStubGpa = AllocateInternalRange(WhpConstants.PageSize, GuestPagePermission.ReadExecute, out IntPtr code);
             ulong spillGpa = AllocateInternalRange(WhpConstants.PageSize, GuestPagePermission.ReadWrite, out vp.SyscallSpill);
-            _guestKernel ??= new GuestKernelHost(this, _gate, WhpConstants.InternalPageTableBase,
+            _guestKernel ??= new GuestKernelHost(this, _gate, WhpConstants.GuestAddressEnd,
                 _guest64 ? WhpConstants.UserCodeSelector : WhpConstants.UserCodeSelector32, WhpConstants.UserDataSelector,
                 smap: (_cr4Protection & ControlRegister4.Smap) != 0, alwaysSpill: true,
                 _guest64 ? GuestSyscallEntry.Syscall : GuestSyscallEntry.InterruptGate);
@@ -2567,7 +2567,7 @@ namespace Brovan.Core.Emulation
         unsafe bool IGuestKernelBackend.MapKernelView(IntPtr host, ulong address, ulong size)
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            return !WhpNative.Failed(WhpNative.WHvMapGpaRange(_partition, (void*)host, address, size, WhvMapGpaRangeFlags.Read));
+            return !WhpNative.Failed(WhpNative.WHvMapGpaRange(_partition, (void*)host, _paging.ToPhysical(address), size, WhvMapGpaRangeFlags.Read));
         }
 
         bool IGuestKernelBackend.UnmapKernelView(ulong address, ulong size)
@@ -2595,7 +2595,7 @@ namespace Brovan.Core.Emulation
         }
 
 
-        ulong IGuestPagingBackend.AllocateTablePage() => AllocateInternalPage(mapIntoGuest: false);
+        ulong IGuestPagingBackend.AllocateTablePage() => InternalPages.ToPhysical(AllocateInternalPage(mapIntoGuest: false));
 
         private static unsafe void WriteDescriptor(byte* gdt, int index, ulong segmentBase, uint limit, byte access, byte flags)
             => Unsafe.WriteUnaligned(gdt + index * 8, SegmentDescriptor.Make(segmentBase, limit, access, flags));
@@ -2684,7 +2684,7 @@ namespace Brovan.Core.Emulation
         {
             if ((size & WhpConstants.PageMask) != 0)
                 size = (size + WhpConstants.PageMask) & ~WhpConstants.PageMask;
-            if (size > InternalPages.PageLimit(WhpConstants.InternalPageTableBase) - _nextInternalGpa)
+            if (size > InternalPages.AddressBase + InternalPages.ViewWindowOffset - _nextInternalPage)
                 throw new WhpException($"No internal guest address space for 0x{size:X} bytes");
 
             IntPtr backing;
@@ -2700,8 +2700,8 @@ namespace Brovan.Core.Emulation
                 _internalPoolFallbacks.Add((backing, size));
             }
 
-            ulong baseGpa = _nextInternalGpa;
-            _nextInternalGpa += size;
+            ulong baseGpa = _nextInternalPage;
+            _nextInternalPage += size;
             host = backing;
 
             long backingBase = backing.ToInt64();
@@ -3207,7 +3207,7 @@ namespace Brovan.Core.Emulation
         private unsafe void PopulateSpan(ulong gpa, ulong size, WhvMapGpaRangeFlags flags)
         {
             WhvMemoryRangeEntry range;
-            range.GuestAddress = gpa;
+            range.GuestAddress = _paging.ToPhysical(gpa);
             range.SizeInBytes = size;
 
             WhvAdviseGpaRangePopulate populate;
@@ -3417,7 +3417,7 @@ namespace Brovan.Core.Emulation
             bool overLiveRange = false, bool holdsNoAccess = false)
         {
             _paging.AssertMappingsHeld(nameof(MapGpaRange));
-            int hr = WhpNative.WHvMapGpaRange(_partition, (void*)host, gpa, size, flags);
+            int hr = WhpNative.WHvMapGpaRange(_partition, (void*)host, _paging.ToPhysical(gpa), size, flags);
             if (WhpNative.Failed(hr))
                 throw new WhpException($"WHvMapGpaRange failed (gpa=0x{gpa:X}, size=0x{size:X})", hr);
 
@@ -3555,7 +3555,7 @@ namespace Brovan.Core.Emulation
         private bool UnmapGpaRange(ulong gpa, ulong size)
         {
             _paging.AssertMappingsHeld(nameof(UnmapGpaRange));
-            int hr = WhpNative.WHvUnmapGpaRange(_partition, gpa, size);
+            int hr = WhpNative.WHvUnmapGpaRange(_partition, _paging.ToPhysical(gpa), size);
             if (!WhpNative.Failed(hr))
                 return true;
 
@@ -3794,7 +3794,7 @@ namespace Brovan.Core.Emulation
             if (TryFinishKernelCall(vp, exit.VpRip, exit.VpRflags, exit.VpExecutionState, out bool resumed))
                 return resumed;
 
-            ulong gpa = exit.MemGpa;
+            ulong gpa = _paging.ToAddress(exit.MemGpa);
             uint info = exit.MemAccessInfo;
             WhvMemoryAccessType accessType = (WhvMemoryAccessType)(info & 0x3);
             bool isWrite = accessType == WhvMemoryAccessType.Write;

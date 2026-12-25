@@ -530,15 +530,23 @@ namespace Brovan.Core.Emulation
         bool RunsSeveralWorkers { get; }
     }
 
-    public static class InternalPages
+    internal static class InternalPages
     {
+        // Table entries, CR3 and exits name an internal page by its physical address, everything else by its guest address.
+        public const ulong PhysicalBase = 0x70_0000_0000UL;
+        public const ulong AddressBase = PhysicalBase;
+
         // Internal pages grow up from the base, and guest kernel views start this far above it.
         public const ulong ViewWindowOffset = 0x4_0000_0000UL;
 
-        public static bool IsGuestRange(ulong address, ulong size, ulong internalBase)
-            => address < internalBase && size <= internalBase - address;
+        public static bool IsGuestRange(ulong address, ulong size, ulong guestEnd)
+            => address < guestEnd && size <= guestEnd - address;
 
-        public static ulong PageLimit(ulong internalBase) => internalBase + ViewWindowOffset;
+        public static ulong ToPhysical(ulong address) => address - AddressBase + PhysicalBase;
+
+        public static ulong ToAddress(ulong physical) => physical - PhysicalBase + AddressBase;
+
+        public static GuestPageMap CreateMap(ulong guestEnd) => new GuestPageMap(guestEnd, AddressBase, ViewWindowOffset);
     }
 
     public static class SyscallTrapPage
@@ -1200,7 +1208,7 @@ namespace Brovan.Core.Emulation
 
         private readonly IGuestKernelBackend _backend;
         private readonly GuestEntryGate _gate;
-        private readonly ulong _internalBase;
+        private readonly ulong _guestEnd;
         private readonly ushort _userCodeSelector;
         private readonly ushort _userDataSelector;
         private readonly bool _smap;
@@ -1216,12 +1224,12 @@ namespace Brovan.Core.Emulation
         private bool _sealed;
         private bool _enabled = true;
 
-        public GuestKernelHost(IGuestKernelBackend backend, GuestEntryGate gate, ulong internalBase, ushort userCodeSelector, ushort userDataSelector,
+        public GuestKernelHost(IGuestKernelBackend backend, GuestEntryGate gate, ulong guestEnd, ushort userCodeSelector, ushort userDataSelector,
             bool smap, bool alwaysSpill, GuestSyscallEntry entry = GuestSyscallEntry.Syscall)
         {
             _backend = backend;
             _gate = gate;
-            _internalBase = internalBase;
+            _guestEnd = guestEnd;
             _userCodeSelector = userCodeSelector;
             _userDataSelector = userDataSelector;
             _smap = smap;
@@ -1302,7 +1310,7 @@ namespace Brovan.Core.Emulation
         // Every processor's stub has the same layout, so the last build serves all of them.
         private unsafe void WriteStub(StubPages stub)
         {
-            GuestSyscallStub layout = GuestSyscallStub.Build(stub.Code, stub.Spill, _tableAddress, _calls, _internalBase, _smap,
+            GuestSyscallStub layout = GuestSyscallStub.Build(stub.Code, stub.Spill, _tableAddress, _calls, _guestEnd, _smap,
                 _alwaysSpill, _entry, out ArraySegment<byte> code);
             if ((ulong)code.Count > PageSize)
                 throw new InvalidOperationException("The syscall stub does not fit in its page.");
@@ -1361,7 +1369,7 @@ namespace Brovan.Core.Emulation
                 return false;
 
             // The host memory is mapped last, so no failure here leaves it mapped.
-            ulong view = _internalBase + ViewWindowOffset + (ulong)first * ViewChunk;
+            ulong view = InternalPages.AddressBase + ViewWindowOffset + (ulong)first * ViewChunk;
             int mapped = 0;
             while (mapped < chunks && TryMapChunk(view + (ulong)mapped * ViewChunk))
                 mapped++;
@@ -1432,7 +1440,7 @@ namespace Brovan.Core.Emulation
 
         private static int ChunkCount(ulong mapSize) => (int)((mapSize + ViewChunk - 1) / ViewChunk);
 
-        private int ChunkIndex(ulong view) => (int)((view - _internalBase - ViewWindowOffset) / ViewChunk);
+        private int ChunkIndex(ulong view) => (int)((view - InternalPages.AddressBase - ViewWindowOffset) / ViewChunk);
 
         private bool TryReserveChunks(int count, out int first)
         {

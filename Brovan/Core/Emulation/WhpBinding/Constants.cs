@@ -146,7 +146,7 @@ namespace Brovan.Core.Emulation
         public const ulong PageSize = 1UL << (int)PageShift;
         public const ulong PageMask = PageSize - 1;
 
-        public const ulong InternalPageTableBase = 0x0000007000000000UL;
+        public const ulong GuestAddressEnd = InternalPages.PhysicalBase;
         public const ulong PageTableEntryPresent = GuestPageEntries.Present;
         public const ulong PageTableEntryAccessed = GuestPageEntries.Accessed;
         public const ulong PageTableEntryLargePage = GuestPageEntries.LargePage;

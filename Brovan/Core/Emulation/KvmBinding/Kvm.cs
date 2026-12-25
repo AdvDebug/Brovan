@@ -57,7 +57,7 @@ namespace Brovan.Core.Emulation
         private readonly List<int> _freeSlotIds = new();
         private readonly Dictionary<ulong, InstalledSlot> _activeSlots = new();
 
-        private readonly GuestPageMap _mappedPages = new(InternalPages.PageLimit(KvmConstants.InternalPageTableBase));
+        private readonly GuestPageMap _mappedPages = InternalPages.CreateMap(KvmConstants.GuestAddressEnd);
         private readonly BackingTable<BackingAllocation> _backings = new();
         private readonly BackingFrees<BackingAllocation> _frees;
         private readonly PageBackings<BackingAllocation> _pageBackings;
@@ -80,7 +80,7 @@ namespace Brovan.Core.Emulation
         private bool _fullRebuildRequired = true;
         private readonly List<DirtyRange> _dirtyRanges = new();
         private const int MaxDirtyRanges = 16;
-        private ulong _nextInternalGpa = KvmConstants.InternalPageTableBase;
+        private ulong _nextInternalPage = InternalPages.AddressBase;
 
         private IntPtr _internalPoolPtr = IntPtr.Zero;
         private const ulong InternalPoolSize = 16 * 1024 * 1024;
@@ -241,7 +241,7 @@ namespace Brovan.Core.Emulation
             _pool = new ProcessorPool(this);
             _gate = new GuestEntryGate(this, _pool);
             _deadlines = new SliceDeadlines(_pool, processor => KickProcessor((VirtualProcessor)processor), "KvmSliceDeadlines");
-            _paging = new GuestPaging(this, _gate, _mappedPages, KvmConstants.InternalPageTableBase);
+            _paging = new GuestPaging(this, _gate, _mappedPages);
             FreeSite freeSite = new FreeSite(this);
             _frees = new BackingFrees<BackingAllocation>(_backings, freeSite);
             _pageBackings = new PageBackings<BackingAllocation>(_backings, _frees, freeSite, _paging);
@@ -291,7 +291,7 @@ namespace Brovan.Core.Emulation
         }
 
         private static bool IsGuestRange(ulong address, ulong size)
-            => InternalPages.IsGuestRange(address, size, KvmConstants.InternalPageTableBase);
+            => InternalPages.IsGuestRange(address, size, KvmConstants.GuestAddressEnd);
 
         private static bool IsGuestPageRange(ulong address, ulong size)
             => (address & KvmConstants.PageMask) == 0 && (size & KvmConstants.PageMask) == 0 && IsGuestRange(address, size);
@@ -1905,7 +1905,7 @@ namespace Brovan.Core.Emulation
 
         private void PreFaultSpan(VirtualProcessor vp, ulong address, ulong size)
         {
-            LinuxKvmPreFaultMemory range = new LinuxKvmPreFaultMemory { Gpa = address, Size = size };
+            LinuxKvmPreFaultMemory range = new LinuxKvmPreFaultMemory { Gpa = _paging.ToPhysical(address), Size = size };
             while (range.Size != 0)
             {
                 if (KvmNative.ioctl(vp.Fd, KvmConstants.KvmIoPreFaultMemory, ref range) < 0)
@@ -2557,7 +2557,7 @@ namespace Brovan.Core.Emulation
         {
             vp.SyscallStubGpa = AllocateInternalRange(KvmConstants.PageSize, GuestPagePermission.ReadExecute, out IntPtr code);
             ulong spillGpa = AllocateInternalRange(KvmConstants.PageSize, GuestPagePermission.ReadWrite, out vp.SyscallSpill);
-            _guestKernel ??= new GuestKernelHost(this, _gate, KvmConstants.InternalPageTableBase, KvmConstants.UserCodeSelector,
+            _guestKernel ??= new GuestKernelHost(this, _gate, KvmConstants.GuestAddressEnd, KvmConstants.UserCodeSelector,
                 KvmConstants.UserDataSelector, smap: (_cr4Protection & ControlRegister4.Smap) != 0, alwaysSpill: false);
             _guestKernel.AddProcessor(vp.SyscallStubGpa, code, spillGpa, vp.SyscallSpill);
         }
@@ -2634,7 +2634,7 @@ namespace Brovan.Core.Emulation
         }
 
 
-        ulong IGuestPagingBackend.AllocateTablePage() => AllocateInternalPage(mapIntoGuest: false);
+        ulong IGuestPagingBackend.AllocateTablePage() => InternalPages.ToPhysical(AllocateInternalPage(mapIntoGuest: false));
 
         private void InitializeGdt()
         {
@@ -2720,7 +2720,7 @@ namespace Brovan.Core.Emulation
         {
             if ((size & KvmConstants.PageMask) != 0)
                 size = (size + KvmConstants.PageMask) & ~KvmConstants.PageMask;
-            if (size > InternalPages.PageLimit(KvmConstants.InternalPageTableBase) - _nextInternalGpa)
+            if (size > InternalPages.AddressBase + InternalPages.ViewWindowOffset - _nextInternalPage)
                 throw new KvmException($"No internal guest address space for 0x{size:X} bytes");
 
             IntPtr backing;
@@ -2736,8 +2736,8 @@ namespace Brovan.Core.Emulation
                 _internalPoolFallbacks.Add((backing, size));
             }
 
-            ulong baseGpa = _nextInternalGpa;
-            _nextInternalGpa += size;
+            ulong baseGpa = _nextInternalPage;
+            _nextInternalPage += size;
             host = backing;
 
             long backingBase = backing.ToInt64();
@@ -3276,7 +3276,7 @@ namespace Brovan.Core.Emulation
             {
                 Slot = (uint)slot,
                 Flags = flags,
-                GuestPhysAddr = guestAddress,
+                GuestPhysAddr = _paging.ToPhysical(guestAddress),
                 MemorySize = size,
                 UserspaceAddr = (ulong)hostBase,
             };
@@ -3453,7 +3453,7 @@ namespace Brovan.Core.Emulation
         private unsafe bool HandleMmioExit(VirtualProcessor vp, ref LinuxKvmRun run)
         {
             ref LinuxKvmMmioExit mmio = ref run.Exit.Mmio;
-            ulong physAddr = mmio.PhysAddr;
+            ulong address = _paging.ToAddress(mmio.PhysAddr);
             uint len = mmio.Len;
             byte isWrite = mmio.IsWrite;
 
@@ -3468,17 +3468,17 @@ namespace Brovan.Core.Emulation
             {
                 foreach (MmioRegion region in _mmioRegions)
                 {
-                    if (physAddr < region.Address || physAddr >= region.Address + region.Size) continue;
+                    if (address < region.Address || address >= region.Address + region.Size) continue;
                     if (isWrite == 0) break;
 
                     ulong data = mmio.Data;
-                    region.WriteCallback(physAddr - region.Address,
+                    region.WriteCallback(address - region.Address,
                         new ReadOnlySpan<byte>(&data, (int)Math.Min(len, sizeof(ulong))));
                     return true;
                 }
             }
 
-            ulong faultPage = physAddr & ~KvmConstants.PageMask;
+            ulong faultPage = address & ~KvmConstants.PageMask;
             bool mapped;
             bool trapped;
             using (_paging.LockMappings())
@@ -3499,14 +3499,14 @@ namespace Brovan.Core.Emulation
             }
 
             if (trapped)
-                return HandleTrappedAccess(ref mmio, physAddr, len, isWrite != 0);
+                return HandleTrappedAccess(ref mmio, address, len, isWrite != 0);
 
             BackendHookType required = mapped ? BackendHookType.MemoryProtected : BackendHookType.MemoryUnmapped;
             BackendMemoryAccessType type = mapped
                 ? (isWrite != 0 ? BackendMemoryAccessType.WriteProtected : BackendMemoryAccessType.ReadProtected)
                 : (isWrite != 0 ? BackendMemoryAccessType.WriteUnmapped : BackendMemoryAccessType.ReadUnmapped);
 
-            bool handled = _hooks.InvokeFault(required, type, physAddr, len, isWrite != 0 ? mmio.Data : 0, out bool hookRan);
+            bool handled = _hooks.InvokeFault(required, type, address, len, isWrite != 0 ? mmio.Data : 0, out bool hookRan);
 
             // A guard page hook makes the page accessible and returns false. KVM does not retry, so the
             // access is applied here.
@@ -3544,17 +3544,17 @@ namespace Brovan.Core.Emulation
                 && _mappedPages.TryGetValue(pageAddress, out page) && page != null && page.HostPage != IntPtr.Zero;
         }
 
-        private unsafe bool HandleTrappedAccess(ref LinuxKvmMmioExit mmio, ulong physAddr, uint len, bool isWrite)
+        private unsafe bool HandleTrappedAccess(ref LinuxKvmMmioExit mmio, ulong address, uint len, bool isWrite)
         {
             BackendHookType required = isWrite ? BackendHookType.MemoryWrite : BackendHookType.MemoryRead;
             BackendMemoryAccessType type = isWrite ? BackendMemoryAccessType.Write : BackendMemoryAccessType.Read;
 
-            _hooks.InvokeAccess(required, type, physAddr, len, isWrite ? mmio.Data : 0);
+            _hooks.InvokeAccess(required, type, address, len, isWrite ? mmio.Data : 0);
 
             CompleteMmioAccess(ref mmio);
 
             if (!isWrite)
-                _hooks.InvokeAccess(BackendHookType.MemoryReadAfter, BackendMemoryAccessType.ReadAfter, physAddr, len, mmio.Data);
+                _hooks.InvokeAccess(BackendHookType.MemoryReadAfter, BackendMemoryAccessType.ReadAfter, address, len, mmio.Data);
 
             return true;
         }
@@ -3567,16 +3567,17 @@ namespace Brovan.Core.Emulation
             uint len = mmio.Len;
             if (len == 0 || len > sizeof(ulong)) return;
 
+            ulong address = _paging.ToAddress(mmio.PhysAddr);
             using RankedLock.Scope mappingHold = _paging.LockMappings();
             if (mmio.IsWrite != 0)
             {
                 ulong data = mmio.Data;
-                TryWriteMemoryInternal(mmio.PhysAddr, new ReadOnlySpan<byte>(&data, (int)len));
+                TryWriteMemoryInternal(address, new ReadOnlySpan<byte>(&data, (int)len));
                 return;
             }
 
             ulong value = 0;
-            if (TryReadMemoryInternal(mmio.PhysAddr, new Span<byte>(&value, (int)len)))
+            if (TryReadMemoryInternal(address, new Span<byte>(&value, (int)len)))
                 mmio.Data = value;
         }
 

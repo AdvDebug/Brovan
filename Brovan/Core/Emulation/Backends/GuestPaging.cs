@@ -9,7 +9,7 @@ namespace Brovan.Core.Emulation
 {
     internal interface IGuestPagingBackend
     {
-        // An internal page with its record set, which the GPA map takes at the next rebuild.
+        // The physical address of an internal page with its record set, which the GPA map takes at the next rebuild.
         ulong AllocateTablePage();
     }
 
@@ -49,16 +49,21 @@ namespace Brovan.Core.Emulation
         private ulong* _watchTable;
         private ulong _watchTableRange = ulong.MaxValue;
 
-        // Page tables and other internal pages live at and above internalBase.
-        public GuestPaging(IGuestPagingBackend backend, GuestEntryGate gate, GuestPageMap pages, ulong internalBase)
-            : base(pages, internalBase)
+        public GuestPaging(IGuestPagingBackend backend, GuestEntryGate gate, GuestPageMap pages)
+            : base(pages, pages.AddressLimit)
         {
             _backend = backend;
             _gate = gate;
             _parked = new GuestPageMap(pages.AddressLimit);
         }
 
+        // The physical address of the top table.
         public ulong Root { get; private set; }
+
+        public ulong ToPhysical(ulong address) => address < InternalPages.AddressBase ? address : InternalPages.ToPhysical(address);
+
+        // The guest address that an exit names by its physical one.
+        public ulong ToAddress(ulong physical) => physical < InternalPages.PhysicalBase ? physical : InternalPages.ToAddress(physical);
 
         public void CreateRoot() => Root = _backend.AllocateTablePage();
 
@@ -159,8 +164,8 @@ namespace Brovan.Core.Emulation
                 return false;
 
             ref ulong slot = ref pt[Index(pageBase, 12)];
-            ulong entry = GuestPageEntries.Leaf(pageBase, permissions != GuestPagePermission.None,
-                (permissions & GuestPagePermission.Write) != 0, (permissions & GuestPagePermission.Execute) != 0, _guestLimit);
+            ulong entry = GuestPageEntries.Leaf(pageBase, ToPhysical(pageBase), permissions != GuestPagePermission.None,
+                (permissions & GuestPagePermission.Write) != 0, (permissions & GuestPagePermission.Execute) != 0);
 
             GuestPage? watched = null;
             if (_watch.HasWatchedPages && _pages.TryGetValue(pageBase, out GuestPage page) && page.Watch.Watched)
@@ -229,13 +234,13 @@ namespace Brovan.Core.Emulation
             if (directoryEntry == null)
                 return false;
 
-            Volatile.Write(ref *directoryEntry, address | GuestPageEntries.Present | GuestPageEntries.LargePage | GuestPageEntries.NoExecute);
+            Volatile.Write(ref *directoryEntry, ToPhysical(address) | GuestPageEntries.Present | GuestPageEntries.LargePage | GuestPageEntries.NoExecute);
             return true;
         }
 
         // Table pages are internal pages, so a guest page never reads as a table.
         public IntPtr PageTableView(ulong tableGpa)
-            => tableGpa >= _guestLimit && _pages.TryGetValue(tableGpa, out GuestPage page) ? page.HostPage : IntPtr.Zero;
+            => tableGpa >= InternalPages.PhysicalBase && _pages.TryGetValue(InternalPages.ToAddress(tableGpa), out GuestPage page) ? page.HostPage : IntPtr.Zero;
 
         public ulong* FindLeafEntry(ulong pageBase, ref ulong* table, ref ulong tableRange)
         {

@@ -7,22 +7,21 @@ namespace Brovan.Tests
     public sealed unsafe class GuestPagingTests
     {
         private const ulong PageBytes = 0x1000;
-        private const ulong InternalBase = 1UL << 40;
         private const ulong Page = 0x140001000;
 
         private sealed class Tables : IGuestPagingBackend, IDisposable
         {
-            internal readonly GuestPageMap Pages = new GuestPageMap(InternalBase + (1UL << 24));
+            internal readonly GuestPageMap Pages = InternalPages.CreateMap(InternalPages.PhysicalBase);
             private readonly List<IntPtr> Memory = new List<IntPtr>();
 
             public ulong AllocateTablePage()
             {
                 IntPtr Host = (IntPtr)NativeMemory.AlignedAlloc((nuint)PageBytes, (nuint)PageBytes);
                 new Span<byte>((void*)Host, (int)PageBytes).Clear();
-                ulong Address = InternalBase + (ulong)Memory.Count * PageBytes;
+                ulong Address = InternalPages.AddressBase + (ulong)Memory.Count * PageBytes;
                 Memory.Add(Host);
                 Pages.Set(Address, new GuestPage { HostPage = Host });
-                return Address;
+                return InternalPages.ToPhysical(Address);
             }
 
             public void Dispose()
@@ -46,7 +45,7 @@ namespace Brovan.Tests
         public void EveryLossOfAccessNeedsAFlush()
         {
             using Tables Backend = new Tables();
-            GuestPaging Paging = new GuestPaging(Backend, null!, Backend.Pages, InternalBase);
+            GuestPaging Paging = new GuestPaging(Backend, null!, Backend.Pages);
             Paging.CreateRoot();
 
             Assert.False(Paging.SetLeaf(Page, GuestPagePermission.ReadWrite));
@@ -60,7 +59,7 @@ namespace Brovan.Tests
         public void TheAccessedBitGoesOnlyWithAFlush()
         {
             using Tables Backend = new Tables();
-            GuestPaging Paging = new GuestPaging(Backend, null!, Backend.Pages, InternalBase);
+            GuestPaging Paging = new GuestPaging(Backend, null!, Backend.Pages);
             Paging.CreateRoot();
 
             Paging.SetLeaf(Page, GuestPagePermission.Read);
@@ -76,7 +75,7 @@ namespace Brovan.Tests
         public void AWatchCountsAPageThatWasUsedBeforeAChange()
         {
             using Tables Backend = new Tables();
-            GuestPaging Paging = new GuestPaging(Backend, null!, Backend.Pages, InternalBase);
+            GuestPaging Paging = new GuestPaging(Backend, null!, Backend.Pages);
             Paging.CreateRoot();
             Backend.Pages.Set(Page, new GuestPage { HostPage = Paging.PageTableView(Paging.Root), Permissions = GuestPagePermission.ReadWrite });
 
