@@ -393,6 +393,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Innermost last. The rerun of a send finds its record by callback depth.
         internal List<WinSentMessageReply> PendingSends { get; set; }
         internal WinSentMessageReply InnermostSend => PendingSends is { Count: > 0 } Sends && !Sends[^1].Abandoned ? Sends[^1] : null;
+
+        // Innermost last.
+        internal List<Win32k.Win32kRoutine> Routines;
         internal long LastQueueRead;
         internal bool QuitPosted;
         internal uint QuitExitCode;
@@ -469,6 +472,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public ulong? DeferredSyscallResult;
 
         internal WinSentMessageReply ReceivedSend;
+
+        internal Win32k.Win32kRoutine Routine;
 
         // The DPI awareness context of the thread, when the window procedure runs in another one.
         internal uint? DpiContext;

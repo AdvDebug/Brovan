@@ -1173,10 +1173,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ChangeItemState(Instance, Menu.Handle, Command, Enabled ? 0 : MfsDisabledGrayed, MfsDisabledGrayed);
         }
 
-        // For a syscall that goes on with the menu. It runs again from the given address and takes the load like a send.
-        internal static bool BeginLoadSystemMenu(BinaryEmulator Instance, WinWindow Window, ulong SyscallRetryRip, WinSentMessageReply Load)
-            => BeginClientLoadMenu(Instance, 0, SystemMenuResource, new SystemMenuLoad(Window.Hwnd), SyscallRetryRip, Load);
-
         private static ulong SystemSubMenu(BinaryEmulator Instance, WinWindow Window)
         {
             WinMenu System = Window.SystemMenu;
@@ -1212,8 +1208,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: xxxClientLoadMenu. user32 calls LoadMenuW on the module, or on itself for a NULL module, and returns the menu.
-        private static bool BeginClientLoadMenu(BinaryEmulator Instance, ulong Module, ulong Name, WinCallbackContinuation Continuation,
-            ulong SyscallRetryRip = 0, WinSentMessageReply Load = null)
+        private static bool BeginClientLoadMenu(BinaryEmulator Instance, ulong Module, ulong Name, WinCallbackContinuation Continuation)
         {
             if (!Win32kHelper.TryBeginUserCallback(Instance, ClientLoadMenuCallbackIndex, CallbackArgumentReserve, out ulong Callback, out ulong Message))
                 return false;
@@ -1238,7 +1233,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (!Instance._emulator.WriteMemory(Message, Data))
                 return false;
 
-            return Instance.WinHelper.EnterUserCallback(Callback, ClientLoadMenuCallbackIndex, Message, Continuation, SyscallRetryRip, ReceivedSend: Load);
+            return Instance.WinHelper.EnterUserCallback(Callback, ClientLoadMenuCallbackIndex, Message, Continuation);
         }
 
         private static ulong FinishLoadSystemMenu(BinaryEmulator Instance, ulong Hwnd, ulong Loaded)

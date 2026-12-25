@@ -23,11 +23,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint WM_INITMENUPOPUP = 0x0117;
         private const uint WM_UNINITMENUPOPUP = 0x0125;
 
-        private readonly record struct AcceleratorSend(uint Message, ulong WParam, ulong LParam)
-        {
-            internal static readonly AcceleratorSend LoadSystemMenu = default;
-        }
-
         internal static NTSTATUS CreateAcceleratorTable(BinaryEmulator Instance, ulong Address, uint Count)
         {
             if (Count - 1 >= MaxAccelerators)
@@ -101,55 +96,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // NT: xxxTranslateAccelerator.
         internal static NTSTATUS TranslateAccelerator(BinaryEmulator Instance, ulong Hwnd, ulong Handle, ulong MessagePtr)
         {
+            if (Win32kRoutine.TryContinue(Instance, out NTSTATUS Status))
+                return Status;
+
+            if (!TryReadMessage(Instance, MessagePtr, out Win32kMessage Message))
+                return FailWithError(Instance, ERROR_NOACCESS);
+
             WinWindow Window = Instance.WinHelper.GetWindow(Hwnd);
-            IEnumerator<AcceleratorSend> Sends;
-            if (IsSendRerun(Instance))
+            if (Window == null)
+                return FailWithError(Instance, ERROR_INVALID_WINDOW_HANDLE);
+
+            if (!TryGetAcceleratorTable(Instance, Handle, out _, out byte[] Table) || !TryFindAccelerator(Instance, Table, Message, out uint Command))
             {
-                if (TakeSend(Instance, out WinSentMessageReply Send, out NTSTATUS Status) == SendProgress.Running)
-                    return Status;
-
-                Sends = (IEnumerator<AcceleratorSend>)Send.Context;
-            }
-            else
-            {
-                if (!TryReadMessage(Instance, MessagePtr, out Win32kMessage Message))
-                    return FailWithError(Instance, ERROR_NOACCESS);
-
-                if (Window == null)
-                    return FailWithError(Instance, ERROR_INVALID_WINDOW_HANDLE);
-
-                if (!TryGetAcceleratorTable(Instance, Handle, out _, out byte[] Table) || !TryFindAccelerator(Instance, Table, Message, out uint Command))
-                {
-                    Instance.SetRawSyscallReturn(0);
-                    return NTSTATUS.STATUS_SUCCESS;
-                }
-
-                Sends = RunAccelerator(Instance, Window, Command);
+                Instance.SetRawSyscallReturn(0);
+                return NTSTATUS.STATUS_SUCCESS;
             }
 
-            // A sent message can destroy the window.
-            while (Window is { Destroyed: false } && Sends.MoveNext())
-            {
-                AcceleratorSend Next = Sends.Current;
-                if (Next == AcceleratorSend.LoadSystemMenu)
-                    StartSystemMenuLoad(Instance, Window, Sends);
-                else
-                    StartSend(Instance, SessionWindow.Of(Instance, Window), Next.Message, new WindowMessageParameters(Next.WParam, Next.LParam), 0, Sends);
-
-                if (TakeSend(Instance, out _, out NTSTATUS Status) == SendProgress.Running)
-                    return Status;
-            }
-
-            Instance.SetRawSyscallReturn(1);
-            return NTSTATUS.STATUS_SUCCESS;
+            return Win32kRoutine.Start(Instance, Routine => RunAccelerator(Instance, Routine, Window, Command));
         }
 
-        private static void StartSystemMenuLoad(BinaryEmulator Instance, WinWindow Window, object Context)
+        // A sent message can destroy the window.
+        private static IEnumerator<RoutineStep> RunAccelerator(BinaryEmulator Instance, Win32kRoutine Routine, WinWindow Window, uint Command)
         {
-            WinSentMessageReply Load = AddSend(Instance, Window.Hwnd, 0, false, 0, 0);
-            Load.Context = Context;
-            if (!Win32kMenu.BeginLoadSystemMenu(Instance, Window, Instance.WinHelper.GetSyscallRip(), Load))
-                Load.EndDelivery(Instance, 0);
+            Routine.ReturnValue = 1;
+            using IEnumerator<RoutineStep> Steps = SendAcceleratorCommand(Instance, Window, Command);
+            while (!Window.Destroyed && Steps.MoveNext())
+                yield return Steps.Current;
         }
 
         private static bool TryFindAccelerator(BinaryEmulator Instance, byte[] Table, in Win32kMessage Message, out uint Command)
@@ -197,7 +169,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         // NT: xxxTA_AccelerateMenu for the bar and then for the system menu. Code that runs in a send can change both.
-        private static IEnumerator<AcceleratorSend> RunAccelerator(BinaryEmulator Instance, WinWindow Window, uint Command)
+        private static IEnumerator<RoutineStep> SendAcceleratorCommand(BinaryEmulator Instance, WinWindow Window, uint Command)
         {
             WinMenu Popup = null;
             bool Found = false;
@@ -207,14 +179,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 // The menu that user32 loads has system commands only.
                 if (Pass == 1 && Window.SystemMenu == null && Win32kMenu.HasSystemMenuStyle(Window) && (Command & SystemCommandMask) == SystemCommandMask)
-                    yield return AcceleratorSend.LoadSystemMenu;
+                    yield return RoutineStep.Do(Emulator => Win32kMenu.GetSystemMenu(Emulator, Window, false, out _));
 
                 WinMenu Menu = Pass == 1 ? Window.SystemMenu : Win32kMenu.GetBar(Window);
                 int Index = Win32kMenu.FindTopLevelItem(Instance, Menu, Command);
                 if (Index < 0)
                     continue;
 
-                yield return new AcceleratorSend(WM_INITMENU, Menu.Handle, 0);
+                yield return RoutineStep.Send(Window.Hwnd, WM_INITMENU, Menu.Handle, 0);
                 if (Index >= Menu.Items.Count)
                     continue;
 
@@ -222,7 +194,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Popup = Menu.Items[Index].SubMenu;
                 if (Popup != null)
                 {
-                    yield return new AcceleratorSend(WM_INITMENUPOPUP, Popup.Handle, (uint)Index);
+                    yield return RoutineStep.Send(Window.Hwnd, WM_INITMENUPOPUP, Popup.Handle, (uint)Index);
                     Enabled = Index < Menu.Items.Count && (Menu.Items[Index].State & Win32kMenu.MfsDisabledGrayed) == 0;
                 }
 
@@ -238,12 +210,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 && (Window.Style & WindowStyleDisabled) == 0))
             {
                 yield return FromSystemMenu
-                    ? new AcceleratorSend(WM_SYSCOMMAND, Command, AcceleratorCode)
-                    : new AcceleratorSend(WM_COMMAND, Command | AcceleratorCode, 0);
+                    ? RoutineStep.Send(Window.Hwnd, WM_SYSCOMMAND, Command, AcceleratorCode)
+                    : RoutineStep.Send(Window.Hwnd, WM_COMMAND, Command | AcceleratorCode, 0);
             }
 
             if (Popup != null)
-                yield return new AcceleratorSend(WM_UNINITMENUPOPUP, Popup.Handle, 0);
+                yield return RoutineStep.Send(Window.Hwnd, WM_UNINITMENUPOPUP, Popup.Handle, 0);
         }
     }
 }

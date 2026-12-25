@@ -708,6 +708,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Win32kHelper.DropThreadMessages(Emulator, Thread.ThreadId, DestroyThreadWindows(Thread.ThreadId));
             Win32kHelper.DropSendsFrom(Emulator, Thread);
             EndReceivedSends(Thread);
+            Win32kRoutine.EndAll(WinEmulatedThread.TryGetState(Thread));
             Win32kQueuePort.ReleasePort(Emulator, WinEmulatedThread.TryGetState(Thread));
             NtTimerHelpers.RundownTimers(Emulator, Thread);
             AlpcMessaging.DeliverConnectReplies(Emulator, Thread.ThreadId);
@@ -5619,6 +5620,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Frame.SavedRegisters32 = new ulong[SavedCallbackRegisters32];
                 Emulator._emulator.ReadRegisterBatch(CallbackRegisters32, Frame.SavedRegisters32, SavedCallbackRegisters32);
                 TryReadUInt32(WinEmulatedThread.GetState(Thread).Teb, out Frame.SavedExceptionList);
+                Win32kRoutine.Stamp(WinEmulatedThread.GetState(Thread), Frame);
                 return Frame;
             }
 
@@ -5634,6 +5636,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Frame.SavedArg3 = Emulator.ReadRegister(Registers.UC_X86_REG_R9);
             }
 
+            Win32kRoutine.Stamp(WinEmulatedThread.GetState(Thread), Frame);
             return Frame;
         }
 
@@ -6104,6 +6107,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Frame.Continuation != null && Frame.Continuation.Resume(Emulator, ref ResultValue))
                     return true;
 
+                Frame.Routine?.EndOperation(Frame.DeferredSyscallResult ?? ResultValue);
                 ResumeAt(Frame.SyscallRetryRip);
                 Emulator.SuppressSyscallStatusWrite = true;
                 return true;
