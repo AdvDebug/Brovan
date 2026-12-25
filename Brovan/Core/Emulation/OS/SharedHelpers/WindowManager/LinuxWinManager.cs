@@ -1076,8 +1076,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         private unsafe void TranslateEvent(ref X11.XEvent nativeEvent)
         {
-            if (nativeEvent.Type != X11.GenericEvent && TryTranslateTopLevelEvent(ref nativeEvent))
-                return;
+            if (nativeEvent.Type != X11.GenericEvent)
+            {
+                if (TryTranslateTopLevelEvent(ref nativeEvent))
+                    return;
+
+                // The server sends events of a window that is destroyed already.
+                if (!_windows.ContainsKey(GetEventWindow(ref nativeEvent)))
+                    return;
+            }
 
             switch (nativeEvent.Type)
             {
@@ -1240,15 +1247,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 HostEventQueue.MarkRepaint(guest);
         }
 
+        private static IntPtr GetEventWindow(ref X11.XEvent nativeEvent) => nativeEvent.Type == X11.ConfigureNotify
+            ? Unsafe.As<X11.XEvent, X11.XConfigureEvent>(ref nativeEvent).Window
+            : Unsafe.As<X11.XEvent, X11.XAnyEvent>(ref nativeEvent).Window;
+
         private bool TryTranslateTopLevelEvent(ref X11.XEvent nativeEvent)
         {
             if (_topLevels.Count == 0)
                 return false;
 
-            IntPtr handle = nativeEvent.Type == X11.ConfigureNotify
-                ? Unsafe.As<X11.XEvent, X11.XConfigureEvent>(ref nativeEvent).Window
-                : Unsafe.As<X11.XEvent, X11.XAnyEvent>(ref nativeEvent).Window;
-
+            IntPtr handle = GetEventWindow(ref nativeEvent);
             if (!_topLevels.TryGetValue(handle, out LinuxTopLevel? topLevel) || topLevel == null)
                 return false;
 
