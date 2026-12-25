@@ -307,6 +307,9 @@ namespace Brovan.Core.Settings
         public static int AlpcRemoteConnections { get; private set; }
         public static int AlpcChannelRingBytes { get; private set; }
 
+        // Frames of one connection that wait in host memory for room in its ring.
+        public static long AlpcWaitingBytes { get; private set; }
+
         // The guest Vulkan ICD sizes its descriptor pool raise budget from this figure.
         public static ulong GuestPhysicalBytes { get; private set; }
 
@@ -430,6 +433,7 @@ namespace Brovan.Core.Settings
             ScratchSurfaceBytes = (long)Megabytes(Pick(Off: 4, Minimal: 4, Medium: 2, High: 1, Aggressive: 1));
             AlpcRemoteConnections = (int)Pick(Off: 1024, Minimal: 768, Medium: 512, High: 256, Aggressive: 128);
             AlpcChannelRingBytes = (int)Kilobytes(Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 256));
+            AlpcWaitingBytes = (long)Megabytes(Pick(Off: 4, Minimal: 4, Medium: 2, High: 1, Aggressive: 1));
             ulong PhysicalMegabytes = Pick(Off: 8192, Minimal: 6144, Medium: 4096, High: 3072, Aggressive: 2048);
 
             GuestPhysicalBytes = Megabytes(PhysicalMegabytes);

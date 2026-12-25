@@ -9,7 +9,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const string Extension = ".port";
 
         private const uint Magic = 0x52504C41;
-        private const uint FormatVersion = 1;
+        private const uint FormatVersion = 2;
         private const int ClaimAttempts = 2;
 
         // Marks a deleted file, so a process that still maps it never takes it over.
@@ -17,9 +17,11 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const int MagicOffset = 0x00;
         private const int VersionOffset = 0x04;
+        private const int RingBytesOffset = 0x08;
         private const int OwnerSlotOffset = 0x0C;
         private const int OwnerHolderOffset = 0x10;
         private const int NameLengthOffset = 0x18;
+        private const int IsForHostOffset = 0x1C;
         private const int NameOffset = 0x20;
         private const int MaxNameBytes = 0x200;
         private const int MarkerHolderOffset = 0x220;
@@ -46,6 +48,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal int OwnerSlot => (int)Mapping.ReadUInt32(OwnerSlotOffset);
 
         internal ulong OwnerHolder => Mapping.ReadUInt64(OwnerHolderOffset);
+
+        // 0 leaves the size to the client.
+        internal int RingBytes => (int)Mapping.ReadUInt32(RingBytesOffset);
+
+        // Only host code may connect.
+        internal bool IsForHost => Mapping.ReadUInt32(IsForHostOffset) != 0;
 
         private ulong MarkerHolder => Mapping.ReadUInt64(MarkerHolderOffset);
 
@@ -83,7 +91,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Null with Collision false means the session could not take the record, and the port stays local.
-        internal static AlpcSessionPort TryClaim(string Name, int OwnSlot, out bool Collision)
+        internal static AlpcSessionPort TryClaim(string Name, int OwnSlot, AlpcLaterServer Server, out bool Collision)
         {
             Collision = false;
             if (Name.Length * 2 > MaxNameBytes)
@@ -101,7 +109,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Claim Result = Record.TryTakeOwner();
                 if (Result == Claim.Taken)
                 {
-                    Record.Format(OwnSlot);
+                    Record.Format(OwnSlot, Server);
                     return Record;
                 }
 
@@ -155,8 +163,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        private void Format(int OwnSlot)
+        private void Format(int OwnSlot, AlpcLaterServer Server)
         {
+            Mapping.WriteUInt32(RingBytesOffset, (uint)(Server?.RingBytes ?? 0));
+            Mapping.WriteUInt32(IsForHostOffset, Server != null ? 1u : 0);
             System.Runtime.InteropServices.MemoryMarshal.AsBytes(Name.AsSpan()).CopyTo(new Span<byte>(Mapping.Base + NameOffset, MaxNameBytes));
             Mapping.WriteUInt32(NameLengthOffset, (uint)(Name.Length * 2));
             Mapping.WriteUInt32(OwnerSlotOffset, (uint)OwnSlot);
@@ -241,7 +251,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const string Extension = ".chan";
 
         private const uint Magic = 0x43504C41;
-        private const uint FormatVersion = 2;
+        private const uint FormatVersion = 3;
 
         private const int MagicOffset = 0x00;
         private const int VersionOffset = 0x04;
@@ -250,9 +260,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int ServerHolderOffset = 0x18;
         private const int ToServerBlock = 0x40;
         private const int ToClientBlock = 0x100;
+        private const int ToServerWritersOffset = 0x1C0;
+        private const int ToClientWritersOffset = 0x1C8;
         private const int DataOffset = 0x200;
 
-        private const int MinCapacity = 0x40000;
+        // A frame with a token of the largest form fits into the smallest ring.
+        private const int MinCapacity = 0x20000;
         private const int MaxCapacity = 0x100000;
 
         // In place of the holder of an end that is closed. 0 is an end that nobody took yet.
@@ -344,6 +357,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 SessionNames.Delete(Location);
         }
 
+        private ulong* WritersOf(bool ToServer) => (ulong*)(Mapping.Base + (ToServer ? ToServerWritersOffset : ToClientWritersOffset));
+
+        // True when the reader can have made room since the last mark, so the writer looks again.
+        internal bool MarkWriter(bool ClientEnd) => SessionWaiters.Mark(WritersOf(ToServer: ClientEnd));
+
+        internal void RingWriter(bool ClientEnd) => SessionWaiters.Ring(WritersOf(ToServer: !ClientEnd));
+
         internal bool IsClosed(bool ClientEnd) => Mapping.ReadUInt64(ClientEnd ? ClientHolderOffset : ServerHolderOffset) == ClosedEnd;
 
         private static bool IsHeld(ulong Holder) => Holder != ClosedEnd && GuestSession.IsHolderAliveCached(Holder);
@@ -392,6 +412,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         // The last token read from the other end.
         internal WinToken Token;
+
+        // Frames that found no room, for a server that answers later and its clients. Null refuses such a frame.
+        internal Queue<byte[]> Waiting;
+        internal long WaitingBytes;
 
         private const int LongestReadPause = 5000;
 
@@ -565,7 +589,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool HasRemoteWork => PublishedPorts.Count != 0 || RemoteConnections.Count != 0;
 
-        internal static WinPort FindSessionPort(BinaryEmulator Instance, string Name)
+        internal static WinPort FindSessionPort(BinaryEmulator Instance, string Name, bool IsForHost = false)
         {
             if (GuestSession.OwnSlot < 0)
                 return null;
@@ -578,8 +602,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Record == null)
                 return null;
 
+            bool Fits = Record.IsForHost == IsForHost;
             Record.Dispose();
-            return new WinPort { Name = Record.Name, IsRemote = true };
+            return Fits ? new WinPort { Name = Record.Name, IsRemote = true } : null;
         }
 
         // NT allows one port per name in a session. A port that cannot be published stays local, and its create succeeds.
@@ -595,7 +620,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_SUCCESS;
             }
 
-            AlpcSessionPort Record = AlpcSessionPort.TryClaim(Port.Name, OwnSlot, out bool Collision);
+            AlpcSessionPort Record = AlpcSessionPort.TryClaim(Port.Name, OwnSlot, Port.HostServer as AlpcLaterServer, out bool Collision);
             if (Collision)
                 return NTSTATUS.STATUS_OBJECT_NAME_COLLISION;
 
@@ -662,7 +687,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
                 }
 
-                AlpcChannel Channel = AlpcChannel.Create(SessionIds.Next(SessionIdKind.AlpcChannel), MemoryBudget.AlpcChannelRingBytes);
+                AlpcChannel Channel = AlpcChannel.Create(SessionIds.Next(SessionIdKind.AlpcChannel),
+                    Target.RingBytes != 0 ? Target.RingBytes : MemoryBudget.AlpcChannelRingBytes);
                 if (Channel == null)
                     return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
@@ -673,6 +699,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     PeerSlot = Target.OwnerSlot,
                     PeerHolder = Target.OwnerHolder,
                     ConnectRequest = Request,
+                    Waiting = Target.IsForHost ? new Queue<byte[]>() : null,
                 };
 
                 uint Qos = (uint)Client.Qos.Level & QosLevelMask;
@@ -762,7 +789,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Frame Request = new Frame(FrameRequest, Flags, Message.AnswerFacts.TypeFlags, Message.MessageId, Message.CallbackId, 0, Message.AnswerFacts.MessageContext,
                 Message.ProcessId, Message.ThreadId, Qos, Identity, Message.Data) { View = Message.View };
-            if (!TryWriteFrame(Peer.Outbound, Request))
+            if (!TrySend(Peer, Request, IsBounded: WaitsForReply))
                 return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
             if (Sender != null)
@@ -798,11 +825,48 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool SendFrame(AlpcConnection Connection, in Frame Outgoing)
         {
             AlpcRemotePeer Peer = Connection.Remote;
-            if (Peer.Released || !TryWriteFrame(Peer.Outbound, Outgoing))
+            if (Peer.Released || !TrySend(Peer, Outgoing, IsBounded: false))
                 return false;
 
             SessionPump.Ring(Peer.PeerSlot);
             return true;
+        }
+
+        // The open requests bound the frames that are not.
+        private static bool TrySend(AlpcRemotePeer Peer, in Frame Outgoing, bool IsBounded)
+        {
+            if (Peer.Waiting == null)
+                return TryWriteFrame(Peer.Outbound, Outgoing);
+            if (Peer.Waiting.Count == 0 && TryWriteFrame(Peer.Outbound, Outgoing))
+                return true;
+
+            if (!Outgoing.View.IsEmpty || !TryWriteBytes(Outgoing, Outgoing.Flags, out ReadOnlySpan<byte> Bytes)
+                || Bytes.Length + SessionRing.FrameHeaderBytes > Peer.Outbound.Capacity
+                || (IsBounded && Peer.WaitingBytes + Bytes.Length > MemoryBudget.AlpcWaitingBytes))
+                return false;
+
+            Peer.Waiting.Enqueue(Bytes.ToArray());
+            Peer.WaitingBytes += Bytes.Length;
+            WriteWaiting(Peer);
+            return true;
+        }
+
+        private static void WriteWaiting(AlpcRemotePeer Peer)
+        {
+            bool Wrote = false;
+            do
+            {
+                while (Peer.Waiting.TryPeek(out byte[] Frame) && Peer.Outbound.TryWriteFrame(Frame))
+                {
+                    Peer.Waiting.Dequeue();
+                    Peer.WaitingBytes -= Frame.Length;
+                    Wrote = true;
+                }
+            }
+            while (Peer.Waiting.Count != 0 && Peer.Channel.MarkWriter(Peer.IsClient));
+
+            if (Wrote)
+                SessionPump.Ring(Peer.PeerSlot);
         }
 
         private static NTSTATUS SendFrameStatus(AlpcConnection Connection, in Frame Outgoing)
@@ -870,7 +934,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         private static bool TryWriteFrame(in SessionRing Ring, in Frame Outgoing, byte Flags)
+            => TryWriteBytes(Outgoing, Flags, out ReadOnlySpan<byte> Bytes) && Ring.TryWriteFrame(Bytes);
+
+        private static bool TryWriteBytes(in Frame Outgoing, byte Flags, out ReadOnlySpan<byte> Written)
         {
+            Written = default;
             int Length = FrameHeaderBytes + Outgoing.Identity.Length + Outgoing.Data.Length;
             if (Outgoing.Identity.Length > ushort.MaxValue || Outgoing.Data.Length > MaxDataLength)
                 return false;
@@ -891,7 +959,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             BinaryPrimitives.WriteUInt32LittleEndian(Bytes.Slice(44), Outgoing.Qos);
             Outgoing.Identity.CopyTo(Bytes.Slice(FrameHeaderBytes));
             Outgoing.Data.CopyTo(Bytes.Slice(FrameHeaderBytes + Outgoing.Identity.Length));
-            return Ring.TryWriteFrame(Bytes);
+            Written = Bytes;
+            return true;
         }
 
         internal static void DrainRemote(BinaryEmulator Instance)
@@ -910,6 +979,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Peer == null || Peer.Released)
                     continue;
 
+                if (Peer.Waiting is { Count: > 0 })
+                    WriteWaiting(Peer);
+
                 // Read before the frames, so nothing that the other end wrote is left behind.
                 bool HasLeft = Peer.HasLeft;
                 int Count = 0;
@@ -922,9 +994,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Peer.Inbound.MarkBroken();
                 }
 
+                if (Peer.Released)
+                    continue;
+
+                if (Count != 0)
+                    Peer.Channel.RingWriter(Peer.IsClient);
                 if (Count == MaxFramesPerPass)
                     SessionPump.Rescan();
-                else if (!Peer.Released && (HasLeft || Peer.Inbound.IsBroken))
+                else if (HasLeft || Peer.Inbound.IsBroken || Peer.Outbound.IsBroken)
                     EndPeer(Instance, Connection);
             }
 
@@ -1038,6 +1115,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Peer.ConnectCallbackId = Connect.CallbackId;
             Peer.ClientAcceptsRequests = (Connect.Qos & QosAcceptsRequests) != 0;
             Peer.Token = Token;
+            if (Port.HostServer is AlpcLaterServer)
+                Peer.Waiting = new Queue<byte[]>();
             Connection.Remote = Peer;
             Track(Connection);
 
@@ -1086,8 +1165,48 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Server.ProcessId, Server.ThreadId, 0, default, Reply));
         }
 
+        internal static bool AnswerLater(AlpcLaterServer Server, AlpcConnection Connection, uint RequestId, ReadOnlySpan<byte> Reply)
+            => Connection.State == AlpcConnectionState.Connected
+                && SendFrame(Connection, new Frame(FrameReply, 0, 0, RequestId, 0, 0, 0, Server.ProcessId, Server.ThreadId, 0, default, Reply));
+
+        private static void ServeLater(BinaryEmulator Instance, AlpcLaterServer Server, AlpcConnection Connection, in Frame Incoming, bool Waits)
+        {
+            AlpcHostRequest Request = Waits ? new AlpcHostRequest(Server, Connection, Incoming.RequestId) : null;
+            NTSTATUS Status = NTSTATUS.STATUS_NOT_SUPPORTED;
+            if (Incoming.View.IsEmpty)
+            {
+                try
+                {
+                    Server.Receive(Instance, Connection, Request, Incoming.Data);
+                    return;
+                }
+                catch (Exception Error)
+                {
+                    LogServerFailure(Connection, Error);
+                    Status = NTSTATUS.STATUS_UNSUCCESSFUL;
+                }
+            }
+
+            if (Request is { IsAnswered: false })
+                SendFrame(Connection, Frame.Signal(FrameFailed, Incoming.RequestId, Status: Status));
+        }
+
+        // The clients learn it as they learn that a guest closed its port.
+        internal static void CloseHostPort(BinaryEmulator Instance, WinPort Port)
+        {
+            Withdraw(Port);
+            foreach (AlpcConnection Connection in Port.ServerQueue.Connections.ToArray())
+                CloseServer(Instance, Connection);
+        }
+
         private static void ServeHostServerRequest(BinaryEmulator Instance, AlpcHostServer Server, AlpcConnection Connection, in Frame Incoming, bool Waits)
         {
+            if (Server is AlpcLaterServer Later)
+            {
+                ServeLater(Instance, Later, Connection, Incoming, Waits);
+                return;
+            }
+
             NTSTATUS Status = ReceiveHostServer(Instance, Server, Connection, Incoming.Data, Incoming.View, Waits, out byte[] Reply, out AlpcCarriedView ReplyView);
             if (Waits)
             {

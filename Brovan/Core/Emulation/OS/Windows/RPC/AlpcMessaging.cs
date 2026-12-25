@@ -150,6 +150,48 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool Send(BinaryEmulator Instance, AlpcConnection Connection, byte[] Data) => AlpcMessaging.SendFromHostServer(Instance, this, Connection, Data);
     }
 
+    // Serves host code of other processes, and keeps a request until it has the answer. A client of its own process is refused.
+    internal abstract class AlpcLaterServer : AlpcHostServer
+    {
+        // Of each direction of a channel.
+        internal abstract int RingBytes { get; }
+
+        // Request is null when the client waits for no answer. Data is valid only during the call.
+        internal abstract void Receive(BinaryEmulator Instance, AlpcConnection Connection, AlpcHostRequest Request, ReadOnlySpan<byte> Data);
+
+        internal sealed override NTSTATUS Receive(BinaryEmulator Instance, AlpcConnection Connection, ReadOnlySpan<byte> Data, bool WaitsForReply, out byte[] Reply)
+        {
+            Reply = null;
+            return NTSTATUS.STATUS_NOT_SUPPORTED;
+        }
+    }
+
+    internal sealed class AlpcHostRequest
+    {
+        private readonly AlpcLaterServer Server;
+        private readonly AlpcConnection Connection;
+        private readonly uint Id;
+
+        internal bool IsAnswered { get; private set; }
+
+        internal AlpcHostRequest(AlpcLaterServer Server, AlpcConnection Connection, uint Id)
+        {
+            this.Server = Server;
+            this.Connection = Connection;
+            this.Id = Id;
+        }
+
+        // False when the client is gone or was answered before.
+        internal bool Answer(ReadOnlySpan<byte> Reply)
+        {
+            if (IsAnswered)
+                return false;
+
+            IsAnswered = true;
+            return AlpcMessaging.AnswerLater(Server, Connection, Id, Reply);
+        }
+    }
+
     internal sealed class AlpcMessage
     {
         internal ushort Type;
@@ -758,6 +800,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             Connection.AwaitingReply.Add(Message);
             Enqueue(Instance, Connection.ConnectionPort, Message);
             return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // For a message without an answer to a server that answers later, which is never refused for want of room.
+        internal static bool PostHost(BinaryEmulator Instance, AlpcConnection Connection, byte[] Data)
+        {
+            if (Connection.State != AlpcConnectionState.Connected || Connection.Remote?.Waiting == null || Data.Length > MaxDataLength)
+                return false;
+
+            AlpcMessage Message = NewMessage(Instance, Connection, LpcRequest, Data);
+            Message.Sequence = ++Connection.NextSequence;
+            return SendRemote(Instance, Connection, Message, WaitsForReply: false, Timeout: null) == NTSTATUS.STATUS_SUCCESS;
         }
 
         internal static NTSTATUS CreateSecurityContext(BinaryEmulator Instance, ulong PortHandle, uint Flags, ulong AttributePtr)
