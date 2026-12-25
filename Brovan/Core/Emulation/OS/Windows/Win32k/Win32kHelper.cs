@@ -13150,6 +13150,32 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
+        // NT: ValidateParents, which ends at the first parent that clips its children.
+        private static void ValidateParents(BinaryEmulator Instance, WinWindow Window)
+        {
+            GetScreenRects(Instance, Window, out GdiClipRect Drawn, out _);
+            if (IsEmpty(Drawn) || !IntersectWithParents(Instance, Window, ref Drawn))
+                return;
+
+            WinWindow Parent = Window;
+            for (int Depth = 0; Depth < MaxWindowTreeDepth; Depth++)
+            {
+                Parent = Parent.ParentHwnd == 0 ? null : Instance.WinHelper.GetWindow(Parent.ParentHwnd);
+                if (Parent == null || (Parent.Style & WindowStyleClipChildren) != 0)
+                    return;
+
+                if (!Parent.PaintPending)
+                    continue;
+
+                List<GdiClipRect> Hole = new List<GdiClipRect> { Drawn };
+                IntersectShapes(Instance, Window, Hole);
+                if (Hole.Count == 0)
+                    return;
+
+                InternalInvalidate(Instance, Parent, Hole, RDW_VALIDATE | RDW_NOCHILDREN);
+            }
+        }
+
         internal static bool ContinueUpdateWindow(BinaryEmulator Instance, WinUpdateWindow Update, out ulong Value)
         {
             Value = Update.Result;
@@ -13161,6 +13187,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 {
                     continue;
                 }
+
+                if (Window.PaintPending)
+                    ValidateParents(Instance, Window);
 
                 Window.Dirty = false;
                 if (InvokeWindowProc(Instance, Window.Hwnd, Window.WndProc, WM_PAINT, 0, 0, Update))
