@@ -865,7 +865,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ActivateWindow(Instance, Window, false);
         }
 
-        private const uint SwpNoSendChanging = 0x0400;
+        internal const uint SwpNoSendChanging = 0x0400;
         internal const uint SwpNoClientSize = 0x0800;
         internal const uint SwpNoClientMove = 0x1000;
         private const uint SwpNothingChanged = 0x1807;
@@ -1051,7 +1051,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return (Flags & SwpShowWindow) == 0 ? Flags | SwpNoRedraw : Flags;
         }
 
-        private static void ReadWindowPos(BinaryEmulator Instance, ulong Address, ref Win32kDeferredWindowPos Position)
+        internal static void ReadWindowPos(BinaryEmulator Instance, ulong Address, ref Win32kDeferredWindowPos Position)
         {
             uint PointerSize = (uint)Instance.WinHelper.PointerSize;
             int Size = PointerSize == 8 ? WindowPosStructSize : WindowPosStructSize32;

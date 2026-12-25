@@ -13,6 +13,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
+            if (Win32kRoutine.TryContinue(Instance, out NTSTATUS Status))
+                return Status;
+
             ulong Handle = Instance.WinHelper.GetArg(0);
             uint Item = (uint)Instance.WinHelper.GetArg(1);
             bool ByPosition = (uint)Instance.WinHelper.GetArg(2) != 0;
@@ -20,8 +23,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong InfoPtr = Instance.WinHelper.GetArg(4);
             ulong TextPtr = Instance.WinHelper.GetArg(5);
 
-            Instance.SetBooleanSyscallReturn(Apply(Instance, Handle, Item, ByPosition, InsertItem, InfoPtr, TextPtr));
-            return NTSTATUS.STATUS_SUCCESS;
+            return MenuLoop.Answer(Instance, Apply(Instance, Handle, Item, ByPosition, InsertItem, InfoPtr, TextPtr) ? 1u : 0);
         }
 
         private static bool Apply(BinaryEmulator Instance, ulong Handle, uint Item, bool ByPosition, bool InsertItem, ulong InfoPtr,

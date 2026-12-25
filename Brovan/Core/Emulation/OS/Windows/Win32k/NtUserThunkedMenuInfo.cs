@@ -9,6 +9,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
+            if (Win32kRoutine.TryContinue(Instance, out NTSTATUS Status))
+                return Status;
+
             ulong Handle = Instance.WinHelper.GetArg(0);
             ulong InfoPtr = Instance.WinHelper.GetArg(1);
             bool Is64 = Instance.WinHelper.PointerSize == 8;
@@ -33,8 +36,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Result)
                 Win32kMenu.SetMenuInfo(Instance, Menu, Mask, Style, MaxHeight, Background, HelpId, MenuData);
 
-            Instance.SetBooleanSyscallReturn(Result);
-            return NTSTATUS.STATUS_SUCCESS;
+            return MenuLoop.Answer(Instance, Result ? 1u : 0);
         }
     }
 }

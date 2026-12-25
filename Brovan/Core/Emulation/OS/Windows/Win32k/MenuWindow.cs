@@ -96,6 +96,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         private static void Measure(BinaryEmulator Instance, MenuPopup Popup, in GdiClipRect Bounds, out int Width, out int Height)
         {
+            Popup.Menu.Notify = Popup.Loop.NotifyHandle;
             Win32kMenu.ComputePopup(Instance, Popup.Window, Popup.Menu, Bounds.Bottom - Bounds.Top, out Width, out Height);
             Width += 2 * FrameWidth;
             Height += 2 * FrameWidth;
@@ -105,10 +106,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static void Place(BinaryEmulator Instance, MenuPopup Popup, int Horizontal, int Vertical, bool PreferVertical, bool UseWorkArea,
             int X, int Y, in GdiClipRect? Exclude, out GdiClipRect Rect)
         {
+            Measure(Instance, Popup, Win32kDpi.GetScreenRect(Popup.Window.DpiContext), out int Width, out int Height);
+            Rect = FindPlace(Popup, Width, Height, Horizontal, Vertical, PreferVertical, UseWorkArea, X, Y, Exclude);
+        }
+
+        // NT: MN_SIZEWINDOW leaves the frame out when it looks for the place.
+        internal static void PlaceAgain(BinaryEmulator Instance, MenuPopup Popup, out GdiClipRect Rect)
+        {
+            Win32kHelper.GetScreenRects(Instance, Popup.Window, out GdiClipRect Old, out _);
+            Measure(Instance, Popup, Win32kDpi.GetScreenRect(Popup.Window.DpiContext), out int Width, out int Height);
+            GdiClipRect Place = FindPlace(Popup, Width - 2 * FrameWidth, Height - 2 * FrameWidth, 1, 1, false, false, Old.Left, Old.Top, null);
+            Rect = MakeRect(Place.Left, Place.Top, Width, Height);
+        }
+
+        private static GdiClipRect FindPlace(MenuPopup Popup, int Width, int Height, int Horizontal, int Vertical, bool PreferVertical, bool UseWorkArea,
+            int X, int Y, in GdiClipRect? Exclude)
+        {
             GdiClipRect Screen = Win32kDpi.GetScreenRect(Popup.Window.DpiContext);
             GdiClipRect Work = Win32kDpi.GetWorkArea(Popup.Window.DpiContext);
-            Measure(Instance, Popup, Screen, out int Width, out int Height);
-
             (int PointX, int PointY) = (X, Y);
             X = Win32kHelper.SaturatingAdd(X, Horizontal < 0 ? -Width : Horizontal == 0 ? -Width / 2 : 0);
             Y = Win32kHelper.SaturatingAdd(Y, Vertical < 0 ? -Height : Vertical == 0 ? -Height / 2 : 0);
@@ -126,9 +141,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Y = Vertical == 0 || (long)Y - Height < Bounds.Top || Y >= Bounds.Bottom ? Bounds.Bottom - Height : Y - Height;
             Y = Math.Max(Y, Bounds.Top);
 
-            Rect = MakeRect(X, Y, Width, Height);
+            GdiClipRect Rect = MakeRect(X, Y, Width, Height);
             if (Win32kHelper.IsEmpty(Win32kHelper.Intersect(Rect, Avoid)))
-                return;
+                return Rect;
 
             for (int Try = 0; Try < 4; Try++)
             {
@@ -139,11 +154,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     : MakeRect(X, Before ? Avoid.Top - Height : Avoid.Bottom, Width, Height);
                 bool Fits = Sideways ? Beside.Left >= Work.Left && Beside.Right <= Work.Right : Beside.Top >= Work.Top && Beside.Bottom <= Work.Bottom;
                 if (Fits && Win32kHelper.IsEmpty(Win32kHelper.Intersect(Beside, Avoid)))
-                {
-                    Rect = Beside;
-                    return;
-                }
+                    return Beside;
             }
+
+            return Rect;
         }
 
         // NT: xxxMNPositionHierarchy.
@@ -260,6 +274,19 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     Result = Popup.Gone ? 0 : Popup.Menu.Handle;
                     break;
 
+                // The procedure of this class in user32 leaves the default to win32k.
+                case Win32kHelper.WM_WINDOWPOSCHANGED:
+                    Win32kHelper.Win32kDeferredWindowPos Position = default;
+                    Win32kHelper.ReadWindowPos(Instance, LParam, ref Position);
+                    Status = Win32kRoutine.Start(Instance, _ => TellPlace(Instance, Window, Position.Flags));
+                    return true;
+
+                // NT moves the open submenu without SWP_NOACTIVATE, and the activation ends the menu.
+                case Win32kHelper.WM_MOVE or Win32kHelper.WM_SIZE when Popup.Next is { Gone: false, Window: not null } Next && Popup.Item(Popup.Dropped) != null:
+                    PlaceBeside(Instance, Popup, Popup.Dropped, Next, out GdiClipRect Place);
+                    Status = Win32kRoutine.Start(Instance, _ => Move(Next, Place));
+                    return true;
+
                 case Win32kHelper.WM_NCDESTROY when Popup.OwesUninit || Popup.Next != null:
                     Status = Win32kRoutine.Start(Instance, Routine => Popup.Loop.CloseDestroyed(Routine, Popup));
                     return true;
@@ -270,6 +297,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Instance.SetRawSyscallReturn(Result);
             return true;
+        }
+
+        // NT: xxxHandleWindowPosChanged.
+        private static IEnumerator<RoutineStep> TellPlace(BinaryEmulator Instance, WinWindow Window, uint Flags)
+        {
+            if ((Flags & Win32kHelper.SwpNoClientMove) == 0)
+            {
+                Win32kHelper.GetScreenRects(Instance, Window, out _, out GdiClipRect Client);
+                yield return RoutineStep.Send(Window.Hwnd, Win32kHelper.WM_MOVE, 0, HostEventQueue.MakeLParam(Client.Left, Client.Top));
+            }
+
+            if ((Flags & Win32kHelper.SwpNoClientSize) == 0 && !Window.Destroyed)
+            {
+                Win32kHelper.GetClientSize(Instance, Window, out int Width, out int Height);
+                yield return RoutineStep.Send(Window.Hwnd, Win32kHelper.WM_SIZE, 0, HostEventQueue.MakeLParam(Width, Height));
+            }
+        }
+
+        private static IEnumerator<RoutineStep> Move(MenuPopup Popup, GdiClipRect Place)
+        {
+            const int Flags = (int)(Win32kHelper.SwpNoSize | Win32kHelper.SwpNoZOrder | Win32kHelper.SwpNoSendChanging);
+            yield return RoutineStep.Do(E => Show(E, Popup, Place, Flags));
         }
 
         private static IEnumerator<RoutineStep> Paint(BinaryEmulator Instance, WinWindow Window)

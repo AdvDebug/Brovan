@@ -182,11 +182,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             public readonly List<(ulong Address, uint Bytes)> SpareBlocks = new();
             public ulong HeapCharged;
             public ulong Walks;
+
+            // What the current syscall changed. MenuLoop.Answer empties it.
+            public readonly List<MenuPopup> ChangedPopups = new();
         }
 
         private static readonly ConditionalWeakTable<BinaryEmulator, MenuState> States = new();
 
         private static MenuState GetState(BinaryEmulator Instance) => States.GetValue(Instance, static _ => new MenuState());
+
+        internal static List<MenuPopup> GetChangedPopups(BinaryEmulator Instance) => GetState(Instance).ChangedPopups;
 
         internal static WinMenu Get(BinaryEmulator Instance, ulong Handle)
         {
@@ -426,7 +431,22 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if ((Menu.Flags & MenuFlagRightToLeft) != 0 || ((NewItem.Type & MftRightOrder) != 0 && (NewItem.Type & MftBitmap) == 0))
                 NewItem.Type |= MftRightOrder | MftRightJustify;
 
+            MenuPopup Shown = MenuLoop.FindShown(Instance, Menu);
+            if (Position < Menu.Items.Count - 1)
+                Shown?.ShiftItems(Position, Inserted: true);
+            if (Redraws(Info))
+                NoteChange(Instance, Shown);
             return Publish(Instance, Menu);
+        }
+
+        // NT: SetLPITEMInfoNoRedraw. A new type alone does not redraw an open menu.
+        private static bool Redraws(in MenuItemInfo Info)
+            => (Info.Mask & (MiimState | MiimString | MiimBitmap)) != 0 || ((Info.Mask & MiimFType) != 0 && (Info.Type & MftOwnerDraw) != 0);
+
+        private static void NoteChange(BinaryEmulator Instance, MenuPopup Shown)
+        {
+            if (Shown != null)
+                GetChangedPopups(Instance).Add(Shown);
         }
 
         // NT: a menu bar keeps the MDI child's system icon first and its window buttons last.
@@ -472,6 +492,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return false;
 
             bool Result = SetItemInfo(Instance, Owner, Owner.Items[Index], Info, Text);
+            if (Result && Redraws(Info))
+                NoteChange(Instance, MenuLoop.FindShown(Instance, Owner));
             return Publish(Instance, Owner, Resizes: (Info.Mask & (MiimState | MiimFType | MiimString | MiimBitmap)) != 0) && Result;
         }
 
@@ -682,6 +704,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             ReleaseSubMenu(Instance, Owner, Removed, Delete);
             Owner.Items.RemoveAt(Index);
+            MenuPopup Shown = MenuLoop.FindShown(Instance, Owner);
+            Shown?.ShiftItems(Index, Inserted: false);
+            NoteChange(Instance, Shown);
             Publish(Instance, Owner);
             return true;
         }
@@ -695,14 +720,24 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return false;
         }
 
-        // NtUserEnableMenuItem and NtUserCheckMenuItem set the state bits in Mask and answer their previous value, or -1.
-        internal static uint ChangeItemState(BinaryEmulator Instance, ulong Handle, uint Item, uint Flags, uint Mask)
+        // NT: xxxEnableMenuItem.
+        internal static uint EnableItem(BinaryEmulator Instance, ulong Handle, uint Item, uint Flags)
         {
+            uint Previous = ChangeItemState(Instance, Handle, Item, Flags, MfsDisabledGrayed, out WinMenu Owner);
+            if (Owner != null && Previous != (Flags & MfsDisabledGrayed))
+                NoteChange(Instance, MenuLoop.FindShown(Instance, Owner));
+            return Previous;
+        }
+
+        // NtUserEnableMenuItem and NtUserCheckMenuItem set the state bits in Mask and answer their previous value, or -1.
+        internal static uint ChangeItemState(BinaryEmulator Instance, ulong Handle, uint Item, uint Flags, uint Mask, out WinMenu Owner)
+        {
+            Owner = null;
             if (!AreItemFlagsValid(Instance, Flags))
                 return uint.MaxValue;
 
             WinMenu Menu = Validate(Instance, Handle);
-            if (Menu == null || !TryLookUp(Instance, Menu, Item, (Flags & MfByPosition) != 0, out WinMenu Owner, out int Index))
+            if (Menu == null || !TryLookUp(Instance, Menu, Item, (Flags & MfByPosition) != 0, out Owner, out int Index))
                 return uint.MaxValue;
 
             WinMenuItem Target = Owner.Items[Index];
@@ -735,7 +770,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Menu.Flags |= MenuFlagHasDefault;
             }
 
-            return Publish(Instance, Menu);
+            return Publish(Instance, Menu, Resizes: false);
         }
 
         private const uint MimMaxHeight = 0x01;
@@ -779,6 +814,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 }
             }
 
+            if ((Mask & (MimStyle | MimMaxHeight)) != 0)
+                Menu.Width = Menu.Height = 0;
+            if ((Mask & (MimStyle | MimMaxHeight | MimBackground)) != 0)
+                NoteChange(Instance, MenuLoop.FindShown(Instance, Menu));
             PublishHeader(Instance, Menu);
         }
 
@@ -1734,7 +1773,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             SetDefaultItem(Instance, Menu, Window.Minimized ? Win32kHelper.ScRestore : Win32kHelper.ScClose, ByPosition: false);
 
             void Enable(uint Command, bool Enabled) =>
-                ChangeItemState(Instance, Menu.Handle, Command, Enabled ? 0 : MfsDisabledGrayed, MfsDisabledGrayed);
+                ChangeItemState(Instance, Menu.Handle, Command, Enabled ? 0 : MfsDisabledGrayed, MfsDisabledGrayed, out _);
         }
 
         internal static ulong SystemSubMenu(BinaryEmulator Instance, WinWindow Window)

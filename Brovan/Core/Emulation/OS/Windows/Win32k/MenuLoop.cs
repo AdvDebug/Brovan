@@ -55,6 +55,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             IsSystemMenu = !IsSystemMenu;
         }
 
+        // NT looks at an inserted item without a sign, so a popup that has no item selected gets its first one.
+        internal void ShiftItems(int From, bool Inserted)
+        {
+            Selected = Shift(Selected);
+            if (HierarchyDropped)
+                Dropped = Shift(Dropped);
+
+            int Shift(int Index) => Inserted ? ((uint)Index >= (uint)From ? Index + 1 : Index) : Index == From ? -1 : Index > From ? Index - 1 : Index;
+        }
+
         internal WinMenuItem Item(int Index) => Menu != null && (uint)Index < (uint)Menu.Items.Count ? Menu.Items[Index] : null;
 
         // Runs no guest code. The loop finds the popup gone.
@@ -247,6 +257,64 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Of(Thread) is { } Loop)
                     Win32kHelper.PostNotification(Instance, Loop.Notify, Win32kHelper.WM_CANCELMODE, 0, 0, WithoutSender: true);
             }
+        }
+
+        // NT: MNGetPopupFromMenu.
+        internal static MenuPopup FindShown(BinaryEmulator Instance, WinMenu Menu)
+        {
+            if (Menu.Notify == 0 || Instance.WinHelper.GetWindow(Menu.Notify) is not { } Window
+                || !Instance.Threads.TryGetValue(Window.OwnerThreadId, out EmulatedThread Thread) || Of(Thread) is not { Inside: true } Loop)
+            {
+                return null;
+            }
+
+            MenuPopup Popup = Loop.Root;
+            while (Popup != null && Popup.Menu != Menu)
+                Popup = Popup.Next;
+            return Popup is { IsMenuBar: false, Gone: false } ? Popup : null;
+        }
+
+        // Ends a syscall that can change a menu. NT brings the popups that show it up to date first.
+        internal static NTSTATUS Answer(BinaryEmulator Instance, ulong Result)
+        {
+            List<MenuPopup> Changed = Win32kMenu.GetChangedPopups(Instance);
+            if (Changed.Count == 0)
+            {
+                Instance.SetRawSyscallReturn(Result);
+                return NTSTATUS.STATUS_SUCCESS;
+            }
+
+            MenuPopup[] Popups = Changed.ToArray();
+            Changed.Clear();
+            return Win32kRoutine.Start(Instance, Routine => UpdateShown(Routine, Popups, Result));
+        }
+
+        private static IEnumerator<RoutineStep> UpdateShown(Win32kRoutine R, MenuPopup[] Popups, ulong Result)
+        {
+            foreach (MenuPopup Popup in Popups)
+                yield return RoutineStep.Call(Popup.Loop.Update(Popup));
+            R.ReturnValue = Result;
+        }
+
+        // NT: xxxMNUpdateShownMenu, which scrolls the items below an inserted one.
+        private IEnumerator<RoutineStep> Update(MenuPopup Popup)
+        {
+            if (Popup.Gone)
+                yield break;
+
+            if (Popup.Menu.Width == 0)
+            {
+                yield return RoutineStep.Call(MenuDrawing.MeasureItems(Instance, Popup.Menu, Notify, Win32kMenu.GetMetrics(Instance, Popup.Window).FontHeight));
+                if (Popup.Gone)
+                    yield break;
+
+                uint Flags = Win32kHelper.SwpNoZOrder | Win32kHelper.SwpNoActivate | (Popup.Window.Visible ? 0 : Win32kHelper.SwpNoMove);
+                MenuWindow.PlaceAgain(Instance, Popup, out GdiClipRect Rect);
+                yield return RoutineStep.Do(E => MenuWindow.Show(E, Popup, Rect, (int)Flags));
+            }
+
+            if (!Popup.Gone)
+                Win32kHelper.InvalidateWholeWindow(Instance, Popup.Window);
         }
 
         // NT: QF_ACTIVATIONCHANGE ends a menu, also when it is the window of the menu that becomes active.
