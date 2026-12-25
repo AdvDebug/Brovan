@@ -1034,6 +1034,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (Win32k.Win32kHelper.TryGetWindowBelow(Emulator, Hwnd, Input.X, Input.Y, out ulong Below))
                 {
+                    if (!Win32k.Win32kHelper.IsOwnedByCurrentThread(Emulator, Emulator.WinHelper.GetWindow(Below)))
+                    {
+                        Win32k.Win32kHelper.HandInputOver(Emulator, Input, Below);
+                        return false;
+                    }
+
                     Hwnd = Below;
                     if (Ask(Emulator))
                         return true;

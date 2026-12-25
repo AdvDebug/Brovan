@@ -8212,7 +8212,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 GetClientScreenOrigin(Instance, Under.Hwnd, out int Left, out int Top);
                 ulong LParam = HostEventQueue.MakeLParam(X - Left, Y - Top);
-                ulong Target = ResolveInputTarget(Instance, Under.Hwnd, Input.Message, Input.X, Input.Y, ref LParam);
+                ulong Target = ResolveInputTarget(Instance, Under.Hwnd, Input.Message, Input.X, Input.Y, true, ref LParam);
                 bool AsksHit = AsksForHit(Instance, Target, Input.Message);
                 RemoveMessageAt(State, Index, new Win32kMessage(Target, Input.Message, Input.WParam, LParam, Input.Time, Input.X, Input.Y, IsInput: true,
                     AsksHit: AsksHit, Serial: ++State.LastInputSerial, ExtraInfo: Input.ExtraInfo));
@@ -8580,7 +8580,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             return HookEntered || Instance.WriteMemory(MessagePtr, Event.Data);
         }
 
-        // The window behind one that answered HTTRANSPARENT, when the same thread owns it.
+        // The window behind one that answered HTTRANSPARENT.
         internal static bool TryGetWindowBelow(BinaryEmulator Instance, ulong Hwnd, int X, int Y, out ulong Below)
         {
             Below = 0;
@@ -8590,34 +8590,54 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             (X, Y) = PointIn(Parent, X, Y);
             Instance.WinHelper.GetSurfaceOrigin(Parent.Hwnd, out _, out _, out ulong Root);
             GetContentOrigin(Instance, Instance.WinHelper.GetWindow(Root), out int Left, out int Top);
-            Below = ChildFromPoint(Instance, Parent.Hwnd, X - Left, Y - Top, 0, Parent.Children.IndexOf(Hwnd) + 1);
-            return Instance.WinHelper.GetWindow(Below) is { } Window && IsOwnedByCurrentThread(Instance, Window);
+            Below = ChildFromPoint(Instance, Parent.Hwnd, X - Left, Y - Top, 0, true, Parent.Children.IndexOf(Hwnd) + 1);
+            return Instance.WinHelper.GetWindow(Below) != null;
         }
 
-        // The queued input becomes what its hit makes of it. NT skips input that hit nothing.
-        internal static void AnswerHit(BinaryEmulator Instance, in Win32kMessage Input, ulong Hwnd, uint Hit)
+        // NT: the thread of the window asks it when it reads the input.
+        internal static void HandInputOver(BinaryEmulator Instance, in Win32kMessage Input, ulong Hwnd)
         {
-            Win32kState State = GetState(Instance);
-            Win32kMessageQueue Queue = State.MessageQueue;
-            State.QueuedWakeBitsValid = false;
-            if (Hit is HtBottomLeft or HtBottomRight && Instance.WinHelper.GetWindow(Hwnd) is { } Window
-                && Hit == ((Window.ExStyle & WindowExStyleLayoutRtl) != 0 ? HtBottomLeft : HtBottomRight) && GetSizedFrame(Instance, Window) is { } Sized)
-            {
-                Hwnd = Sized.Hwnd;
-                Instance.NoteScanPost();
-                Instance.WakeSignal.Bump();
-            }
+            GetState(Instance).QueuedWakeBitsValid = false;
+            ReplaceInput(Instance, Input, new Win32kMessage(Hwnd, Input.Message, Input.WParam, Input.LParam, Input.Time, Input.X, Input.Y, IsInput: true, AsksHit: true,
+                Serial: Input.Serial, ExtraInfo: Input.ExtraInfo));
+            Instance.NoteScanPost();
+            Instance.WakeSignal.Bump();
+        }
 
+        // Null takes the input away.
+        private static void ReplaceInput(BinaryEmulator Instance, in Win32kMessage Input, Win32kMessage? Replacement)
+        {
+            Win32kMessageQueue Queue = GetState(Instance).MessageQueue;
             int Count = Queue.Count;
             for (int i = 0; i < Count; i++)
             {
                 Win32kMessage Message = Queue.Dequeue();
                 if (Message.Serial != Input.Serial)
                     Queue.Enqueue(Message);
-                else if (Hit != HtNowhere && Hit != HtError)
-                    Queue.Enqueue(ApplyHit(Instance, Input, Hwnd, Hit));
+                else if (Replacement is { } Changed)
+                    Queue.Enqueue(Changed);
+            }
+        }
+
+        // NT: SizeBoxHwnd. The grip in the corner of a window belongs to the frame that it sizes.
+        internal static ulong GetGripOwner(BinaryEmulator Instance, ulong Hwnd, uint Hit)
+            => Hit is HtBottomLeft or HtBottomRight && Instance.WinHelper.GetWindow(Hwnd) is { } Window
+                && Hit == ((Window.ExStyle & WindowExStyleLayoutRtl) != 0 ? HtBottomLeft : HtBottomRight) ? GetSizedFrame(Instance, Window)?.Hwnd ?? Hwnd : Hwnd;
+
+        // The queued input becomes what its hit makes of it. NT skips input that hit nothing.
+        internal static void AnswerHit(BinaryEmulator Instance, in Win32kMessage Input, ulong Hwnd, uint Hit)
+        {
+            Win32kState State = GetState(Instance);
+            State.QueuedWakeBitsValid = false;
+            ulong Owner = GetGripOwner(Instance, Hwnd, Hit);
+            if (Owner != Hwnd)
+            {
+                Hwnd = Owner;
+                Instance.NoteScanPost();
+                Instance.WakeSignal.Bump();
             }
 
+            ReplaceInput(Instance, Input, Hit is HtNowhere or HtError ? null : ApplyHit(Instance, Input, Hwnd, Hit));
             State.Track.Settle(Instance);
         }
 
@@ -9562,7 +9582,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     return;
 
                 (int X, int Y) = IsWheel(Message) ? HostPointOnScreen(Instance, Root, in Event) : (State.CursorScreenX, State.CursorScreenY);
-                ulong Target = ResolveInputTarget(Instance, Root, Message, X, Y, ref LParam);
+                ulong Target = ResolveInputTarget(Instance, Root, Message, X, Y, !State.MouseInPointer, ref LParam);
                 bool WaitsForReader = Event.Outside || IsPointerInput(Message) && GetCaptureWindow(Instance) != 0;
                 PostInput(Instance, State, Target, Message, WParam, LParam, Event with { Outside = WaitsForReader }, !WaitsForReader && AsksForHit(Instance, Target, Message));
 
@@ -10406,7 +10426,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 ulong WParam = Message == WM_XBUTTONUP ? (ulong)(Vk - VkXButton1 + 1) << 16 : 0;
                 ulong LParam = Position;
                 if (Win32kRawInput.DeliverHostEvent(Instance, Foreground, Message, WParam, LParam))
-                    PostRelease(Instance, State, ResolveInputTarget(Instance, Foreground, Message, State.CursorScreenX, State.CursorScreenY, ref LParam), Message, WParam, LParam);
+                    PostRelease(Instance, State, ResolveInputTarget(Instance, Foreground, Message, State.CursorScreenX, State.CursorScreenY, false, ref LParam), Message, WParam, LParam);
             }
         }
 
@@ -10444,13 +10464,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                 ulong LParam = ReleaseLParam;
                 if (Win32kRawInput.DeliverHostEvent(Instance, Foreground, Message, (ulong)Vk, LParam))
-                    PostRelease(Instance, State, ResolveInputTarget(Instance, Foreground, Message, 0, 0, ref LParam), Message, (ulong)Vk, LParam);
+                    PostRelease(Instance, State, ResolveInputTarget(Instance, Foreground, Message, 0, 0, false, ref LParam), Message, (ulong)Vk, LParam);
             }
         }
 
         // Wheel coordinates are in screen space. Other mouse coordinates are relative to Root.
         // ScreenX and ScreenY are the pointer in real pixels. LParam has it in the client area of Root, and gets it in the one of the target.
-        private static ulong ResolveInputTarget(BinaryEmulator Instance, ulong Root, uint Message, int ScreenX, int ScreenY, ref ulong LParam)
+        // Asked says that the reader asks the target for its hit.
+        private static ulong ResolveInputTarget(BinaryEmulator Instance, ulong Root, uint Message, int ScreenX, int ScreenY, bool Asked, ref ulong LParam)
         {
             if (Message >= WM_KEYDOWN && Message <= WM_SYSCHAR)
             {
@@ -10464,7 +10485,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (ScreenX, ScreenY) = PointIn(Instance.WinHelper.GetWindow(Root), ScreenX, ScreenY);
                 LParam = HostEventQueue.MakeLParam(ScreenX, ScreenY);
                 GetClientScreenOrigin(Instance, Root, out int OriginX, out int OriginY);
-                return WindowFromClientPoint(Instance, Root, ScreenX - OriginX, ScreenY - OriginY);
+                return WindowFromClientPoint(Instance, Root, ScreenX - OriginX, ScreenY - OriginY, false);
             }
 
             // NT sends every button to the capture window, or else to the window under the point (ProcessMouseButton).
@@ -10477,7 +10498,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Capture = GetCaptureWindow(Instance);
             ulong Target = Capture != 0 && Instance.WinHelper.GetWindow(Capture) != null
                 ? Capture
-                : WindowFromClientPoint(Instance, Root, X, Y);
+                : WindowFromClientPoint(Instance, Root, X, Y, Asked);
 
             if (Target == Root)
                 return Root;
@@ -10496,14 +10517,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Y += OffsetY;
         }
 
-        private static ulong WindowFromClientPoint(BinaryEmulator Instance, ulong Root, int X, int Y)
+        private static ulong WindowFromClientPoint(BinaryEmulator Instance, ulong Root, int X, int Y, bool Asked)
         {
             Instance.WinHelper.GetSurfaceOrigin(Root, out int ClientX, out int ClientY);
-            return ChildFromPoint(Instance, Root, X + ClientX, Y + ClientY, 0);
+            return ChildFromPoint(Instance, Root, X + ClientX, Y + ClientY, 0, Asked);
         }
 
         // X and Y are on the surface of the top level window, which starts above the client area when there is a menu bar.
-        private static ulong ChildFromPoint(BinaryEmulator Instance, ulong Hwnd, int X, int Y, int Depth, int First = 0)
+        private static ulong ChildFromPoint(BinaryEmulator Instance, ulong Hwnd, int X, int Y, int Depth, bool Asked, int First = 0)
         {
             if (Depth >= MaxWindowTreeDepth)
                 return Hwnd;
@@ -10522,8 +10543,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (X < ChildX || Y < ChildY || X >= ChildX + (int)Child.Width || Y >= ChildY + (int)Child.Height || !IsInShape(Child, X - ChildX, Y - ChildY))
                     continue;
 
-                ulong Hit = ChildFromPoint(Instance, Child.Hwnd, X, Y, Depth + 1);
-                if (Hit == Child.Hwnd && IsHitTransparent(Child))
+                ulong Hit = ChildFromPoint(Instance, Child.Hwnd, X, Y, Depth + 1, Asked);
+                if (Hit == Child.Hwnd && !Asked && IsHitTransparent(Instance, Child))
                     continue;
 
                 return Hit;
@@ -10542,8 +10563,12 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         // NT: the user32 and comctl32 control procedures answer WM_NCHITTEST with HTTRANSPARENT for a group box
         // and for a Static without SS_NOTIFY, so the hit test goes on to the sibling below.
-        private static bool IsHitTransparent(WinWindow Window)
+        private static bool IsHitTransparent(BinaryEmulator Instance, WinWindow Window)
         {
+            WinWindowClass Class = Instance.WinHelper.GetWindowClass(Window.ClassAtom);
+            if (Class == null || Instance.WinHelper.GetProcedureOfKind(Class.WndProc, MaskFunctionId(Class.FunctionId), Window.Ansi) != Window.WndProc)
+                return false;
+
             if (IsGroupBox(Window))
                 return true;
 
@@ -11493,30 +11518,45 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        internal static ulong WindowFromPoint(BinaryEmulator Instance, int X, int Y) => WindowFromPoint(Instance, 0, X, Y, 0);
+        // NT: xxxWindowHitTest2. Asked gets the windows to ask, in this order. The result comes after them and is not asked.
+        internal static ulong CollectFromPoint(BinaryEmulator Instance, int X, int Y, List<ulong> Asked)
+            => CollectFromPoint(Instance, 0, X, Y, Asked, 0);
 
-        private static ulong WindowFromPoint(BinaryEmulator Instance, ulong ParentHwnd, int X, int Y, int Depth)
+        private static ulong CollectFromPoint(BinaryEmulator Instance, ulong ParentHwnd, int X, int Y, List<ulong> Asked, int Depth)
         {
-            if (Depth >= MaxWindowTreeDepth)
-                return 0;
-
             List<ulong> Row = new List<ulong>();
             Instance.WinHelper.GetSessionRow(ParentHwnd, Row);
             foreach (ulong Hwnd in Row)
             {
-                WinWindow Window = Instance.WinHelper.GetSessionWindow(Hwnd);
-                if (!ContainsPoint(Instance, Window, X, Y))
-                    continue;
-
-                ulong Hit = WindowFromPoint(Instance, Hwnd, X, Y, Depth + 1);
-                if (Hit != 0)
-                    return Hit;
-
-                // NT sends WM_NCHITTEST only to windows of the calling thread.
-                if (!IsOwnedByCurrentThread(Instance, Window) || !IsHitTransparent(Window))
-                    return Hwnd;
+                ulong Last = CollectFromPoint(Instance, Instance.WinHelper.GetSessionWindow(Hwnd), X, Y, Asked, Depth);
+                if (Last != 0)
+                    return Last;
             }
 
+            return 0;
+        }
+
+        private static ulong CollectFromPoint(BinaryEmulator Instance, WinWindow Window, int X, int Y, List<ulong> Asked, int Depth)
+        {
+            if (Depth >= MaxWindowTreeDepth || !ContainsPoint(Instance, Window, X, Y))
+                return 0;
+
+            if ((Window.Style & WindowStyleDisabled) != 0)
+                return IsChild(Window) ? 0 : Window.Hwnd;
+
+            (int InWindowX, int InWindowY) = PointIn(Window, X, Y);
+            GetScreenRects(Instance, Window, out _, out GdiClipRect Client);
+            if (RectContains(Client, InWindowX, InWindowY))
+            {
+                ulong Last = CollectFromPoint(Instance, Window.Hwnd, X, Y, Asked, Depth + 1);
+                if (Last != 0)
+                    return Last;
+            }
+
+            if (!IsOwnedByCurrentThread(Instance, Window))
+                return Window.Hwnd;
+
+            Asked.Add(Window.Hwnd);
             return 0;
         }
 
