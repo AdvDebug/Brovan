@@ -56,9 +56,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             if (OutBuffer == 0)
             {
-                int Natural = IsBitmap && Bitmap.DibSection ? (Wide ? DibSection64Size : DibSection32Size) : Size;
+                // NT: a DIB section says the size of a BITMAP here too (GreExtGetObjectW).
                 Instance.SetLastWinError(0);
-                Instance.SetRawSyscallReturn((ulong)Natural);
+                Instance.SetRawSyscallReturn((ulong)(IsBitmap ? BitmapSize : Size));
                 return NTSTATUS.STATUS_SUCCESS;
             }
 

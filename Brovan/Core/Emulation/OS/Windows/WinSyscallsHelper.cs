@@ -6954,6 +6954,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int DcAttrBreakExtraOffset = 0x11C;
         internal const int DcAttrBreakCountOffset = 0x120;
         private const uint MapModeText = 1;
+        private const int DcAttrFlagsOffset = 0x00;
+        private const uint DcAttrDibSectionSelected = 0x1;
         private const int DcAttrDirtyOffset = 0x98;
         private const int DcAttrBackgroundRealizedOffset = 0xB0;
         private const int DcAttrBackgroundColorOffset = 0xB4;
@@ -7242,6 +7244,17 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Emulator._emulator.WriteMemory(DcAttr + (ulong)RealizedOffset, Color & DcAttrRealizedColorMask, 4);
             Emulator._emulator.WriteMemory(DcAttr + DcAttrDirtyOffset, Emulator.ReadMemoryUInt(DcAttr + DcAttrDirtyOffset) | Dirty, 4);
+        }
+
+        // NT: CreateCompatibleBitmap in gdi32full makes a DIB section itself when the DC has one selected, and reads this bit.
+        internal void PublishDcDibSection(ulong Hdc, bool Selected)
+        {
+            ulong DcAttr = GetDcAttributeAddress(Hdc);
+            if (DcAttr == 0)
+                return;
+
+            uint Flags = Emulator.ReadMemoryUInt(DcAttr + DcAttrFlagsOffset) & ~DcAttrDibSectionSelected;
+            Emulator._emulator.WriteMemory(DcAttr + DcAttrFlagsOffset, Selected ? Flags | DcAttrDibSectionSelected : Flags, 4);
         }
 
         // DC_ATTR holds the alignment GDI applies, with TA_RIGHT already flipped for a right-to-left layout.

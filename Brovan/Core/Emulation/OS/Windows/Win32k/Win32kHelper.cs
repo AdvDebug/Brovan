@@ -1958,6 +1958,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Old = Dc.SelectedBitmap;
             Previous = Old != 0 ? Old : EnsureStockBitmap(Instance);
             Dc.SelectedBitmap = Bitmap;
+            Instance.WinHelper.PublishDcDibSection(Hdc, TryGetBitmap(Instance, Bitmap, out Win32kBitmap Selected) && Selected.DibSection);
             HoldObject(Instance, Hdc, Bitmap);
             DropObject(Instance, Old);
             PublishDcVisibleArea(Instance, Hdc);
