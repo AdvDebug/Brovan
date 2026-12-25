@@ -1077,6 +1077,34 @@ static bool brovmem_adopted_range_free(const uint8_t *host, uint64_t size)
     return true;
 }
 
+/* A mapping shows whole pages, so the last page of a file counts whole. The file can have grown since its first adoption. */
+static bool brovmem_source_covers(brovmem_source *src, uint64_t end)
+{
+    struct stat st;
+    uint64_t bytes;
+    uint64_t *grown;
+
+    if (end <= src->file_size) {
+        return true;
+    }
+    if (fstat(src->fd, &st) != 0 || st.st_size < 0 || end > brovmem_round((uint64_t)st.st_size)) {
+        return false;
+    }
+    bytes = brovmem_bitmap_bytes(brovmem_round((uint64_t)st.st_size));
+    if (bytes > src->code_bytes) {
+        grown = brovmem_zeroed(bytes);
+        if (!grown) {
+            return false;
+        }
+        memcpy(grown, src->code, (size_t)src->code_bytes);
+        munmap(src->code, (size_t)src->code_bytes);
+        src->code = grown;
+        src->code_bytes = bytes;
+    }
+    src->file_size = brovmem_round((uint64_t)st.st_size);
+    return true;
+}
+
 static uint32_t brovmem_source_for(int fd)
 {
     struct stat st;
@@ -1106,7 +1134,7 @@ static uint32_t brovmem_source_for(int fd)
     src = &g_views.sources[i];
     memset(src, 0, sizeof(*src));
     src->fd = -1;
-    src->file_size = (uint64_t)st.st_size;
+    src->file_size = brovmem_round((uint64_t)st.st_size);
     src->code_bytes = brovmem_bitmap_bytes(src->file_size);
     src->code = brovmem_zeroed(src->code_bytes);
     if (!src->code) {
@@ -1175,7 +1203,7 @@ BROVMEM_EXPORT int brovmem_adopt(int fd, uint64_t offset, uint64_t size, const v
     if (source != BROVMEM_NO_SLOT) {
         brovmem_source *src = &g_views.sources[source];
 
-        if (offset <= src->file_size && size <= src->file_size - offset) {
+        if (size <= UINT64_MAX - offset && brovmem_source_covers(src, offset + size)) {
             src->refs++;
             g_views.adoptions[g_views.adoption_count++] = (brovmem_adoption){ p, size, offset, source };
             status = BROVMEM_OK;
