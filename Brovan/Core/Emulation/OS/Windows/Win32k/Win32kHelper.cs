@@ -363,6 +363,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint WindowExStyleTopmost = 0x00000008;
         internal const uint WindowExStyleTransparent = 0x00000020;
         internal const uint WindowExStyleToolWindow = 0x00000080;
+        private const uint WindowExStyleContextHelp = 0x00000400;
         internal const uint WindowExStyleWindowEdge = 0x00000100;
         internal const uint WindowExStyleClientEdge = 0x00000200;
         internal const uint WindowExStyleStaticEdge = 0x00020000;
@@ -10097,6 +10098,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const int FrameEdge = 2;
         private const int FrameCaption = 23;
         private const int FrameSmallCaption = 23;
+        private const int FrameButton = 22;
 
         internal static bool HasCaption(uint Style) => (Style & WindowStyleCaption) == WindowStyleCaption;
 
@@ -10132,6 +10134,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint HtMinButton = 8;
         private const uint HtMaxButton = 9;
         private const uint HtClose = 20;
+        private const uint HtHelp = 21;
         internal const uint HtHScroll = 6;
         internal const uint HtVScroll = 7;
         internal const uint HtLeft = 10;
@@ -10216,21 +10219,28 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             }
         }
 
-        // NT: FindNCHit, in screen coordinates. Caption buttons read as the caption and the size box as a scroll bar.
+        // NT: FindNCHit, in screen coordinates. The size box reads as a scroll bar.
         internal static uint FindNCHit(BinaryEmulator Instance, WinWindow Window, int ScreenX, int ScreenY)
         {
             GetScreenRects(Instance, Window, out GdiClipRect WindowRect, out GdiClipRect ClientRect);
             if (!RectContains(WindowRect, ScreenX, ScreenY))
                 return HtNowhere;
 
+            int X = ScreenX - WindowRect.Left;
+            int Y = ScreenY - WindowRect.Top;
+            int Width = WindowRect.Right - WindowRect.Left;
+            int Height = WindowRect.Bottom - WindowRect.Top;
+            int Button = WinSysHelper.ScaleMetric(FrameButton, Win32kDpi.GetDpi(Window.DpiContext));
             if (Window.Minimized)
-                return HtCaption;
+            {
+                const int Edge = 4;
+                bool Inside = X >= Edge && X < Width - Edge && Y >= Edge && Y < Height - Edge;
+                return Inside ? FindCaptionHit(Instance, Window, X, Edge, Width, Button) : HtCaption;
+            }
 
             if (RectContains(ClientRect, ScreenX, ScreenY))
                 return HtClient;
 
-            int X = ScreenX - WindowRect.Left;
-            int Y = ScreenY - WindowRect.Top;
             GetScrollBarRects(Instance, Window, out GdiClipRect Vertical, out GdiClipRect Horizontal);
             if (RectContains(Vertical, X, Y))
                 return HtVScroll;
@@ -10239,26 +10249,58 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return HtHScroll;
 
             GetOuterFrame(Instance, Window, out int Border, out int Caption);
-            int Width = (int)Window.Width;
-            int Height = (int)Window.Height;
             if (X < Border || Y < Border || X >= Width - Border || Y >= Height - Border)
             {
                 if ((Window.Style & WindowStyleThickFrame) == 0)
                     return HtBorder;
 
-                int Corner = WinSysHelper.ScaleMetric(FrameCaption, Win32kDpi.GetDpi(Window.DpiContext));
+                int Corner = Border + Button;
                 uint Row = Y < Corner ? 3u : Y >= Height - Corner ? 6u : 0u;
                 uint Column = X < Corner ? 1u : X >= Width - Corner ? 2u : 0u;
                 return HtLeft - 1 + Row + Column;
             }
 
             if (Y < Border + Caption)
-                return HtCaption;
+                return FindCaptionHit(Instance, Window, X, Border, Width, Button);
 
             if (Y < Border + Caption + Win32kMenu.GetBarHeight(Window))
                 return HtMenu;
 
             return (Window.ExStyle & WindowExStyleClientEdge) != 0 ? HtBorder : HtNowhere;
+        }
+
+        private static uint FindCaptionHit(BinaryEmulator Instance, WinWindow Window, int X, int Border, int Width, int Button)
+        {
+            if ((Window.ExStyle & WindowExStyleLayoutRtl) != 0)
+                X = Width - X;
+
+            if ((Window.Style & WindowStyleSysMenu) == 0 || X < Border || X >= Width - Border)
+                return HtCaption;
+
+            if (X < Border + Button)
+                return HasCaptionIcon(Instance, Window) ? HtSysMenu : HtCaption;
+
+            int FromRight = (Width - Border - 1 - X) / Button;
+            if (FromRight == 0)
+                return HtClose;
+
+            if (FromRight > 2 || (Window.ExStyle & WindowExStyleToolWindow) != 0)
+                return HtCaption;
+
+            if ((Window.Style & (WindowStyleMinimizeBox | WindowStyleMaximizeBox)) != 0)
+                return FromRight == 1 ? HtMaxButton : HtMinButton;
+
+            return FromRight == 1 && (Window.ExStyle & WindowExStyleContextHelp) != 0 ? HtHelp : HtCaption;
+        }
+
+        // NT: _HasCaptionIcon.
+        private static bool HasCaptionIcon(BinaryEmulator Instance, WinWindow Window)
+        {
+            if ((Window.ExStyle & WindowExStyleToolWindow) != 0)
+                return false;
+
+            return ((Window.Style & WindowStyleCaption) != WindowStyleDlgFrame && (Window.ExStyle & WindowExStyleDlgModalFrame) == 0)
+                || Instance.WinHelper.GetWindowClass(Window.ClassAtom)?.IconHandle > 0;
         }
 
         private static bool RectContains(in GdiClipRect Rect, int X, int Y) =>
