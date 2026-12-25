@@ -2196,17 +2196,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return true;
                 }
 
-                bool IsAbsoluteNtPath =
-                    KeyPath.StartsWith("\\Registry\\", StringComparison.OrdinalIgnoreCase) ||
-                    KeyPath.StartsWith("\\REGISTRY\\", StringComparison.OrdinalIgnoreCase);
-
-                if (!IsAbsoluteNtPath)
+                if (KeyPath[0] == '\\')
                 {
-                    ParentPath = ParentKey.FullPath.TrimEnd('\\', '\0');
-                    string Relative = KeyPath.TrimStart('\\');
-                    KeyPath = string.IsNullOrEmpty(Relative) ? ParentPath : ParentPath + "\\" + Relative;
-                    ThroughAppHive = RegistryManager.IsAppHivePath(ParentPath);
+                    Status = NTSTATUS.STATUS_OBJECT_PATH_SYNTAX_BAD;
+                    return false;
                 }
+
+                ParentPath = ParentKey.FullPath.TrimEnd('\\', '\0');
+                KeyPath = ParentPath + "\\" + KeyPath;
+                ThroughAppHive = RegistryManager.IsAppHivePath(ParentPath);
             }
             else if (string.IsNullOrEmpty(KeyPath))
             {
@@ -12021,11 +12019,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrEmpty(NtPath))
                 return NtPath;
 
-            NtPath = NtPath.TrimEnd('\0').Trim();
+            NtPath = NtPath.TrimEnd('\0');
             if (NtPath.Length == 0)
                 return NtPath;
-
-            NtPath = NtPath.Replace('/', '\\');
 
             while (NtPath.Contains("\\\\", StringComparison.Ordinal))
                 NtPath = NtPath.Replace("\\\\", "\\", StringComparison.Ordinal);

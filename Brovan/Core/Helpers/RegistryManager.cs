@@ -1810,7 +1810,6 @@ namespace Brovan.Core.Helpers
             if (Path.Length > 1 && Path.EndsWith("\\", StringComparison.Ordinal))
                 Path = Path.TrimEnd('\\');
 
-            Path = Path.Trim().TrimEnd('\0');
             return Path;
         }
 
