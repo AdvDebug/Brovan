@@ -5887,6 +5887,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Instance.WakeSignal.Bump();
         }
 
+        internal static NTSTATUS PostSend(BinaryEmulator Instance, ulong Hwnd, uint Message, ulong WParam, ulong LParam, bool WithoutSender)
+        {
+            PostNotification(Instance, Hwnd, Message, WParam, LParam, WithoutSender);
+            Instance.SetRawSyscallReturn(1);
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
         // NT sends broadcast notifications to hidden top-level windows too.
         internal static void BroadcastNotification(BinaryEmulator Instance, uint Message, ulong WParam, ulong LParam, bool WithoutSender)
         {

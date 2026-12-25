@@ -33,6 +33,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (AwaitsReply && Win32kHelper.IsSendRerun(Instance))
                 return Win32kHelper.SendToOtherThread(Instance, null, Message, WParam, LParam, Ansi, TimeoutParameters);
 
+            ulong Callback = 0, Data = 0;
+            if (FunctionId == Win32kHelper.FnidSendMessageCallback && (!Instance.WinHelper.TryReadPointer(XParam, out Callback)
+                || !Instance.WinHelper.TryReadPointer(XParam + (ulong)Instance.WinHelper.PointerSize, out Data)))
+            {
+                return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOACCESS);
+            }
+
             if (Win32kHelper.IsSendMessageFunction(FunctionId))
             {
                 WinWindow Target = Hwnd == 0 ? null : Instance.WinHelper.GetWindow(Hwnd);
@@ -60,13 +67,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
                     if (FunctionId == Win32kHelper.FnidSendMessageCallback)
                     {
-                        // NT: the call returns TRUE and hands the procedure's result to the callback, if there is one.
-                        if (!Instance.WinHelper.TryReadPointer(XParam, out ulong Callback)
-                            || !Instance.WinHelper.TryReadPointer(XParam + (ulong)Instance.WinHelper.PointerSize, out ulong Data))
-                        {
-                            return Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_NOACCESS);
-                        }
+                        // NT: with no callback and data 1 the send waits for the next message read of its own thread.
+                        if (Callback == 0 && Data == 1)
+                            return Win32kHelper.PostSend(Instance, Hwnd, Message, WParam, LParam, WithoutSender: true);
 
+                        // NT: the call returns TRUE and hands the procedure's result to the callback, if there is one.
                         WinSendMessageCallback Continuation = Callback == 0 ? null
                             : new WinSendMessageCallback { Hwnd = Hwnd, Message = Message, Callback = Callback, Data = Data };
                         if (Win32kHelper.InvokeWindowProc(Instance, Hwnd, WndProc, Message, WParam, LParam, Continuation, DeferredSyscallResult: 1))
@@ -87,6 +92,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                         return NTSTATUS.STATUS_SUCCESS;
 
                     return Win32kHelper.SendToOtherThread(Instance, Target, Message, WParam, LParam, Ansi, TimeoutParameters);
+                }
+                else if (Target != null && Target.OwnerThreadId != 0
+                    && (FunctionId == Win32kHelper.FnidSendNotifyMessage || (FunctionId == Win32kHelper.FnidSendMessageCallback && Callback == 0)))
+                {
+                    return Win32kHelper.PostSend(Instance, Hwnd, Message, WParam, LParam, WithoutSender: false);
                 }
             }
 
