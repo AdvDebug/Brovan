@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 
 namespace Brovan.Core.Emulation.OS.Windows
@@ -15,6 +16,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const uint IOCTL_KSEC_DECRYPT_MEMORY_CROSS_PROCESS = 0x39001A;
         private const uint IOCTL_KSEC_ENCRYPT_MEMORY_SAME_LOGON = 0x39001E;
         private const uint IOCTL_KSEC_DECRYPT_MEMORY_SAME_LOGON = 0x390022;
+        private const uint IOCTL_KSEC_ENCRYPT_MEMORY_FOR_SYSTEM = 0x39007A;
+        private const uint IOCTL_KSEC_DECRYPT_MEMORY_FOR_SYSTEM = 0x39007E;
         private const uint IOCTL_KSEC_CNG_REQUEST = 0x390400;
 
         public NTSTATUS Create(BinaryEmulator Instance, string DevicePath, byte[] EaBuffer, out string InternalPath, out WinDeviceDelegate Handler)
@@ -42,23 +45,25 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_SUCCESS;
 
                 case IOCTL_KSEC_ENCRYPT_MEMORY:
+                    return ChangeMemory(Instance, ref Data, KeyScope.Process, true);
                 case IOCTL_KSEC_DECRYPT_MEMORY:
+                    return ChangeMemory(Instance, ref Data, KeyScope.Process, false);
                 case IOCTL_KSEC_ENCRYPT_MEMORY_CROSS_PROCESS:
+                    return ChangeMemory(Instance, ref Data, KeyScope.Machine, true);
                 case IOCTL_KSEC_DECRYPT_MEMORY_CROSS_PROCESS:
+                    return ChangeMemory(Instance, ref Data, KeyScope.Machine, false);
                 case IOCTL_KSEC_ENCRYPT_MEMORY_SAME_LOGON:
+                    return ChangeMemory(Instance, ref Data, KeyScope.Logon, true);
                 case IOCTL_KSEC_DECRYPT_MEMORY_SAME_LOGON:
-                    {
-                        byte[] Source = (Data.InputBuffer != null && Data.InputLength > 0) ? Data.InputBuffer : Data.OutputBuffer;
-                        if (Data.OutputBuffer != null && Source != null)
-                        {
-                            uint SourceLength = ReferenceEquals(Source, Data.OutputBuffer) ? Data.OutputLength : Data.InputLength;
-                            int Count = (int)Math.Min(Data.OutputLength, SourceLength);
-                            if (!ReferenceEquals(Source, Data.OutputBuffer))
-                                Array.Copy(Source, Data.OutputBuffer, Count);
-                            Data.Information = (uint)Count;
-                        }
-                        return NTSTATUS.STATUS_SUCCESS;
-                    }
+                    return ChangeMemory(Instance, ref Data, KeyScope.Logon, false);
+                case IOCTL_KSEC_ENCRYPT_MEMORY_FOR_SYSTEM:
+                    return ChangeMemory(Instance, ref Data, KeyScope.System, true);
+                case IOCTL_KSEC_DECRYPT_MEMORY_FOR_SYSTEM:
+                    return ChangeMemory(Instance, ref Data, KeyScope.System, false);
+
+                // NT serves these to its security authority alone.
+                case 0x390028 or 0x39002C or 0x390030 or 0x390034 or 0x39003C or 0x39004C or 0x390050 or 0x390054 or 0x39006A or 0x39006F or 0x390080:
+                    return NTSTATUS.STATUS_ACCESS_DENIED;
 
                 case IOCTL_KSEC_CNG_REQUEST:
                     if (Data.InputBuffer != null && KsecCngProviders.IsResolveRequest(Data.InputBuffer.AsSpan(0, (int)Math.Min(Data.InputLength, (uint)Data.InputBuffer.Length))))
@@ -73,8 +78,96 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_SUCCESS;
 
                 default:
-                    return NTSTATUS.STATUS_INVALID_DEVICE_REQUEST;
+                    return NTSTATUS.STATUS_NOT_SUPPORTED;
             }
         }
+
+        private enum KeyScope : byte
+        {
+            Process,
+            Machine,
+            Logon,
+            System,
+        }
+
+        // CngEncryptMemoryEx. The driver changes the locked output pages in place and takes only its length from the input.
+        private static NTSTATUS ChangeMemory(BinaryEmulator Instance, ref DeviceData Data, KeyScope Scope, bool Encrypt)
+        {
+            uint Size = Data.OutputBuffer == null ? 0 : Data.OutputLength;
+            if (Size == 0)
+                return Data.InputBuffer == null ? NTSTATUS.STATUS_INVALID_PARAMETER : NTSTATUS.STATUS_SUCCESS;
+
+            if (Size % 8 != 0)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            WinToken Caller = NtQueryInformationToken.EffectiveToken(Instance);
+            if (Scope is KeyScope.Logon or KeyScope.System && Caller.Type == TokenType.Impersonation
+                && Caller.ImpersonationLevel <= SecurityImpersonationLevel.SecurityIdentification)
+                return NTSTATUS.STATUS_BAD_IMPERSONATION_LEVEL;
+
+            ulong Logon = NtQueryInformationToken.AuthenticationIdOf(Caller);
+            if (Scope == KeyScope.System && !Encrypt && Logon != WinToken.SystemLogonId)
+                return NTSTATUS.STATUS_ACCESS_DENIED;
+
+            Span<byte> Memory = Data.OutputBuffer.AsSpan(0, (int)Size);
+            if (!Instance.ReadMemory(Data.UserBuffer, Memory))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            Memory.Slice((int)Math.Min(Data.InputLength, Size)).Clear();
+            Span<byte> Key = stackalloc byte[SHA256.HashSizeInBytes];
+            DeriveKey(Instance, Scope, Logon, Key);
+            using SymmetricAlgorithm Cipher = Size % 16 == 0 ? Aes.Create() : TripleDES.Create();
+            int BlockBytes = Cipher.BlockSize / 8;
+            Cipher.Key = Key.Slice(0, Size % 16 == 0 ? 16 : 24).ToArray();
+            ReadOnlySpan<byte> Vector = BootSecret.Value.AsSpan(KeySecretBytes, BlockBytes);
+            if (Encrypt)
+                Cipher.EncryptCbc(Memory, Vector, Memory, PaddingMode.None);
+            else
+                Cipher.DecryptCbc(Memory, Vector, Memory, PaddingMode.None);
+
+            CryptographicOperations.ZeroMemory(Key);
+            Data.Information = Size;
+            return NTSTATUS.STATUS_SUCCESS;
+        }
+
+        // The process id stays in use while the process lives, and the creation time tells it from an earlier one.
+        private static void DeriveKey(BinaryEmulator Instance, KeyScope Scope, ulong Logon, Span<byte> Key)
+        {
+            Span<byte> Source = stackalloc byte[KeySecretBytes + 1 + 2 * sizeof(ulong)];
+            BootSecret.Value.AsSpan(0, KeySecretBytes).CopyTo(Source);
+            Span<byte> Owner = Source.Slice(KeySecretBytes);
+            Owner.Clear();
+            Owner[0] = (byte)Scope;
+            if (Scope == KeyScope.Process)
+            {
+                BinaryPrimitives.WriteUInt64LittleEndian(Owner.Slice(1), Instance.WinHelper.PID);
+                BinaryPrimitives.WriteInt64LittleEndian(Owner.Slice(9), Instance.WinHelper.OwnProcess.CreationTime);
+            }
+            else if (Scope == KeyScope.Logon)
+            {
+                BinaryPrimitives.WriteUInt64LittleEndian(Owner.Slice(1), Logon);
+            }
+
+            SHA256.HashData(Source, Key);
+            CryptographicOperations.ZeroMemory(Source);
+        }
+
+        private const int KeySecretBytes = 32;
+        private const int VectorBytes = 16;
+        private const string BootSecretFile = "memory-key.bin";
+
+        // NT makes these bytes at each boot. All processes of a session have them, and no other session.
+        private static readonly Lazy<byte[]> BootSecret = new(static () =>
+        {
+            const int Bytes = KeySecretBytes + VectorBytes;
+            byte[] Kept = GuestSession.TryReadRecord(BootSecretFile, Bytes);
+            if (Kept?.Length == Bytes)
+                return Kept;
+
+            byte[] Made = RandomNumberGenerator.GetBytes(Bytes);
+            GuestSession.KeepRecord(BootSecretFile, Made);
+            Kept = GuestSession.TryReadRecord(BootSecretFile, Bytes);
+            return Kept?.Length == Bytes ? Kept : Made;
+        });
     }
 }
