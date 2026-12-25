@@ -7953,7 +7953,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Input.AsksHit && Capture == 0 && Window is { WndProc: not 0 })
                 return Input;
 
-            Win32kMessage Read = Capture != 0 && Capture != Input.Hwnd ? ApplyHit(Instance, Input, Capture, HtClient) : Input;
+            // NT: a read under a capture asks for no hit, so all pointer input is client input then.
+            Win32kMessage Read = Capture != 0 && (Capture != Input.Hwnd || IsNonClientMouse(Input.Message)) ? ApplyHit(Instance, Input, Capture, HtClient) : Input;
             uint Message = IsDoubleClick(Instance, State, Read) ? Read.Message + DoubleClickDelta : Read.Message;
 
             // NT: a message for the right Shift key loses its extended bit when it is removed (UpdateKeyStateForMessage).
@@ -7962,7 +7963,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         private static ulong GetInputCapture(BinaryEmulator Instance, in Win32kMessage Input, WinWindow Window)
-            => Input.IsInput && Window != null && IsPointerInput(Input.Message) ? GetCaptureOfThread(Instance, Window.OwnerThreadId) : 0;
+            => Window != null && IsQueuedPointerInput(Input) ? GetCaptureOfThread(Instance, Window.OwnerThreadId) : 0;
 
         private static bool IsWheel(uint Message) => Message is WM_MOUSEWHEEL or WM_MOUSEHWHEEL;
 
@@ -8317,7 +8318,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Hit == HtClient)
             {
                 GetClientScreenOrigin(Instance, Hwnd, out int Left, out int Top);
-                return new Win32kMessage(Hwnd, Message.Message, Message.WParam, HostEventQueue.MakeLParam(X - Left, Y - Top), Message.Time,
+                bool NonClient = IsNonClientMouse(Message.Message);
+                return new Win32kMessage(Hwnd, NonClient ? Message.Message + NonClientMouseDelta : Message.Message,
+                    NonClient ? Message.WParam & 0xFFFF0000 | GetMouseKeys(Instance) : Message.WParam, HostEventQueue.MakeLParam(X - Left, Y - Top), Message.Time,
                     Message.X, Message.Y, IsInput: true, Serial: Message.Serial, ExtraInfo: Message.ExtraInfo);
             }
 

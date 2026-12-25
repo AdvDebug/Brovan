@@ -37,7 +37,8 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         // Runs what other threads sent to this one, as each read of the queue does.
         internal static readonly RoutineStep Receive = new(RoutineStepKind.Receive);
 
-        internal static readonly RoutineStep WaitForMessage = new(RoutineStepKind.Wait);
+        // The mask names what the body reads next. Anything else would end the wait at once and for ever. The wait runs what is sent.
+        internal static RoutineStep WaitForMessage(uint WakeMask) => new(RoutineStepKind.Wait, Message: WakeMask | Win32kHelper.QS_SENDMESSAGE);
 
         internal static RoutineStep Send(ulong Hwnd, uint Message, ulong WParam, ulong LParam)
             => new(RoutineStepKind.Send, Hwnd, Message, new WindowMessageParameters(WParam, LParam));
@@ -62,6 +63,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private readonly ulong StackPointer;
         private readonly ulong[] Arguments = new ulong[4];
         private RoutineStepKind Step;
+        private uint WaitMask;
 
         internal ulong StepResult { get; private set; }
 
@@ -86,6 +88,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal static NTSTATUS Start(BinaryEmulator Instance, Func<Win32kRoutine, IEnumerator<RoutineStep>> Body)
         {
             WindowsThreadState State = WinEmulatedThread.GetState(Instance.CurrentThread);
+            if (State.Routines is { Count: > 0 } Running && Running[^1].IsCalledAgain(Instance, State))
+                throw new InvalidOperationException($"Syscall 0x{Instance.WinHelper.ReadSyscallNumber():X} starts a routine again, because its handler does not call TryContinue.");
+
             Win32kRoutine Routine = new Win32kRoutine(Instance, State, Body);
             (State.Routines ??= new List<Win32kRoutine>()).Add(Routine);
             return Routine.Run(Instance, State);
@@ -176,6 +181,10 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Step = Next.Kind;
             switch (Next.Kind)
             {
+                case RoutineStepKind.Wait:
+                    WaitMask = Next.Message;
+                    return false;
+
                 case RoutineStepKind.Send:
                     WinWindow Window = Instance.WinHelper.GetWindow(Next.Hwnd);
                     if (Window == null)
@@ -238,14 +247,14 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Win32kHelper.ReceiveNotification(Instance, SyscallRip) || Win32kHelper.TryDeliverWindowPosChanged(Instance, 0, SyscallRip))
                 return false;
 
-            if (Step == RoutineStepKind.Receive || Win32kHelper.HasQueuedInputEvent(Instance, Win32kHelper.QS_ALLINPUT, Thread.ThreadId, DrainHost: false))
+            if (Step == RoutineStepKind.Receive || Win32kHelper.HasQueuedInputEvent(Instance, WaitMask, Thread.ThreadId, DrainHost: false))
                 return true;
 
             State.ClearWaitObjects();
-            State.MsgWaitMask = Win32kHelper.QS_ALLINPUT;
+            State.MsgWaitMask = WaitMask;
             State.MsgWaitTimeout = -1;
             State.RetrySyscallNumber = SyscallNumber;
-            Status = Instance.WinHelper.ParkUntil(Thread, Win32kHelper.GetMsgWaitDeadline(Instance, Thread.ThreadId, Win32kHelper.QS_ALLINPUT, -1), false,
+            Status = Instance.WinHelper.ParkUntil(Thread, Win32kHelper.GetMsgWaitDeadline(Instance, Thread.ThreadId, WaitMask, -1), false,
                 WindowsWaitKind.MessageObjects);
             return false;
         }

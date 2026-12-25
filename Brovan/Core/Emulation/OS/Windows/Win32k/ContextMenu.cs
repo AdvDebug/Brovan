@@ -77,7 +77,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                     yield break;
 
                 if (!Read)
-                    yield return RoutineStep.WaitForMessage;
+                    yield return RoutineStep.WaitForMessage(Win32kHelper.QS_MOUSE);
             }
 
             yield return RoutineStep.Do(E => Win32kHelper.MoveCapture(E, 0, 0));

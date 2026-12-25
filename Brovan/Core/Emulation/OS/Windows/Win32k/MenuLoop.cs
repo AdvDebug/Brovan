@@ -491,7 +491,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 {
                     if (!Idle)
                     {
-                        yield return RoutineStep.WaitForMessage;
+                        yield return RoutineStep.WaitForMessage(Win32kHelper.QS_ALLINPUT);
                         continue;
                     }
 
