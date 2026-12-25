@@ -12,7 +12,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly MemoryMappedFile Map;
         private readonly WinImageLayoutCache.View Whole;
         private readonly IDisposable? Claim;
-        private long GrownFrom = -1;
         private int Ended;
 
         // Null on Windows once the section keeps the mapping, because an open file would keep its folder from being renamed.
@@ -44,10 +43,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             this.File = File;
         }
 
-        // Before this, Dispose gives the file its old length back.
         internal void Keep()
         {
-            GrownFrom = -1;
             if (!GeneralHelper.IsWindows)
                 return;
 
@@ -66,11 +63,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 GeneralHelper.IO.HostFileStamp Identity = IdentityOf(File);
                 Claim = WinImageLayoutCache.BeginWriting(Identity);
                 GeneralHelper.IO.HoldFileLength(File);
-                long Length = RandomAccess.GetLength(File);
                 GeneralHelper.IO.ReserveFileSpace(File, 0, (long)Size);
                 Mapping = Create(File, Claim, Size, true, Identity);
-                if ((ulong)Length < Size)
-                    Mapping.GrownFrom = Length;
                 return NTSTATUS.STATUS_SUCCESS;
             }
             catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException || Error is ArgumentException)
@@ -112,7 +106,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return new HostFileMapping(File, CreateMap(File, Name, Size, Writable), Claim, Location, Size, Writable, Identity);
         }
 
-        // NT: a section makes its file longer under the lock of the file, never shorter.
+        // NT: a section makes its file longer under the lock of the file, never shorter, and a section that fails later leaves it longer.
         private static MemoryMappedFile CreateMap(SafeFileHandle File, string? Name, ulong Size, bool Writable)
         {
             while (true)
@@ -189,18 +183,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 ? new GeneralHelper.IO.HostFileStamp(Volume, IdLow, IdHigh, 0, 0, 0)
                 : default;
 
-        private static void ShrinkBack(SafeFileHandle File, long Length)
-        {
-            try
-            {
-                GeneralHelper.IO.SetFileLength(File, Length);
-            }
-            catch (Exception Error) when (Error is IOException || Error is UnauthorizedAccessException)
-            {
-                Utils.LogError($"[HostFileMapping] A file keeps the length that its section asked for: {Error.Message}");
-            }
-        }
-
         // The host keeps each page shared until its first write through this view, as NT does. Null when the host refuses.
         internal WinImageLayoutCache.View? TryCreatePrivateView(ulong Offset, ulong Size)
         {
@@ -224,8 +206,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             Whole.Dispose();
-            if (GrownFrom >= 0)
-                ShrinkBack(File!, GrownFrom);
             File?.Dispose();
             Claim?.Dispose();
             Volatile.Write(ref Ended, 1);

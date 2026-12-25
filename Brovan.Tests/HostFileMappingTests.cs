@@ -69,17 +69,16 @@ public sealed class HostFileMappingTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, 10)]
-    [InlineData(true, 0x3000)]
-    public void OnlyAKeptMappingLeavesTheFileLonger(bool Kept, long Length)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AMappingLeavesTheFileLonger(bool Kept)
     {
         using WindowsFileStream Stream = Put("f.bin", "0123456789");
         Assert.Equal(NTSTATUS.STATUS_SUCCESS, HostFileMapping.TryCreate(Stream, 0x3000, out HostFileMapping? Mapping));
-        Assert.Equal(0x3000, Stream.Length);
         if (Kept)
             Mapping!.Keep();
         Mapping!.Dispose();
-        Assert.Equal(Length, Stream.Length);
+        Assert.Equal(0x3000, Stream.Length);
     }
 
     // Both sides start together in each round. A Windows host needs up to 30 ms for one.
@@ -123,7 +122,6 @@ public sealed class HostFileMappingTests : IDisposable
             () => Writer.WriteAt(0x4000, new byte[] { 9 }, 0, 1),
             _ =>
             {
-                Mapping?.Keep();
                 Mapping?.Dispose();
                 byte[] Read = new byte[1];
                 if (Stream.ReadAt(0x4000, Read, 0, 1) != 1 || Read[0] != 9)
