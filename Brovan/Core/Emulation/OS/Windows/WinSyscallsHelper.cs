@@ -12131,6 +12131,15 @@ namespace Brovan.Core.Emulation.OS.Windows
             SetVolatileRegistryString(VolatileEnvironment, "APPDATA", 2, "%USERPROFILE%\\AppData\\Roaming");
             SetVolatileRegistryString(VolatileEnvironment, "LOCALAPPDATA", 2, "%USERPROFILE%\\AppData\\Local");
 
+            // The hive of a new profile has these.
+            string UserEnvironment = UserRoot + "\\Environment";
+            if (ResolveRegistryKey(UserEnvironment, false) == null)
+            {
+                SetSyntheticRegistryString(UserEnvironment, "Path", 2, "%USERPROFILE%\\AppData\\Local\\Microsoft\\WindowsApps;");
+                SetSyntheticRegistryString(UserEnvironment, "TEMP", 2, "%USERPROFILE%\\AppData\\Local\\Temp");
+                SetSyntheticRegistryString(UserEnvironment, "TMP", 2, "%USERPROFILE%\\AppData\\Local\\Temp");
+            }
+
             SetSyntheticRegistryString(UserRoot + "\\Keyboard Layout\\Preload", "1", 1, "00000409");
 
             string ProfileListKey = "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\" + CurrentUserSid;
@@ -12880,6 +12889,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             WinRegKey RegKey = ResolveRegistryKey(NtPath, Wow64View);
             return RegKey != null && TryGetRegistryValue(RegKey, ValueName, out Value);
+        }
+
+        internal List<ValueNode> ReadRegistryValues(string NtPath)
+        {
+            TryGetRegistryValues(ResolveRegistryKey(NtPath, false), out List<ValueNode> Values);
+            return Values;
         }
 
         public bool TryReadRegistryString(string NtPath, string ValueName, out string Text)

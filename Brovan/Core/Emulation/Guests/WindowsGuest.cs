@@ -2454,8 +2454,7 @@ namespace Brovan.Core.Emulation.Guests
 
             string Username = WinSysHelper.CurrentUserName;
             string UserProfile = WinSysHelper.CurrentUserProfile;
-            Random RandomGen = new Random();
-            string PcName = $"DESKTOP-{RandomGen.Next(4, 10)}";
+            string PcName = OS.Windows.RPC.Ports.LsaLookupPortHandler.ReadComputerName(Instance);
             Dictionary<string, string> Env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 { "PROCESSOR_ARCHITECTURE", Instance._binary.Architecture == BinaryArchitecture.x64 ? "AMD64" : "x86" },
@@ -2469,6 +2468,7 @@ namespace Brovan.Core.Emulation.Guests
                 { "HOMEDRIVE", "C:" },
                 { "OneDrive", @$"{UserProfile}\OneDrive" },
                 { "SESSIONNAME", "Console" },
+                { "COMPUTERNAME", PcName },
                 { "USERNAME", Username },
                 { "USERPROFILE", UserProfile },
                 { "USERDOMAIN", PcName },
@@ -2476,11 +2476,10 @@ namespace Brovan.Core.Emulation.Guests
                 { "LOGONSERVER", @$"\\{PcName}" },
                 { "PROCESSOR_IDENTIFIER", "Intel64 Family 6 Model 186 Stepping 2, GenuineIntel" },
                 { "PROCESSOR_LEVEL", "6" },
-                { "COMSPEC", @$"{WindowsVersionInfo.SystemRoot}\system32\cmd.exe" },
-                { "PATHEXT", ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC" },
-                { "PATH", @$"{WindowsVersionInfo.SystemRoot}\system32;{WindowsVersionInfo.SystemRoot};{WindowsVersionInfo.SystemRoot}\System32\Wbem;{WindowsVersionInfo.SystemRoot}\System32\WindowsPowerShell\v1.0\;{WindowsVersionInfo.SystemRoot}\System32\OpenSSH\" }
+                { "COMSPEC", @$"{WindowsVersionInfo.SystemRoot}\system32\cmd.exe" }
             };
             AddMachineEnvironment(Env);
+            AddRegistryEnvironment(Instance, Env);
 
             if (Instance.WinHelper != null && Instance.WinHelper.Steam != null && Instance.WinHelper.Steam.Enabled)
             {
@@ -2553,6 +2552,69 @@ namespace Brovan.Core.Emulation.Guests
                 if (Separator > 0)
                     Env[Pair.Substring(0, Separator)] = Pair.Substring(Separator + 1);
             }
+        }
+
+        // NT: CreateEnvironmentBlock. A value of the user wins, and the Path of the user follows that of the machine.
+        private static void AddRegistryEnvironment(BinaryEmulator Instance, Dictionary<string, string> Env)
+        {
+            foreach ((string Name, string Text) in ReadEnvironmentKey(Instance, @"\Registry\Machine\SYSTEM\CurrentControlSet\Control\Session Manager\Environment", Env))
+                Env.TryAdd(Name, Text);
+
+            Env.TryAdd("PATHEXT", ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC");
+            Env.TryAdd("Path", @$"{WindowsVersionInfo.SystemRoot}\system32;{WindowsVersionInfo.SystemRoot};{WindowsVersionInfo.SystemRoot}\System32\Wbem;{WindowsVersionInfo.SystemRoot}\System32\WindowsPowerShell\v1.0\;{WindowsVersionInfo.SystemRoot}\System32\OpenSSH\");
+
+            if (Instance.WinHelper.ServiceAttempt != null)
+                return;
+
+            foreach ((string Name, string Text) in ReadEnvironmentKey(Instance, @$"\Registry\User\{Instance.WinHelper.CurrentUserSid}\Environment", Env))
+            {
+                if (Name.Equals("Path", StringComparison.OrdinalIgnoreCase))
+                    Env[Name] = Env[Name].TrimEnd(';') + ';' + Text.TrimEnd(';');
+                else
+                    Env[Name] = Text;
+            }
+        }
+
+        private static List<(string Name, string Text)> ReadEnvironmentKey(BinaryEmulator Instance, string Key, Dictionary<string, string> Env)
+        {
+            List<(string Name, string Text)> Variables = new List<(string Name, string Text)>();
+            foreach (ValueNode Value in Instance.WinHelper.ReadRegistryValues(Key))
+            {
+                if (string.IsNullOrEmpty(Value.Name) || Value.Type is not (WinSysHelper.RegSz or WinSysHelper.RegExpandSz))
+                    continue;
+
+                string Text = WinSysHelper.DecodeRegistryString(Value.Data);
+                Variables.Add((Value.Name, Value.Type == WinSysHelper.RegExpandSz ? ExpandVariables(Text, Env) : Text));
+            }
+
+            return Variables;
+        }
+
+        internal static string ExpandVariables(string Text, Dictionary<string, string> Env)
+        {
+            StringBuilder Expanded = new StringBuilder(Text.Length + 16);
+            int Position = 0;
+            while (Position < Text.Length)
+            {
+                int Start = Text.IndexOf('%', Position);
+                int End = Start < 0 ? -1 : Text.IndexOf('%', Start + 1);
+                if (End < 0)
+                    break;
+
+                Expanded.Append(Text, Position, Start - Position);
+                if (!Env.TryGetValue(Text.Substring(Start + 1, End - Start - 1), out string Value))
+                {
+                    Expanded.Append(Text, Start, End - Start);
+                    Position = End;
+                    continue;
+                }
+
+                Expanded.Append(Value);
+                Position = End + 1;
+            }
+
+            Expanded.Append(Text, Position, Text.Length - Position);
+            return Expanded.ToString();
         }
 
         internal static void AddMachineEnvironment(Dictionary<string, string> Env)

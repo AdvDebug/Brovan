@@ -184,29 +184,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         {
             Dictionary<string, string> Machine = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             Guests.WindowsGuest.AddMachineEnvironment(Machine);
-            StringBuilder Expanded = new StringBuilder(Text.Length + 16);
-            int Position = 0;
-            while (Position < Text.Length)
-            {
-                int Start = Text.IndexOf('%', Position);
-                int End = Start < 0 ? -1 : Text.IndexOf('%', Start + 1);
-                if (End < 0)
-                    break;
-
-                Expanded.Append(Text, Position, Start - Position);
-                if (!Machine.TryGetValue(Text.Substring(Start + 1, End - Start - 1), out string Value))
-                {
-                    Expanded.Append(Text, Start, End - Start);
-                    Position = End;
-                    continue;
-                }
-
-                Expanded.Append(Value);
-                Position = End + 1;
-            }
-
-            Expanded.Append(Text, Position, Text.Length - Position);
-            return Expanded.ToString();
+            return Guests.WindowsGuest.ExpandVariables(Text, Machine);
         }
 
         // NT gives a server without RunAs the client's token, one with RunAs Interactive User the user's, and a per-app
