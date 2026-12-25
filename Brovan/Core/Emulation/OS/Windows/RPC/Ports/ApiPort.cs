@@ -24,6 +24,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private const int BaseSrvCreateActivationContextMessageSize = 0x1F8;
         private const int OffBaseSrvActCtxArchitecture = OffCsrDataStart + 0x04;
         private const int OffBaseSrvActCtxManifestHandleType = OffCsrDataStart + 0x1A;
+        private const int OffBaseSrvActCtxManifestPath = OffCsrDataStart + 0x20;
         private const int OffBaseSrvActCtxManifestFileHandle = OffCsrDataStart + 0x30;
         private const int OffBaseSrvActCtxManifestHandle = OffCsrDataStart + 0x38;
         private const int OffBaseSrvActCtxManifestOffset = OffCsrDataStart + 0x40;
@@ -709,6 +710,9 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             if (Reply.Length < OffCsrDataStart + BaseSrvCreateActivationContextMessageSize)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
+            if (!TryReadCapturedString(Reply, OffBaseSrvActCtxManifestPath, Instance, out string ManifestPath))
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
             WinSxS.ActivationContextRequest Request = new WinSxS.ActivationContextRequest(
                 Reply[OffBaseSrvActCtxManifestHandleType],
                 ReadU64(Reply, OffBaseSrvActCtxManifestFileHandle),
@@ -716,7 +720,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                 ReadU64(Reply, OffBaseSrvActCtxManifestOffset),
                 ReadU64(Reply, OffBaseSrvActCtxManifestSize),
                 ReadU16(Reply, OffBaseSrvActCtxArchitecture),
-                ReadU64(Reply, OffBaseSrvActCtxOutputPointer));
+                ReadU64(Reply, OffBaseSrvActCtxOutputPointer),
+                ManifestPath);
 
             NTSTATUS Status = WinSxS.CreateActivationContext(Instance, Request, out ulong ActivationContextData);
             if (Status != NTSTATUS.STATUS_SUCCESS)

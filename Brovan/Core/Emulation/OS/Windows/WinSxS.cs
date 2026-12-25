@@ -21,8 +21,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int TocHeaderSize = 0x10;
         private const int TocEntriesOffset = 0x30;
         private const int TocEntrySize = 0x10;
-        private const int AssemblyRosterOffset = 0xC0;
-        private const int FirstSectionOffset = 0xD8;
+        private const int SectionCount = 10;
+        private const int AssemblyRosterOffset = TocEntriesOffset + SectionCount * TocEntrySize;
+        private const int RosterHeaderSize = 0x14;
+        private const int RosterEntrySize = 0x18;
+        private const int RosterEntryCount = 2;
+        private const int RosterEntriesOffset = AssemblyRosterOffset + RosterHeaderSize;
+        private const int FirstSectionOffset = RosterEntriesOffset + RosterEntryCount * RosterEntrySize;
 
         private const int StringSectionHeaderSize = 0x2C;
         private const int GuidSectionHeaderSize = 0x28;
@@ -31,15 +36,30 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int PathSegmentSize = 0x08;
         private const int WindowClassRedirectionSize = 0x18;
         private const int ApplicationSettingSize = 0x20;
+        private const int AssemblyInformationSize = 0x6C;
 
         private const uint SectionCaseInsensitive = 1;
         private const uint HashAlgorithmNone = 0xFFFFFFFF;
+        private const uint AssemblyInformationSectionId = 1;
         private const uint DllRedirectionSectionId = 2;
         private const uint WindowClassRedirectionSectionId = 3;
         private const uint ApplicationSettingsSectionId = 10;
 
         private const int RootRosterIndex = 1;
-        private const int FirstDependencyRosterIndex = 2;
+
+        // ACTIVATION_CONTEXT_DATA_ASSEMBLY_ROSTER_ENTRY.
+        private const uint RosterEntryInvalid = 1;
+        private const uint RosterEntryRoot = 2;
+
+        // ACTIVATION_CONTEXT_DATA_ASSEMBLY_INFORMATION. ntdll takes the folder of a private assembly from its manifest path.
+        private const uint RootAssembly = 0x01;
+        private const uint PrivateAssembly = 0x10;
+        private const uint ManifestPathWin32File = 2;
+
+        // ACTIVATION_CONTEXT_DATA_DLL_REDIRECTION.
+        private const uint PathIncludesBaseName = 1;
+        private const uint PathOmitsAssemblyRoot = 2;
+        private const uint PathExpand = 4;
 
         internal const ulong PebActivationContextData64 = 0x2F8;
         internal const ulong PebActivationContextData32 = 0x1F8;
@@ -71,6 +91,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static readonly uint[] SectionIds =
         {
+            1u,  // ACTIVATION_CONTEXT_SECTION_ASSEMBLY_INFORMATION.
             2u,  // ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION.
             3u,  // ACTIVATION_CONTEXT_SECTION_WINDOW_CLASS_REDIRECTION.
             4u,  // ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION.
@@ -112,14 +133,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             public string Version;
             public string GuestDirectory;
+            public string ManifestPath;
             public readonly List<AssemblyIdentity> Dependencies = new();
-            public readonly List<string> Files = new();
+            public readonly List<(string Name, string LoadFrom)> Files = new();
             public readonly List<(string Name, bool Versioned, string Dll)> WindowClasses = new();
             public readonly List<(string Namespace, string Name, string Value)> Settings = new();
         }
 
         internal readonly record struct ActivationContextRequest(byte HandleType, ulong FileHandle, ulong Handle, ulong Offset, ulong Size,
-            ushort ProcessorArchitecture, ulong OutputPointer);
+            ushort ProcessorArchitecture, ulong OutputPointer, string ManifestPath);
 
         internal static NTSTATUS CreateActivationContext(BinaryEmulator Instance, in ActivationContextRequest Request, out ulong Data)
         {
@@ -129,7 +151,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (!TryGetArchitecture(Request.ProcessorArchitecture, out BinaryArchitecture Architecture)
                 || !TryReadRequestManifest(Instance, Request, out byte[] Manifest)
-                || !TryResolveDependencies(Instance, Manifest, Architecture, true, out AssemblyManifest Root, out List<AssemblyManifest> Assemblies)
+                || !TryResolveDependencies(Instance, Manifest, Request.ManifestPath, Architecture, true, out AssemblyManifest Root, out List<AssemblyManifest> Assemblies)
                 || !TryWriteActivationContext(Root, Assemblies, out ReadOnlySpan<byte> Context))
             {
                 if ((Instance.Settings.Flags & LogFlags.Issues) != 0)
@@ -161,8 +183,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return 0;
 
             // Process startup tolerates missing assemblies that NT would reject.
-            if (!TryResolveDependencies(Instance, Manifest, Instance._binary.Architecture, false, out AssemblyManifest Root, out List<AssemblyManifest> Assemblies)
-                || (Assemblies.Count == 0 && Root.Settings.Count == 0) || !TryWriteActivationContext(Root, Assemblies, out ReadOnlySpan<byte> Data))
+            if (!TryResolveDependencies(Instance, Manifest, Module.Path, Instance._binary.Architecture, false, out AssemblyManifest Root, out List<AssemblyManifest> Assemblies)
+                || (Assemblies.Count == 0 && Root.Settings.Count == 0 && Root.Files.Count == 0) || !TryWriteActivationContext(Root, Assemblies, out ReadOnlySpan<byte> Data))
                 return 0;
 
             ulong Address = Instance.WinHelper.MapUnnamedSectionView(Data, MemoryProtection.Read);
@@ -215,7 +237,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Module == null)
                 return null;
 
-            return ReadEmbeddedManifest(new MappedImage(Instance, Module.MappedBase)) ?? ReadExternalManifest(Module.Path);
+            return ReadEmbeddedManifest(new MappedImage(Instance, Module.MappedBase))
+                ?? ReadExternalManifest(GeneralHelper.IO.ResolveHostPath(Module.Path, BinaryFormat.PE));
         }
 
         internal static byte[] ReadImageManifest(BinaryFile Image, string HostPath)
@@ -244,10 +267,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Image.TryRead(DataRva, Manifest) ? Manifest : null;
         }
 
-        private static bool TryResolveDependencies(BinaryEmulator Instance, byte[] Manifest, BinaryArchitecture Architecture,
+        private static bool TryResolveDependencies(BinaryEmulator Instance, byte[] Manifest, string ManifestPath, BinaryArchitecture Architecture,
             bool RequireAll, out AssemblyManifest Root, out List<AssemblyManifest> Assemblies)
         {
-            Root = new AssemblyManifest();
+            Root = new AssemblyManifest { ManifestPath = ManifestPath };
             Assemblies = new List<AssemblyManifest>();
             if (!TryParseManifest(Manifest, Root))
                 return false;
@@ -333,11 +356,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                                 break;
                             }
 
+                            case "assemblyIdentity" when Reader.Depth == 1:
+                                Content.Version ??= Reader.GetAttribute("version");
+                                break;
+
                             case "file" when Reader.Depth == 1:
                             {
                                 string Name = Reader.GetAttribute("name");
                                 if (!string.IsNullOrEmpty(Name))
-                                    Content.Files.Add(Name);
+                                    Content.Files.Add((Name, Reader.GetAttribute("loadFrom")));
                                 File = Reader.IsEmptyElement ? null : Name;
                                 break;
                             }
@@ -449,7 +476,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Dlls != null)
             {
                 foreach (WinDirectoryEntry Dll in Dlls)
-                    Assembly.Files.Add(Dll.Name);
+                    Assembly.Files.Add((Dll.Name, null));
             }
 
             return true;
@@ -473,8 +500,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write32(TocOffset + 0x04, (uint)SectionIds.Length);
             Writer.Write32(TocOffset + 0x08, TocEntriesOffset);
 
-            Writer.Write32(AssemblyRosterOffset + 0x00, 0x14u);
-            Writer.Write32(AssemblyRosterOffset + 0x08, 1u);
+            Writer.Write32(AssemblyRosterOffset + 0x00, RosterHeaderSize);
+            Writer.Write32(AssemblyRosterOffset + 0x04, 1u);
+            Writer.Write32(AssemblyRosterOffset + 0x08, RosterEntryCount);
+            Writer.Write32(AssemblyRosterOffset + 0x0C, RosterEntriesOffset);
+            Writer.Write32(RosterEntriesOffset, RosterEntryInvalid);
+
+            List<AssemblyManifest> Sources = new(Assemblies.Count + 1) { Root };
+            Sources.AddRange(Assemblies);
 
             for (int Index = 0; Index < SectionIds.Length; Index++)
             {
@@ -482,8 +515,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 int Base = Writer.Length;
                 bool Written = Id switch
                 {
-                    DllRedirectionSectionId => TryWriteDllRedirectionSection(Writer, Assemblies),
-                    WindowClassRedirectionSectionId => TryWriteWindowClassSection(Writer, Assemblies),
+                    AssemblyInformationSectionId => TryWriteAssemblySection(Writer, Root),
+                    DllRedirectionSectionId => TryWriteDllRedirectionSection(Writer, Sources),
+                    WindowClassRedirectionSectionId => TryWriteWindowClassSection(Writer, Sources),
                     ApplicationSettingsSectionId => TryWriteSettingsSection(Writer, Root.Settings),
                     _ => TryWriteEmptySection(Writer, Id == 4u || Id == 5u || Id == 6u || Id == 9u),
                 };
@@ -511,16 +545,49 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private static bool TryWriteDllRedirectionSection(ContextWriter Writer, List<AssemblyManifest> Assemblies)
+        private static bool TryWriteAssemblySection(ContextWriter Writer, AssemblyManifest Root)
         {
-            List<(string Key, string Path, int Roster)> Entries = new();
+            if (!TryBeginStringSection(Writer, 1, out int Base)
+                || !Writer.TryWriteString(string.Empty, out int KeyOffset, out _)
+                || !Writer.TryReserve(AssemblyInformationSize, out int Information)
+                || !Writer.TryWriteString(Root.ManifestPath ?? string.Empty, out int PathOffset, out int PathBytes))
+                return false;
+
+            Writer.Write32(Information + 0x00, AssemblyInformationSize);
+            Writer.Write32(Information + 0x04, RootAssembly | PrivateAssembly);
+            Writer.Write32(Information + 0x10, ManifestPathWin32File);
+            Writer.Write32(Information + 0x14, (uint)PathBytes);
+            Writer.Write32(Information + 0x18, (uint)(PathOffset - Base));
+            Writer.Write32(Information + 0x24, 1u);
+            Writer.Write32(Information + 0x40, 1u);
+
+            int InformationBytes = Writer.Length - Information;
+            WriteStringEntry(Writer, Base, 0, KeyOffset, 0, Information, InformationBytes, RootRosterIndex);
+
+            int Entry = RosterEntriesOffset + RootRosterIndex * RosterEntrySize;
+            Writer.Write32(Entry + 0x00, RosterEntryRoot);
+            Writer.Write32(Entry + 0x10, (uint)Information);
+            Writer.Write32(Entry + 0x14, (uint)InformationBytes);
+            Writer.Write32(AssemblyRosterOffset + 0x10, (uint)Base);
+            return true;
+        }
+
+        private static bool TryWriteDllRedirectionSection(ContextWriter Writer, List<AssemblyManifest> Sources)
+        {
+            List<(string Key, string Path, uint Flags, int Roster)> Entries = new();
             HashSet<string> Seen = new(StringComparer.OrdinalIgnoreCase);
-            for (int Assembly = 0; Assembly < Assemblies.Count; Assembly++)
+            for (int Source = 0; Source < Sources.Count; Source++)
             {
-                foreach (string File in Assemblies[Assembly].Files)
+                string Directory = Sources[Source].GuestDirectory;
+                foreach ((string Name, string LoadFrom) in Sources[Source].Files)
                 {
-                    if (Seen.Add(File))
-                        Entries.Add((File, Assemblies[Assembly].GuestDirectory, FirstDependencyRosterIndex + Assembly));
+                    if (!Seen.Add(Name))
+                        continue;
+
+                    if (!string.IsNullOrEmpty(LoadFrom))
+                        Entries.Add((Name, LoadFrom, PathIncludesBaseName | (LoadFrom.Contains('%') ? PathExpand : 0), RootRosterIndex + Source));
+                    else
+                        Entries.Add((Name, Directory, Directory == null ? PathOmitsAssemblyRoot : 0, RootRosterIndex + Source));
                 }
             }
 
@@ -529,36 +596,44 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             for (int Index = 0; Index < Entries.Count; Index++)
             {
-                if (!Writer.TryWriteString(Entries[Index].Key, out int KeyOffset, out int KeyBytes)
-                    || !Writer.TryReserve(DllRedirectionSize + PathSegmentSize, out int Redirection)
-                    || !Writer.TryWriteString(Entries[Index].Path, out int PathOffset, out int PathBytes))
+                (string Key, string Path, uint Flags, int Roster) = Entries[Index];
+                if (!Writer.TryWriteString(Key, out int KeyOffset, out int KeyBytes) || !Writer.TryReserve(DllRedirectionSize, out int Redirection))
                     return false;
 
+                int DataBytes = DllRedirectionSize;
                 Writer.Write32(Redirection + 0x00, DllRedirectionSize);
-                Writer.Write32(Redirection + 0x08, (uint)PathBytes);
-                Writer.Write32(Redirection + 0x0C, 1u);
-                Writer.Write32(Redirection + 0x10, (uint)(Redirection + DllRedirectionSize - Base));
-                Writer.Write32(Redirection + DllRedirectionSize + 0x00, (uint)PathBytes);
-                Writer.Write32(Redirection + DllRedirectionSize + 0x04, (uint)(PathOffset - Base));
+                Writer.Write32(Redirection + 0x04, Flags);
+                if (Path != null)
+                {
+                    if (!Writer.TryReserve(PathSegmentSize, out int Segment) || !Writer.TryWriteString(Path, out int PathOffset, out int PathBytes))
+                        return false;
 
-                WriteStringEntry(Writer, Base, Index, KeyOffset, KeyBytes, Redirection, DllRedirectionSize, Entries[Index].Roster);
+                    Writer.Write32(Redirection + 0x08, (uint)PathBytes);
+                    Writer.Write32(Redirection + 0x0C, 1u);
+                    Writer.Write32(Redirection + 0x10, (uint)(Segment - Base));
+                    Writer.Write32(Segment + 0x00, (uint)PathBytes);
+                    Writer.Write32(Segment + 0x04, (uint)(PathOffset - Base));
+                    DataBytes += PathSegmentSize + PathBytes;
+                }
+
+                WriteStringEntry(Writer, Base, Index, KeyOffset, KeyBytes, Redirection, DataBytes, Roster);
             }
 
             return true;
         }
 
         // Versioned-name offsets use the entry data. DLL-name offsets use the section.
-        private static bool TryWriteWindowClassSection(ContextWriter Writer, List<AssemblyManifest> Assemblies)
+        private static bool TryWriteWindowClassSection(ContextWriter Writer, List<AssemblyManifest> Sources)
         {
             List<(string Key, string Versioned, string Dll, int Roster)> Entries = new();
             HashSet<string> Seen = new(StringComparer.OrdinalIgnoreCase);
-            for (int Assembly = 0; Assembly < Assemblies.Count; Assembly++)
+            for (int Source = 0; Source < Sources.Count; Source++)
             {
-                string Version = Assemblies[Assembly].Version;
-                foreach ((string Name, bool Versioned, string Dll) in Assemblies[Assembly].WindowClasses)
+                string Version = Sources[Source].Version;
+                foreach ((string Name, bool Versioned, string Dll) in Sources[Source].WindowClasses)
                 {
                     if (Seen.Add(Name))
-                        Entries.Add((Name, Versioned ? Version + "!" + Name : Name, Dll, FirstDependencyRosterIndex + Assembly));
+                        Entries.Add((Name, Versioned ? Version + "!" + Name : Name, Dll, RootRosterIndex + Source));
                 }
             }
 
