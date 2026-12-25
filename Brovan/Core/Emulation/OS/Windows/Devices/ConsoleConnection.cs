@@ -526,6 +526,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Link.TryConnect(Instance);
             // One that found no room before.
             Link.Listen(Instance);
+            Link.Watch(Instance);
             Host?.Hear();
         }
 
