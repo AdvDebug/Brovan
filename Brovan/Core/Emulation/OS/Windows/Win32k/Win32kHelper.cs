@@ -2977,6 +2977,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint MapVirtualScanCodeToKeyEx = 3;
         internal const uint MapVirtualKeyToScanCodeEx = 4;
 
+        internal const byte VkCancel = 0x03;
         internal const byte VkBack = 0x08;
         internal const byte VkTab = 0x09;
         internal const byte VkReturn = 0x0D;
@@ -3338,6 +3339,38 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Mapping = default;
             Shifted = false;
             return false;
+        }
+
+        private const short NoKey = -1;
+        private const short WithShift = 0x100;
+        private const short WithControl = 0x200;
+
+        // InternalVkKeyScanEx in win32kbase, over the tables of kbdus.dll.
+        internal static short FindKeyOfCharacter(char Character)
+        {
+            switch ((int)Character)
+            {
+                case 0x00:
+                    return WithControl | WithShift | '2';
+                case 0x03:
+                    return VkCancel;
+                case 0x0A:
+                    return WithControl | VkReturn;
+                case 0x1C:
+                    return WithControl | VkOem5;
+                case 0x1D:
+                    return WithControl | VkOem6;
+                case 0x1E:
+                    return WithControl | WithShift | '6';
+                case 0x1F:
+                    return WithControl | WithShift | VkOemMinus;
+                case 0x7F:
+                    return WithControl | VkBack;
+            }
+
+            if (TryFindCharacterKey(Character, out Win32kKeyMapping Mapping, out bool Shifted))
+                return (short)(Shifted ? WithShift | Mapping.VirtualKey : Mapping.VirtualKey);
+            return Character < ' ' ? (short)(WithControl | (Character + '@')) : NoKey;
         }
 
         internal static uint UnsidedVirtualKey(uint VirtualKey, out uint ScanCodeEx)
