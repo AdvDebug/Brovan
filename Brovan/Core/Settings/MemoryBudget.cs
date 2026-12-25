@@ -279,6 +279,9 @@ namespace Brovan.Core.Settings
         // Host windows of one process. Windows has no limit, because a recreated window loses its activation state.
         public static int HostTopLevels { get; private set; }
 
+        // Child windows of one process whose swapchain presents through a host window of its own.
+        public static int ChildSurfaces { get; private set; }
+
         // Host-side pixels of the top-level windows of one process.
         public static ulong BackingStoreBytes { get; private set; }
 
@@ -403,6 +406,7 @@ namespace Brovan.Core.Settings
             UnicornBlockEntries = (uint)(CodeBufferBytes / 2048);
             UnicornRetireBytes = PendingFreeBytes / 4;
             HostTopLevels = GeneralHelper.IsWindows ? int.MaxValue : (int)Pick(Off: 4096, Minimal: 2048, Medium: 512, High: 256, Aggressive: 128);
+            ChildSurfaces = (int)Pick(Off: 256, Minimal: 128, Medium: 64, High: 32, Aggressive: 16);
             BackingStoreBytes = Megabytes(Pick(Off: 1024, Minimal: 512, Medium: 256, High: 128, Aggressive: 64));
             QueuedBlitBytes = (long)Megabytes(Pick(Off: 24, Minimal: 24, Medium: 16, High: 8, Aggressive: 8));
             ScratchSurfaceBytes = (long)Megabytes(Pick(Off: 4, Minimal: 4, Medium: 2, High: 1, Aggressive: 1));

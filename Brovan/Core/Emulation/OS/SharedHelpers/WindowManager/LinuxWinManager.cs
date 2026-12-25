@@ -2118,12 +2118,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         }
 
         // Created with no input selected, so its events go to the parent.
+        // The protocol has 16 bits for each.
+        private static int SurfacePlace(int value) => Math.Clamp(value, short.MinValue, short.MaxValue);
+
+        private static uint SurfaceSize(int value) => (uint)Math.Clamp(value, 1, short.MaxValue);
+
         private IntPtr CreateSurfaceWindow(IntPtr parent, int x, int y, int width, int height)
         {
             if (_xDisplay == IntPtr.Zero || parent == IntPtr.Zero)
                 return IntPtr.Zero;
 
-            IntPtr window = X11.XCreateSimpleWindow(_xDisplay, parent, x, y, (uint)Math.Max(width, 1), (uint)Math.Max(height, 1), 0,
+            IntPtr window = X11.XCreateSimpleWindow(_xDisplay, parent, SurfacePlace(x), SurfacePlace(y), SurfaceSize(width), SurfaceSize(height), 0,
                 _blackPixel, _blackPixel);
             if (window == IntPtr.Zero)
                 return IntPtr.Zero;
@@ -3189,7 +3194,25 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     if (_window == IntPtr.Zero)
                         return;
 
-                    X11.XMoveResizeWindow(_parent._display, _window, x, y, (uint)Math.Max(width, 1), (uint)Math.Max(height, 1));
+                    X11.XMoveResizeWindow(_parent._display, _window, SurfacePlace(x), SurfacePlace(y), SurfaceSize(width), SurfaceSize(height));
+                    X11.XFlush(_parent._display);
+                }
+
+                public void SetRegion(GdiClipRect[] rects, int x, int y)
+                {
+                    if (_window == IntPtr.Zero)
+                        return;
+
+                    if (rects is { Length: 0 })
+                    {
+                        X11.XUnmapWindow(_parent._display, _window);
+                    }
+                    else
+                    {
+                        CutWindow(_parent._display, _window, rects, x, y);
+                        X11.XMapWindow(_parent._display, _window);
+                    }
+
                     X11.XFlush(_parent._display);
                 }
 
@@ -3243,7 +3266,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             private static bool _shapeFailed;
 
-            public unsafe void SetShape(GdiClipRect[] rects, int x, int y)
+            public void SetShape(GdiClipRect[] rects, int x, int y) => CutWindow(_display, _window, rects, x, y);
+
+            private static unsafe void CutWindow(IntPtr display, IntPtr window, GdiClipRect[] rects, int x, int y)
             {
                 const int ShapeBounding = 0;
                 const int ShapeSet = 0;
@@ -3256,7 +3281,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 {
                     if (rects == null)
                     {
-                        X11.XShapeCombineMask(_display, _window, ShapeBounding, 0, 0, IntPtr.Zero, ShapeSet);
+                        X11.XShapeCombineMask(display, window, ShapeBounding, 0, 0, IntPtr.Zero, ShapeSet);
                     }
                     else
                     {
@@ -3272,10 +3297,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         }
 
                         fixed (X11.XRectangle* first = parts)
-                            X11.XShapeCombineRectangles(_display, _window, ShapeBounding, 0, 0, first, rects.Length, ShapeSet, Unsorted);
+                            X11.XShapeCombineRectangles(display, window, ShapeBounding, 0, 0, first, rects.Length, ShapeSet, Unsorted);
                     }
 
-                    X11.XFlush(_display);
+                    X11.XFlush(display);
                 }
                 catch (Exception Error) when (Error is DllNotFoundException or EntryPointNotFoundException)
                 {

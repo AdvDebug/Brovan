@@ -7748,6 +7748,27 @@ namespace Brovan.Core.Emulation.OS.Windows
             OffsetY -= InsetTop;
         }
 
+        internal void NoteWindowLayout(WinWindow Window)
+        {
+            WinWindowLayout Layout = new WinWindowLayout(Window.X, Window.Y, Window.Width, Window.Height, Window.Style, Window.ExStyle,
+                Window.Visible, Window.ParentHwnd, Window.MenuBarHeight, Window.OwnFrame, Window.Shape);
+            if (Layout == Window.PublishedLayout)
+                return;
+
+            Window.PublishedLayout = Layout;
+            ChangeWindowLayout(Window);
+            if (Window.OwnDc != 0)
+                Win32kHelper.PublishDcVisibleArea(Emulator, Window.OwnDc);
+        }
+
+        // Comes after the change. The frame of a top level goes to the host with its own PresentDesktop.
+        private void ChangeWindowLayout(WinWindow Window)
+        {
+            WindowLayoutGeneration++;
+            if (Window.ParentHwnd != 0)
+                PresentChildSurfaces();
+        }
+
         private int WindowLayoutGeneration;
         private readonly Dictionary<ulong, WindowClipEntry> WindowClips = new();
         private readonly List<GdiClipRect> WindowClipScratch = new();
@@ -9107,15 +9128,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             Win32kMenu.UpdateBar(Emulator, Window);
-            WinWindowLayout Layout = new WinWindowLayout(Window.X, Window.Y, Window.Width, Window.Height, Window.Style, Window.ExStyle,
-                Window.Visible, Window.ParentHwnd, Window.MenuBarHeight, Window.OwnFrame, Window.Shape);
-            if (Layout != Window.PublishedLayout)
-            {
-                Window.PublishedLayout = Layout;
-                WindowLayoutGeneration++;
-                if (Window.OwnDc != 0)
-                    Win32kHelper.PublishDcVisibleArea(Emulator, Window.OwnDc);
-            }
+            NoteWindowLayout(Window);
 
             ulong ClientWindow = EnsureUserWindowObject(Window);
             ulong DesktopInfo = EnsureUserDesktopInfo();
@@ -10288,7 +10301,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Index == Previous)
                 return false;
 
-            WindowLayoutGeneration++;
+            ChangeWindowLayout(Window);
             RefreshWindowFamily(Parent);
             return true;
         }
@@ -10770,20 +10783,87 @@ namespace Brovan.Core.Emulation.OS.Windows
                 LayeredFlags = Window.LayeredFlags,
                 LayeredColorKey = Window.LayeredColorKey,
                 LayeredAlpha = Window.LayeredAlpha,
+                ChildSurfaces = GetChildSurfacePlaces(Window),
             };
+        }
+
+        private ChildSurfacePlace[] GetChildSurfacePlaces(WinWindow Root)
+        {
+            ReadOnlySpan<(ulong Root, ulong Window)> Presenters = GuiManager.ChildPresenters;
+            if (Presenters.IsEmpty)
+                return null;
+
+            List<ChildSurfacePlace> Places = null;
+            foreach ((ulong PresenterRoot, ulong Hwnd) in Presenters)
+            {
+                if (PresenterRoot != Root.Hwnd || GetWindow(Hwnd) is not { Destroyed: false } Child || GetRootWindow(Child) != Root)
+                    continue;
+
+                GetSurfaceOrigin(Hwnd, out int X, out int Y, out _);
+                Win32kHelper.GetClientRect(Emulator, Child, out _, out _, out int Width, out int Height);
+                (Places ??= new List<ChildSurfacePlace>(Presenters.Length)).Add(new ChildSurfacePlace
+                {
+                    Window = Hwnd,
+                    X = X,
+                    Y = Y,
+                    Width = Width,
+                    Height = Height,
+                    Visible = IsRedrawHeldBack(Child) ? null : GetWindowClip(Hwnd),
+                });
+            }
+
+            return Places?.ToArray();
+        }
+
+        private bool IsRedrawHeldBack(WinWindow Window)
+        {
+            for (int Depth = 0; Window != null && Depth < MaxWindowAncestorDepth; Depth++)
+            {
+                if (Window.RedrawDisabled)
+                    return true;
+
+                Window = Window.ParentHwnd == 0 ? null : GetWindow(Window.ParentHwnd);
+            }
+
+            return false;
+        }
+
+        private void PresentChildSurfaces()
+        {
+            if (DesktopDisplay is not GuiThreadManager Manager)
+                return;
+
+            foreach ((ulong Root, _) in Manager.ChildPresenters)
+            {
+                if (GetWindow(Root) is not { Destroyed: false, ParentHwnd: 0 } Window)
+                    continue;
+
+                BuildTopLevelFrame(Window, out TopLevelFrame Frame);
+                Manager.EnqueueTopLevel(Frame);
+            }
         }
 
         private IntPtr EnsureTopLevelHostHandle(GuiThreadManager GuiManager, ulong GuestHwnd, out object Hold)
         {
             Hold = null;
-            WinWindow Root = GetRootWindow(GetWindow(GuestHwnd)) ?? GetForegroundOrTopVisibleWindow();
+            WinWindow Presenter = GetWindow(GuestHwnd);
+            WinWindow Root = GetRootWindow(Presenter);
+            if (Root == null)
+                Presenter = Root = GetForegroundOrTopVisibleWindow();
 
             if (Root == null)
                 return IntPtr.Zero;
 
+            // The host shows no child window over the pixels of an update.
+            if ((Root.ExStyle & Win32kHelper.WindowExStyleLayered) != 0 || !GuiManager.SupportsChildSurfaces)
+                Presenter = Root;
+
+            if (Presenter != Root && !GuiManager.TryReserveChildSurface(Root.Hwnd, Presenter.Hwnd))
+                return IntPtr.Zero;
+
             BuildTopLevelFrame(Root, out TopLevelFrame Frame);
             GuiManager.EnqueueTopLevel(Frame);
-            return GuiManager.EnsureTopLevelHandle(Root.Hwnd, out Hold);
+            return GuiManager.EnsurePresentationHandle(Root.Hwnd, Presenter.Hwnd, out Hold);
         }
 
         public WinWindow GetRootWindow(WinWindow Window)

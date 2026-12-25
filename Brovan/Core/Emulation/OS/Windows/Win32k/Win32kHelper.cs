@@ -13425,6 +13425,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 Window.IsDialog = (Updated & WindowStateDialogMask) != 0;
             }
 
+            Instance.WinHelper.NoteWindowLayout(Window);
             return true;
         }
 

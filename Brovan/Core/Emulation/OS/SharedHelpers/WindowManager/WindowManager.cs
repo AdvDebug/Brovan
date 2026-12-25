@@ -1415,6 +1415,25 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
     /// The client rectangle is in guest screen coordinates, which are host pixels unless the host virtualizes the
     /// guest's DPI awareness (Windows only).
     /// </summary>
+    // Surface coordinates. Visible is what the windows around leave of it, and null while WM_SETREDRAW holds the window back.
+    public struct ChildSurfacePlace
+    {
+        public ulong Window;
+        public int X;
+        public int Y;
+        public int Width;
+        public int Height;
+        public GdiClipRect[] Visible;
+
+        public readonly bool HasBoundsOf(in ChildSurfacePlace other) => X == other.X && Y == other.Y && Width == other.Width && Height == other.Height;
+
+        public readonly bool Matches(in ChildSurfacePlace other)
+        {
+            return Window == other.Window && HasBoundsOf(other) && (Visible == null) == (other.Visible == null)
+                && MemoryMarshal.AsBytes<GdiClipRect>(Visible).SequenceEqual(MemoryMarshal.AsBytes<GdiClipRect>(other.Visible));
+        }
+    }
+
     public struct TopLevelFrame
     {
         public ulong Window;
@@ -1453,6 +1472,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public int ShapeX;
         public int ShapeY;
 
+        // Of the children whose swapchain presents to this host window, null without one.
+        public ChildSurfacePlace[] ChildSurfaces;
+
         public bool HostGeometryStale;
 
         public uint PlaceRevision;
@@ -1463,11 +1485,41 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         // A shape is never changed in place.
         public bool HasShapeOf(in TopLevelFrame other) => ReferenceEquals(Shape, other.Shape) && ShapeX == other.ShapeX && ShapeY == other.ShapeY;
 
+        public readonly bool TryGetPlace(ulong window, out ChildSurfacePlace place)
+        {
+            foreach (ref readonly ChildSurfacePlace candidate in ChildSurfaces.AsSpan())
+            {
+                if (candidate.Window == window)
+                {
+                    place = candidate;
+                    return true;
+                }
+            }
+
+            place = default;
+            return false;
+        }
+
+        private readonly bool HasPlacesOf(in TopLevelFrame other)
+        {
+            if ((ChildSurfaces?.Length ?? 0) != (other.ChildSurfaces?.Length ?? 0))
+                return false;
+
+            for (int i = 0; i < (ChildSurfaces?.Length ?? 0); i++)
+            {
+                if (!ChildSurfaces[i].Matches(other.ChildSurfaces[i]))
+                    return false;
+            }
+
+            return true;
+        }
+
         public bool Matches(in TopLevelFrame other)
         {
             return PlaceRevision == other.PlaceRevision
                 && StateRevision == other.StateRevision
                 && HasShapeOf(other)
+                && HasPlacesOf(other)
                 && Owner == other.Owner
                 && ClientX == other.ClientX
                 && ClientY == other.ClientY
@@ -1630,6 +1682,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         IntPtr NativeHandle { get; }
 
         void SetBounds(int x, int y, int width, int height);
+
+        // Null is the whole surface, and no rectangle hides it.
+        void SetRegion(GdiClipRect[] rects, int x, int y);
     }
 
     public interface ITopLevelWindowHost

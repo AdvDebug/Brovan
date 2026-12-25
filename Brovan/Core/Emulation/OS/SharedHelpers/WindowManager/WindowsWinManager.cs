@@ -2704,6 +2704,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 private readonly WindowsWindow _parent;
                 private IntPtr _hwnd;
+                private bool _cut;
 
                 internal ClientSurface(WindowsWindow parent, IntPtr hwnd)
                 {
@@ -2720,6 +2721,31 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                     _parent.EnterDpiAwareness();
                     SetWindowPos(_hwnd, IntPtr.Zero, x, y, Math.Max(width, 0), Math.Max(height, 0), SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+
+                public void SetRegion(GdiClipRect[] rects, int x, int y)
+                {
+                    if (_hwnd == IntPtr.Zero)
+                        return;
+
+                    _parent.EnterDpiAwareness();
+                    if (rects is { Length: 0 })
+                    {
+                        ShowWindow(_hwnd, SW_HIDE);
+                        return;
+                    }
+
+                    // A window with a region goes through the composition of the host, so a whole one has none.
+                    if (rects != null || _cut)
+                    {
+                        IntPtr region = rects == null ? IntPtr.Zero : CreateRegion(rects, x, y);
+                        if (SetWindowRgn(_hwnd, region, true) == 0 && region != IntPtr.Zero)
+                            DeleteObject(region);
+
+                        _cut = rects != null;
+                    }
+
+                    ShowWindow(_hwnd, SW_SHOWNA);
                 }
 
                 public void Dispose()

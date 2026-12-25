@@ -92,19 +92,34 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
     internal sealed class SurfaceHold
     {
         public readonly ITopLevelWindow Host;
+        public readonly ulong Root;
         public readonly ulong Window;
 
         // Null when the top level presents to its host window itself.
         public IPresentationSurface Surface;
         public int Count;
+        public ChildSurfacePlace Place;
 
-        public SurfaceHold(ITopLevelWindow host, ulong window)
+        public SurfaceHold(ITopLevelWindow host, ulong root, ulong window)
         {
             Host = host;
+            Root = root;
             Window = window;
         }
 
+        public bool IsChild => Window != Root;
+
         public IntPtr NativeHandle => Surface?.NativeHandle ?? Host.NativeHandle;
+    }
+
+    internal sealed class SurfaceRequest : TaskCompletionSource<(SurfaceHold Hold, IntPtr Handle)>
+    {
+        public readonly ulong Window;
+
+        public SurfaceRequest(ulong window) : base(TaskCreationOptions.RunContinuationsAsynchronously)
+        {
+            Window = window;
+        }
     }
 
     internal struct PresentState
@@ -211,11 +226,17 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private ulong[] _pendingStacking;
         private (ulong Window, bool Insists)? _pendingActivation;
 
+        // Under the present lock. The array is made anew for each change of the keys and read without the lock.
+        private readonly Dictionary<(ulong Root, ulong Window), int> _childPresenters = new();
+        private (ulong Root, ulong Window)[] _childPresenterKeys = Array.Empty<(ulong, ulong)>();
+        private bool _childPresentersRefused;
+
         // GUI thread only. An orphaned host window outlived its guest window and goes when its last hold does.
         private readonly Dictionary<ulong, ITopLevelWindow> _hostWindows = new();
 
-        // GUI thread only. The first hold of a window decides how its swapchain presents until the last hold goes: a window
-        // that draws part of its frame itself presents through a surface over its client area, any other to itself.
+        // GUI thread only. The first hold of a window decides how its swapchain presents until the last hold goes: a child presents
+        // through a surface at its place, a top level that draws part of its frame itself through one over its client area, any
+        // other to itself.
         private readonly Dictionary<ITopLevelWindow, List<SurfaceHold>> _surfaceHolds = new();
         private readonly HashSet<ITopLevelWindow> _orphanedHosts = new();
         private List<TopLevelEntry> _applyingTopLevels = new();
@@ -482,15 +503,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         /// <summary>
         /// Blocks until the GUI thread answers.
         /// </summary>
-        public IntPtr EnsureTopLevelHandle(ulong window, out object hold)
+        // A child is reserved first (TryReserveChildSurface).
+        public IntPtr EnsurePresentationHandle(ulong root, ulong window, out object hold)
         {
             hold = null;
             if (!SupportsTopLevels)
                 return IntPtr.Zero;
 
-            TaskCompletionSource<(SurfaceHold Hold, IntPtr Handle)> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            Submit(new GuiCommand { Kind = GuiCommandKind.EnsureTopLevel, Hwnd = window, Request = completion });
-            WaitForGuiThread(completion.Task, nameof(EnsureTopLevelHandle));
+            SurfaceRequest completion = new(window);
+            Submit(new GuiCommand { Kind = GuiCommandKind.EnsureTopLevel, Hwnd = root, Request = completion });
+            WaitForGuiThread(completion.Task, nameof(EnsurePresentationHandle));
 
             // A late answer still took a hold.
             if (!completion.Task.IsCompleted)
@@ -503,6 +525,52 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             (SurfaceHold taken, IntPtr handle) = completion.Task.Result;
             hold = taken;
             return handle;
+        }
+
+        public bool SupportsChildSurfaces => SupportsTopLevels && _clientSurfacesSupported;
+
+        public ReadOnlySpan<(ulong Root, ulong Window)> ChildPresenters => Volatile.Read(ref _childPresenterKeys);
+
+        // Comes before the frame that names the place of the child, so the surface is made there.
+        public bool TryReserveChildSurface(ulong root, ulong window)
+        {
+            lock (_presentSync)
+            {
+                if (_childPresenters.TryGetValue((root, window), out int count) || _childPresenters.Count < MemoryBudget.ChildSurfaces)
+                {
+                    _childPresenters[(root, window)] = count + 1;
+                    if (count == 0)
+                        Volatile.Write(ref _childPresenterKeys, _childPresenters.Keys.ToArray());
+
+                    return true;
+                }
+
+                if (_childPresentersRefused)
+                    return false;
+
+                _childPresentersRefused = true;
+            }
+
+            Utils.LogError($"[GuiThreadManager] Child window {window:X} gets no surface: {MemoryBudget.ChildSurfaces} children present already");
+            return false;
+        }
+
+        private void ReleaseChildSurface(ulong root, ulong window)
+        {
+            lock (_presentSync)
+            {
+                if (!_childPresenters.TryGetValue((root, window), out int count))
+                    return;
+
+                if (count > 1)
+                {
+                    _childPresenters[(root, window)] = count - 1;
+                    return;
+                }
+
+                _childPresenters.Remove((root, window));
+                Volatile.Write(ref _childPresenterKeys, _childPresenters.Keys.ToArray());
+            }
         }
 
         public void ReleaseTopLevelHold(object hold)
@@ -1424,10 +1492,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 {
                     ApplyPendingTopLevels();
                     ITopLevelWindow host = EnsureHostWindow(command.Hwnd, 0);
-                    SurfaceHold hold = host != null ? TakeHold(host, command.Hwnd) : null;
+                    SurfaceRequest request = (SurfaceRequest)command.Request;
+                    SurfaceHold hold = host != null ? TakeHold(host, command.Hwnd, request.Window) : null;
+                    if (hold == null && request.Window != command.Hwnd)
+                        ReleaseChildSurface(command.Hwnd, request.Window);
 
                     // Read after the hold began, because BeginPresentation can replace the host's native window.
-                    ((TaskCompletionSource<(SurfaceHold, IntPtr)>)command.Request).SetResult((hold, hold?.NativeHandle ?? IntPtr.Zero));
+                    request.SetResult((hold, hold?.NativeHandle ?? IntPtr.Zero));
                     return;
                 }
 
@@ -1628,6 +1699,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 {
                     surface.SetBounds(record.GuestInsetLeft, record.GuestInsetTop, record.ClientWidth, record.ClientHeight);
                 }
+
+                PlaceChildSurfaces(host, frame);
 
                 if (baseline.Visible != frame.Visible)
                 {
@@ -1898,13 +1971,15 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return false;
         }
 
-        private SurfaceHold TakeHold(ITopLevelWindow host, ulong window)
+        private SurfaceHold TakeHold(ITopLevelWindow host, ulong root, ulong window)
         {
             SurfaceHold hold = FindHold(host, window);
             if (hold == null)
             {
-                hold = new SurfaceHold(host, window);
-                BeginHold(hold);
+                hold = new SurfaceHold(host, root, window);
+                if (!TryBeginHold(hold))
+                    return null;
+
                 if (!_surfaceHolds.TryGetValue(host, out List<SurfaceHold> holds))
                     _surfaceHolds.Add(host, holds = new List<SurfaceHold>(1));
 
@@ -1916,7 +1991,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             return hold;
         }
 
-        private void BeginHold(SurfaceHold hold)
+        private bool TryBeginHold(SurfaceHold hold)
         {
             ITopLevelWindow host = hold.Host;
             TopLevelFrame frame = default;
@@ -1924,31 +1999,81 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             TopLevelEntry entry;
             lock (_presentSync)
             {
-                if (_topLevels.TryGetValue(hold.Window, out entry) && entry.Applied is TopLevelFrame applied)
+                if (_topLevels.TryGetValue(hold.Root, out entry) && entry.Applied is TopLevelFrame applied)
                 {
                     frame = applied;
                     layeredByUpdate = entry.LayeredByUpdate;
                 }
             }
 
+            if (hold.IsChild)
+            {
+                frame.TryGetPlace(hold.Window, out ChildSurfacePlace place);
+                if (!TryCreateSurface(entry, host, place.X, place.Y, place.Width, place.Height, out hold.Surface))
+                    return false;
+
+                place.Visible ??= Array.Empty<GdiClipRect>();
+                hold.Place = place;
+                ShowChildSurface(hold);
+                return true;
+            }
+
             bool guestFrame = frame.GuestInsetLeft != 0 || frame.GuestInsetTop != 0 || frame.GuestInsetRight != 0 || frame.GuestInsetBottom != 0;
             if (_clientSurfacesSupported && guestFrame && !layeredByUpdate && (frame.ExStyle & Win32kHelper.WindowExStyleLayered) == 0
-                && TryCreateClientSurface(entry, host, frame, out IPresentationSurface surface))
+                && TryCreateSurface(entry, host, frame.GuestInsetLeft, frame.GuestInsetTop, frame.ClientWidth, frame.ClientHeight, out hold.Surface))
             {
-                hold.Surface = surface;
-                return;
+                return true;
             }
 
             (host as IBackingStoreTarget)?.Store?.BeginHold();
             RunHostCall(host, static window => window.BeginPresentation());
+            return true;
         }
 
-        private static bool TryCreateClientSurface(TopLevelEntry entry, ITopLevelWindow host, in TopLevelFrame frame, out IPresentationSurface surface)
+        private void PlaceChildSurfaces(ITopLevelWindow host, in TopLevelFrame frame)
+        {
+            if (!_surfaceHolds.TryGetValue(host, out List<SurfaceHold> holds))
+                return;
+
+            foreach (SurfaceHold hold in holds)
+            {
+                if (!hold.IsChild)
+                    continue;
+
+                ChildSurfacePlace old = hold.Place;
+                if (!frame.TryGetPlace(hold.Window, out ChildSurfacePlace place))
+                {
+                    // It went to another root or was destroyed.
+                    place = old;
+                    place.Visible = Array.Empty<GdiClipRect>();
+                }
+
+                if (place.Visible == null || place.Matches(old))
+                    continue;
+
+                hold.Place = place;
+                if (!place.HasBoundsOf(old))
+                    RunHostCall(hold, static moved => moved.Surface.SetBounds(moved.Place.X, moved.Place.Y, moved.Place.Width, moved.Place.Height));
+
+                ShowChildSurface(hold);
+            }
+        }
+
+        private static void ShowChildSurface(SurfaceHold hold)
+        {
+            GdiClipRect[] visible = hold.Place.Visible;
+            bool whole = visible.Length == 1 && visible[0].Left == hold.Place.X && visible[0].Top == hold.Place.Y
+                && visible[0].Right == hold.Place.X + hold.Place.Width && visible[0].Bottom == hold.Place.Y + hold.Place.Height;
+            RunHostCall(hold, whole ? static shown => shown.Surface.SetRegion(null, 0, 0)
+                : static shown => shown.Surface.SetRegion(shown.Place.Visible, -shown.Place.X, -shown.Place.Y));
+        }
+
+        private static bool TryCreateSurface(TopLevelEntry entry, ITopLevelWindow host, int x, int y, int width, int height, out IPresentationSurface surface)
         {
             string failure = "the host refused it";
             try
             {
-                if (host.TryCreateClientSurface(frame.GuestInsetLeft, frame.GuestInsetTop, frame.ClientWidth, frame.ClientHeight, out surface))
+                if (host.TryCreateClientSurface(x, y, width, height, out surface))
                     return true;
             }
             catch (Exception ex)
@@ -1960,7 +2085,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (!entry.SurfaceFailureLogged)
             {
                 entry.SurfaceFailureLogged = true;
-                Utils.LogError($"[GuiThreadManager] Top-level window {entry.Window:X} presents over the frame it draws: {failure}");
+                Utils.LogError($"[GuiThreadManager] Top-level window {entry.Window:X} has no surface for a part of it: {failure}");
             }
 
             return false;
@@ -1969,6 +2094,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private void ReleaseHold(SurfaceHold hold)
         {
             ITopLevelWindow host = hold.Host;
+            if (hold.IsChild)
+                ReleaseChildSurface(hold.Root, hold.Window);
+
             if (!_surfaceHolds.TryGetValue(host, out List<SurfaceHold> holds) || --hold.Count > 0)
                 return;
 
