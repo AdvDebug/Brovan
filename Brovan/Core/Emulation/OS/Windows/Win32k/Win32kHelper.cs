@@ -9557,7 +9557,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 (ScreenX, ScreenY) = PointIn(Instance.WinHelper.GetWindow(Root), ScreenX, ScreenY);
                 LParam = HostEventQueue.MakeLParam(ScreenX, ScreenY);
                 GetClientScreenOrigin(Instance, Root, out int OriginX, out int OriginY);
-                return ChildFromPoint(Instance, Root, ScreenX - OriginX, ScreenY - OriginY, 0);
+                return WindowFromClientPoint(Instance, Root, ScreenX - OriginX, ScreenY - OriginY);
             }
 
             // NT sends every button to the capture window, or else to the window under the point (ProcessMouseButton).
@@ -9570,7 +9570,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             ulong Capture = GetCaptureWindow(Instance);
             ulong Target = Capture != 0 && Instance.WinHelper.GetWindow(Capture) != null
                 ? Capture
-                : ChildFromPoint(Instance, Root, X, Y, 0);
+                : WindowFromClientPoint(Instance, Root, X, Y);
 
             if (Target == Root)
                 return Root;
@@ -9589,7 +9589,13 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Y += OffsetY;
         }
 
-        // X and Y are client coordinates of the top level window, which is the surface every child sits on.
+        private static ulong WindowFromClientPoint(BinaryEmulator Instance, ulong Root, int X, int Y)
+        {
+            Instance.WinHelper.GetSurfaceOrigin(Root, out int ClientX, out int ClientY);
+            return ChildFromPoint(Instance, Root, X + ClientX, Y + ClientY, 0);
+        }
+
+        // X and Y are on the surface of the top level window, which starts above the client area when there is a menu bar.
         private static ulong ChildFromPoint(BinaryEmulator Instance, ulong Hwnd, int X, int Y, int Depth)
         {
             if (Depth >= MaxWindowTreeDepth)
