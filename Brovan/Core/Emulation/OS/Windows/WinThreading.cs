@@ -1009,6 +1009,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal ulong Owner;
         internal ulong Menu;
         internal bool Named;
+        internal bool HasLocalParent;
         internal uint Style;
         internal int X;
         internal int Y;
@@ -1144,7 +1145,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         Create,
         Size,
         Move,
+        State,
         ParentNotify,
+        Show,
         LoadMenu,
         Hook,
     }

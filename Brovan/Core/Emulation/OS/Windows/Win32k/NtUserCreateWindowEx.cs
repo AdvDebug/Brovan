@@ -111,7 +111,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 DpiContext = DpiContext,
                 WindowExtraBytes = WindowClass.WindowExtraBytes,
 
-                // ShowNewWindow invalidates what shows. A child of a hidden window waits for its parent.
+                // A window shown inside a hidden parent owes no paint yet.
                 Dirty = false,
             };
 

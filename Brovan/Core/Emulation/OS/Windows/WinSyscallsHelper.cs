@@ -6173,17 +6173,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             else
                 Window.Style |= Win32kHelper.WindowStyleClipSiblings;
 
-            if ((Creation.Style & Win32kHelper.WindowStyleVisible) != 0)
-                Win32kHelper.SetVisible(Window, true);
-
             if (WinWindows.ContainsKey(Window.Hwnd))
-                ShowNewWindow(Window);
+                MaterializeUserWindow(Window);
             else
                 RegisterWindow(Window);
-
-            // NT: a child goes below its siblings, whatever the hook asked for.
-            if (Creation.Question is { InsertAfter: not 0 } Answer && Window.ParentHwnd == 0)
-                UpdateWindowZOrder(Window.Hwnd, Answer.InsertAfter);
 
             if (!Win32kHelper.IsChild(Window))
             {
@@ -6199,15 +6192,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
-            return Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_NCCREATE, Creation);
+            return RunWindowCreation(Window, Creation);
         }
 
         // A window procedure refuses the window with FALSE from WM_NCCREATE or -1 from WM_CREATE, and the
         // caller gets NULL.
         internal bool ContinueWindowCreation(WinWindowCreation Creation, ulong Answer, out ulong Result)
         {
-            const uint SizeRestored = 0;
-
             WinWindow Window = GetWindow(Creation.Hwnd);
 
             // WOW64 sign-extends an x86 -1 before xxxCreateWindowEx compares it (whcbfnINLPCREATESTRUCT).
@@ -6237,51 +6228,105 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Result = Creation.Hwnd;
 
-            if (Creation.Step == WinWindowCreationStep.Hook)
+            switch (Creation.Step)
             {
-                Win32kHelper.TakeHookedPlace(Creation, PointerSize);
-                Creation.Step = WinWindowCreationStep.NonClientCreate;
-                return PlaceNewWindow(Window, Creation);
+                case WinWindowCreationStep.Hook:
+                    Win32kHelper.TakeHookedPlace(Creation, PointerSize);
+                    Creation.Step = WinWindowCreationStep.NonClientCreate;
+                    return PlaceNewWindow(Window, Creation);
+
+                case WinWindowCreationStep.LoadMenu:
+                    Win32kMenu.FinishLoadClassMenu(Emulator, Window, Answer);
+                    Creation.Step = WinWindowCreationStep.NonClientCreate;
+                    return RunWindowCreation(Window, Creation);
+
+                case WinWindowCreationStep.NonClientCreate:
+                    // The parent does not know its new child yet, so its end left the child alone.
+                    if (Creation.HasLocalParent && GetWindow(Window.ParentHwnd) is not { Destroyed: false })
+                    {
+                        Result = 0;
+                        return BeginWindowDestruction(Window, 0);
+                    }
+
+                    LinkNewWindow(Window, Creation);
+                    break;
+
+                case WinWindowCreationStep.ClientSize:
+                    Win32kHelper.TakeCalculatedClient(Emulator, Window, Creation);
+                    break;
             }
-
-            if (Creation.Step == WinWindowCreationStep.LoadMenu)
-            {
-                Win32kMenu.FinishLoadClassMenu(Emulator, Window, Answer);
-                Creation.Step = WinWindowCreationStep.NonClientCreate;
-                return Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_NCCREATE, Creation);
-            }
-
-            if (Creation.Step == WinWindowCreationStep.ParentNotify)
-                return false;
-
-            if (Creation.Step == WinWindowCreationStep.ClientSize)
-                Win32kHelper.TakeCalculatedClient(Emulator, Window, Creation);
 
             Creation.Step++;
-            if (Creation.Step == WinWindowCreationStep.ClientSize)
-                return Win32kHelper.SendCalculateClient(Emulator, Window, Creation);
+            return RunWindowCreation(Window, Creation);
+        }
 
-            if (Creation.Step == WinWindowCreationStep.Create)
-                return Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_CREATE, Creation);
+        private bool RunWindowCreation(WinWindow Window, WinWindowCreation Creation)
+        {
+            const uint SizeRestored = 0;
 
-            if (Creation.Step == WinWindowCreationStep.Size && !Window.Visible && Win32kHelper.IsOverlapped(Window))
+            for (; ; Creation.Step++)
             {
-                Window.SizeMoveOwed = true;
-                return false;
+                switch (Creation.Step)
+                {
+                    case WinWindowCreationStep.NonClientCreate:
+                        Creation.HasLocalParent = Window.ParentHwnd != 0 && WinWindows.ContainsKey(Window.ParentHwnd);
+                        if (Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_NCCREATE, Creation))
+                            return true;
+
+                        LinkNewWindow(Window, Creation);
+                        break;
+
+                    case WinWindowCreationStep.ClientSize:
+                        if (Win32kHelper.SendCalculateClient(Emulator, Window, Creation))
+                            return true;
+                        break;
+
+                    case WinWindowCreationStep.Create:
+                        if (Win32kHelper.SendWindowCreateMessage(Emulator, Window, Win32kHelper.WM_CREATE, Creation))
+                            return true;
+                        break;
+
+                    case WinWindowCreationStep.Size:
+                        if (Win32kHelper.IsOverlapped(Window))
+                        {
+                            Window.SizeMoveOwed = true;
+                            break;
+                        }
+
+                        // A control sizes itself from WM_SIZE, not from the CREATESTRUCT.
+                        Win32kHelper.GetClientSize(Emulator, Window, out int ClientWidth, out int ClientHeight);
+                        if (Win32kHelper.InvokeWindowProc(Emulator, Window.Hwnd, Window.WndProc, Win32kHelper.WM_SIZE,
+                            SizeRestored, HostEventQueue.MakeLParam(ClientWidth, ClientHeight), Creation))
+                            return true;
+                        break;
+
+                    case WinWindowCreationStep.Move:
+                        if (Win32kHelper.IsOverlapped(Window))
+                            break;
+
+                        Win32kHelper.GetClientRect(Emulator, Window, out int ClientLeft, out int ClientTop, out _, out _);
+                        if (Win32kHelper.InvokeWindowProc(Emulator, Window.Hwnd, Window.WndProc, Win32kHelper.WM_MOVE,
+                            0, HostEventQueue.MakeLParam(ClientLeft, ClientTop), Creation))
+                            return true;
+                        break;
+
+                    case WinWindowCreationStep.State:
+                        bool Minimized = (Creation.Style & Win32kHelper.WindowStyleMinimize) != 0;
+                        bool Maximized = (Creation.Style & Win32kHelper.WindowStyleMaximize) != 0;
+                        if (Minimized || Maximized)
+                            Win32kHelper.SetShowState(Window, Minimized, Maximized);
+                        break;
+
+                    case WinWindowCreationStep.ParentNotify:
+                        if (Win32kHelper.IsChild(Window) && Win32kHelper.NotifyParent(Emulator, Window, Win32kHelper.WM_CREATE, Creation))
+                            return true;
+                        break;
+
+                    case WinWindowCreationStep.Show:
+                        return (Creation.Style & Win32kHelper.WindowStyleVisible) != 0
+                            && NtUserShowWindow.Show(Emulator, Window, NtUserShowWindow.SW_SHOW, Creation.Hwnd);
+                }
             }
-
-            if (Creation.Step == WinWindowCreationStep.ParentNotify)
-                return Win32kHelper.IsChild(Window) && Win32kHelper.NotifyParent(Emulator, Window, Win32kHelper.WM_CREATE, Creation);
-
-            Win32kHelper.GetClientRect(Emulator, Window, out int ClientLeft, out int ClientTop, out int ClientWidth, out int ClientHeight);
-
-            // A control sizes itself from WM_SIZE, not from the CREATESTRUCT.
-            if (Creation.Step == WinWindowCreationStep.Size)
-                return Win32kHelper.InvokeWindowProc(Emulator, Window.Hwnd, Window.WndProc, Win32kHelper.WM_SIZE,
-                    SizeRestored, HostEventQueue.MakeLParam(ClientWidth, ClientHeight), Creation);
-
-            return Win32kHelper.InvokeWindowProc(Emulator, Window.Hwnd, Window.WndProc, Win32kHelper.WM_MOVE,
-                0, HostEventQueue.MakeLParam(ClientLeft, ClientTop), Creation);
         }
 
         public MemoryProtection ConvertWinProtectToInternal(ulong Protect)
@@ -10751,39 +10796,25 @@ namespace Brovan.Core.Emulation.OS.Windows
             MaterializeUserWindow(Window);
             WinWindows[Window.Hwnd] = Window;
             Window.CountPaintCandidateIn(PaintCandidates);
+        }
 
+        // NT: xxxCreateWindowEx links the window after WM_NCCREATE.
+        private void LinkNewWindow(WinWindow Window, WinWindowCreation Creation)
+        {
             if (Window.ParentHwnd != 0 && WinWindows.TryGetValue(Window.ParentHwnd, out WinWindow Parent))
             {
                 if (!Parent.Children.Contains(Window.Hwnd))
                     Parent.Children.Add(Window.Hwnd);
 
                 RefreshWindowFamily(Parent);
-            }
-            else
-            {
-                LinkTopLevelWindow(Window);
+                return;
             }
 
-            ShowNewWindow(Window);
-        }
+            LinkTopLevelWindow(Window);
 
-        private void ShowNewWindow(WinWindow Window)
-        {
-            if (Window.Visible && Window.ParentHwnd == 0)
-                SetThreadWindowContext(Window);
-
-            if (Window.Visible)
-            {
-                Win32kHelper.InvalidateWholeWindow(Emulator, Window);
-                Win32kHelper.InvalidateParentArea(Emulator, Window);
-            }
-
-            MaterializeUserWindow(Window);
-
-            if (Window.Visible && Win32kHelper.CanActivateImplicitly(Window))
-                Win32kHelper.ActivateWindow(Emulator, Window, false);
-
-            PresentDesktop();
+            // NT: a child goes below its siblings, whatever the hook asked for.
+            if (Creation.Question is { InsertAfter: not 0 } Answer && Window.ParentHwnd == 0)
+                UpdateWindowZOrder(Window.Hwnd, Answer.InsertAfter);
         }
 
         // When Deferred, the syscall returns Result after the last message is delivered.

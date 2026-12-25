@@ -9,7 +9,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         private const uint SW_SHOWMINIMIZED = 2;
         internal const uint SW_SHOWMAXIMIZED = 3;
         private const uint SW_SHOWNOACTIVATE = 4;
-        private const uint SW_SHOW = 5;
+        internal const uint SW_SHOW = 5;
         internal const uint SW_MINIMIZE = 6;
         private const uint SW_SHOWMINNOACTIVE = 7;
         private const uint SW_SHOWNA = 8;

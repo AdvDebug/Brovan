@@ -1217,12 +1217,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             GetAbsoluteWindowPosition(Instance, Window, out int Left, out int Top);
             Window.OwnFrame = ReadOwnFrame(Instance, Window, MakeRect(Left, Top, Window.Width, Window.Height), Creation.CalculatedClient, null);
             Instance.WinHelper.MaterializeUserWindow(Window);
-            if (Window.OwnFrame == null || !Window.Visible)
-                return;
-
-            InvalidateWholeWindow(Instance, Window);
-            if (Window.ParentHwnd == 0)
-                Instance.WinHelper.PresentDesktop();
         }
 
         private static WindowInsets? ReadOwnFrame(BinaryEmulator Instance, WinWindow Window, in GdiClipRect WindowRect, ulong Address, WindowInsets? Fallback)
