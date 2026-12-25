@@ -2344,13 +2344,16 @@ namespace Brovan.Core.Emulation.Guests
             ResolveLdrInitializeThunk(Instance);
             ResolveRtlUserThreadStart(Instance);
 
+            // NT: PspInsertThread readies the thread last, after its suspend.
+            bool StartsSuspended = (CreateFlags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
             ulong ThreadStackSize = StackSizeOverride ?? StackSize;
             EmulatedThread Thread = new EmulatedThread
             {
                 Context = new CpuContext(),
                 ThreadId = NewThreadId(Instance, InitialThread),
                 Name = Name,
-                State = EmulatedThreadState.Ready,
+                State = StartsSuspended ? EmulatedThreadState.Suspended : EmulatedThreadState.Ready,
+                SuspendCount = StartsSuspended ? 1 : 0,
                 BasePriority = BasePriority,
                 DynamicBoost = 0,
                 QueueLevel = 0,

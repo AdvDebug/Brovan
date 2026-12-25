@@ -146,7 +146,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return NTSTATUS.STATUS_INVALID_CID;
 
                     // A remote thread cannot start suspended.
-                    if ((CreateFlags & 0x1UL) != 0)
+                    if ((CreateFlags & WindowsGuest.THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0)
                         return NTSTATUS.STATUS_NOT_SUPPORTED;
 
                     if (!Instance.WinHelper.RemoteThreads.TryReserve(out ThreadTicket Ticket))
@@ -181,13 +181,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             EmulatedThread NewThread = Guest != null
-                ? Guest.CreateEmulatedThread(Instance, StartRoutine, null, Argument, StackOverride, 8, (uint)CreateFlags, false, CommitSize)
+                ? Guest.CreateEmulatedThread(Instance, StartRoutine, null, Argument, StackOverride, Instance.WinHelper.BasePriorityOf(0), (uint)CreateFlags, false, CommitSize)
                 : Instance.CreateEmulatedThread(StartRoutine, null, Argument, StackOverride);
             if (NewThread == null)
                 return NTSTATUS.STATUS_NO_MEMORY;
-
-            if (Guest != null)
-                Instance.WinHelper.ApplyThreadBasePriority(NewThread);
 
             AccessMask Permissions = (AccessMask)(uint)DesiredAccess;
             WinHandle Handle = Instance.WinHelper.HandleManager.AddHandle(NewThread, Permissions, HandleFlags);
@@ -197,15 +194,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             ulong Teb = Guest != null ? WinEmulatedThread.GetState(NewThread).Teb : 0;
             WriteThreadCreationAttributes(Instance, Instance.WinHelper.PID, NewThread.ThreadId, Teb, AttributeList);
-
-            // THREAD_CREATE_FLAGS_CREATE_SUSPENDED
-            if ((CreateFlags & 0x1UL) != 0)
-            {
-                using RankedLock.Scope SchedulerScope = Instance.SchedulerLock.EnterScope();
-                NewThread.SuspendCount = 1;
-                NewThread.State = EmulatedThreadState.Suspended;
-            }
-
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

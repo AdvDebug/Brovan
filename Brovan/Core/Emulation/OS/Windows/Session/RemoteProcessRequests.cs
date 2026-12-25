@@ -239,14 +239,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                         return NTSTATUS.STATUS_INSUFFICIENT_RESOURCES;
 
                     EmulatedThread Thread = Instance.Guest is WindowsGuest Guest
-                        ? Guest.CreateEmulatedThread(Instance, Address, null, Argument, null, 8, 0, false)
+                        ? Guest.CreateEmulatedThread(Instance, Address, null, Argument, null, Instance.WinHelper?.BasePriorityOf(0) ?? 8, 0, false)
                         : Instance.CreateEmulatedThread(Address, null, Argument, null);
 
                     if (Thread == null)
                         return NTSTATUS.STATUS_NO_MEMORY;
 
                     WinEmulatedThread.GetState(Thread).StarterTicket = Ticket;
-                    Instance.WinHelper?.ApplyThreadBasePriority(Thread);
                     Made = new Made(MadeKind.Thread, Thread.ThreadId);
                     Result = Thread.ThreadId;
                     return NTSTATUS.STATUS_SUCCESS;

@@ -7,6 +7,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal sealed class ConsoleControl
     {
         private const uint CloseEvent = 2;
+        private const int HandlerPriorityIncrement = 2;
 
         // The default of SPI_GETHUNGAPPTIMEOUT.
         private const int HungMilliseconds = 5000;
@@ -39,12 +40,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Routine == 0 || Instance.WinHelper.OwnProcess.Exiting || Instance.Guest is not WindowsGuest Guest)
                 return null;
 
-            EmulatedThread Thread = Guest.CreateEmulatedThread(Instance, Routine, null, Event, null, 8, 0, false);
+            EmulatedThread Thread = Guest.CreateEmulatedThread(Instance, Routine, null, Event, null, Instance.WinHelper.BasePriorityOf(HandlerPriorityIncrement), 0, false);
             if (Thread == null)
                 return null;
 
-            WinEmulatedThread.GetState(Thread).PriorityIncrement = 2;
-            Instance.WinHelper.ApplyThreadBasePriority(Thread);
+            WinEmulatedThread.GetState(Thread).PriorityIncrement = HandlerPriorityIncrement;
             Instance.WakeSignal.Bump();
             return Thread;
         }

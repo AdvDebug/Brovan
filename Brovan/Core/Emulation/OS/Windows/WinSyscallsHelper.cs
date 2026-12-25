@@ -3215,19 +3215,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             _ => 8,
         };
 
+        internal int BasePriorityOf(int Increment)
+        {
+            (int Low, int High) = PriorityRange;
+            return Math.Clamp((int)CurrentPriority + Increment, Low, High);
+        }
+
+        private (int Low, int High) PriorityRange => CurrentPriority >= 16 ? (16, 31) : (1, 15);
+
         internal void ApplyThreadBasePriority(EmulatedThread Thread)
         {
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
-            bool Realtime = CurrentPriority >= 16;
-            int Low = Realtime ? 16 : 1;
-            int High = Realtime ? 31 : 15;
-
             if (State.ActualBasePriority != 0)
                 Thread.BasePriority = State.ActualBasePriority;
             else if (State.PrioritySaturation != 0)
-                Thread.BasePriority = State.PrioritySaturation > 0 ? High : Low;
+                Thread.BasePriority = State.PrioritySaturation > 0 ? PriorityRange.High : PriorityRange.Low;
             else
-                Thread.BasePriority = Math.Clamp((int)CurrentPriority + State.PriorityIncrement, Low, High);
+                Thread.BasePriority = BasePriorityOf(State.PriorityIncrement);
         }
 
         // A QPC tick is 100 ns, the unit of a thread or process time.
