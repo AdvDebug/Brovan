@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         {
             ulong Hdc = Instance.WinHelper.GetArg(0);
 
-            Instance.SetRawSyscallReturn(Win32kHelper.GetDcCharSet(Instance, Hdc));
+            Instance.SetRawSyscallReturn(Win32kHelper.GetDcCodePage(Instance, Hdc));
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

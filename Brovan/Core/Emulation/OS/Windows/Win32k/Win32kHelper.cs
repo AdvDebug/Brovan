@@ -2766,6 +2766,46 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         }
 
         private const byte DefaultCharSet = 1;
+        private const byte OemCharSet = 255;
+
+        // NT: GreGetCharSet and MAPPER::bFoundExactMatch. The code page of the A text calls lies below the charset.
+        internal static uint GetDcCodePage(BinaryEmulator Instance, ulong Hdc)
+        {
+            const byte TmpfDevice = 0x08;
+
+            if (!IsKnownDc(Instance, Hdc))
+            {
+                Instance.SetLastWinError(ERROR_INVALID_HANDLE);
+                return DefaultCharSet << 16;
+            }
+
+            byte CharSet = GetDcCharSet(Instance, Hdc);
+            uint CodePage = CharSet switch
+            {
+                0 => 1252,
+                2 => 42,
+                128 => 932,
+                129 => 949,
+                130 => 1361,
+                134 => 936,
+                136 => 950,
+                161 => 1253,
+                162 => 1254,
+                163 => 1258,
+                177 => 1255,
+                178 => 1256,
+                186 => 1257,
+                204 => 1251,
+                222 => 874,
+                238 => 1250,
+                254 => 65001,
+                // A raster font has no charset list, and NT takes the ANSI code page then.
+                OemCharSet when Instance.WinHelper.GetTextMetrics(ResolveDcFont(Instance, Hdc), out TextMetricsData Metrics)
+                    && (Metrics.PitchAndFamily & (TmpfTrueType | TmpfDevice)) != 0 => 1,
+                _ => 0,
+            };
+            return (uint)CharSet << 16 | CodePage;
+        }
 
         private static Win32kFont ResolveDcFontObject(BinaryEmulator Instance, ulong Hdc) => ResolveDcFontObject(Instance, Hdc, out _);
 
