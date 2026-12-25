@@ -43,6 +43,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int AFD_ENUM_NETWORK_EVENTS = 34;
         private const int AFD_ROUTING_INTERFACE_QUERY = 42;
         private const int AFD_ADDRESS_LIST_QUERY = 44;
+        private const int AFD_ADDRESS_LIST_CHANGE = 45;
         private const int AFD_TRANSPORT_IOCTL = 47;
         private const int AFD_SUPER_CONNECT = 49;
 
@@ -1758,6 +1759,24 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        // NT: a socket that does not block registers for its network events and gets STATUS_DEVICE_NOT_READY.
+        private NTSTATUS IoctlAddressListChange(in DeviceData Data, BinaryEmulator Instance)
+        {
+            int Pointer = Instance.WinHelper.PointerSize;
+            int LengthOffset = 2 * Pointer;
+            int FlagsOffset = LengthOffset + 8;
+            if (Data.InputBuffer == null || GuestInputLength(in Data) < (Pointer == 8 ? 0x20u : 0x18u) || ReadU32(Data.InputBuffer, LengthOffset) < sizeof(ushort))
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            Span<byte> Family = stackalloc byte[sizeof(ushort)];
+            if (!Instance.ReadMemory(ReadPtr(Instance, Data.InputBuffer, Pointer), Family))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+
+            // Loopback alone never changes its addresses.
+            bool Waits = !_nonBlocking || (ReadU32(Data.InputBuffer, FlagsOffset) & AFD_OVERLAPPED) != 0;
+            return Waits || Instance.Settings.GetNetworkPolicy().ReachesBeyondLoopback() ? ReportUnmodeled(Instance, AFD_ADDRESS_LIST_CHANGE) : NTSTATUS.STATUS_DEVICE_NOT_READY;
+        }
+
         // NT still counts and sizes the entries that do not fit (AfdAddressListQuery).
         private NTSTATUS IoctlAddressListQuery(ref DeviceData Data, BinaryEmulator Instance)
         {
@@ -2279,6 +2298,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     AFD_TRANSPORT_IOCTL => IoctlTransport(ref Data, Instance),
                     AFD_ROUTING_INTERFACE_QUERY => IoctlRoutingInterfaceQuery(ref Data, Instance),
                     AFD_ADDRESS_LIST_QUERY => IoctlAddressListQuery(ref Data, Instance),
+                    AFD_ADDRESS_LIST_CHANGE => IoctlAddressListChange(in Data, Instance),
                     _ => ReportUnmodeled(Instance, Request)
                 };
             }
