@@ -13323,6 +13323,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             SetSyntheticRegistryDword(ProfileListKey, "RefCount", 0);
 
             InitializeSyntheticWindowsVersionRegistryDefaults();
+            PublishHostName();
             Win32kDxgk.PublishDriverKey(this);
             RPC.Ports.AudioSrvPortHandler.PublishEndpoints(this);
             Win32kDxgk.StartDisplayIdentity(this, Emulator);
@@ -13456,6 +13457,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             const string ProductOptionsKey = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\ProductOptions";
             AddSyntheticRegistryKey(ProductOptionsKey);
             SetSyntheticRegistryString(ProductOptionsKey, "ProductType", 1, WindowsVersionInfo.RegistryProductType);
+        }
+
+        // NT: wininit copies the stored names over the live ones at every boot (UpdateTcpIpParameters). Setup stores the computer name.
+        private void PublishHostName()
+        {
+            if (ProcessInheritance.IsLaunched)
+                return;
+
+            const string TcpipParameters = "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Tcpip\\Parameters";
+            if (!TryReadRegistryValue(TcpipParameters, "NV Hostname", false, out _))
+                SetSyntheticRegistryString(TcpipParameters, "NV Hostname", 1, RPC.Ports.LsaLookupPortHandler.ReadComputerName(this), Native: true);
+
+            foreach (string Name in new[] { "Hostname", "Domain" })
+            {
+                if (TryReadRegistryValue(TcpipParameters, "NV " + Name, false, out ValueNode Stored))
+                    SetSyntheticRegistryValue(TcpipParameters, Name, Stored.Type, Stored.Data, Native: true);
+            }
         }
 
         // NT: CmpSetVersionData writes this set under both roots at every boot.

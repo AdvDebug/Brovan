@@ -513,9 +513,11 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return true;
         }
 
-        internal static string ReadComputerName(BinaryEmulator Instance)
+        internal static string ReadComputerName(BinaryEmulator Instance) => ReadComputerName(Instance.WinHelper);
+
+        internal static string ReadComputerName(WinSysHelper Helper)
         {
-            if (!Instance.WinHelper.TryReadRegistryValue(ComputerNameKey, "ComputerName", out ValueNode Value) || Value?.Data == null)
+            if (!Helper.TryReadRegistryValue(ComputerNameKey, "ComputerName", out ValueNode Value) || Value?.Data == null)
                 return DefaultComputerName;
 
             ReadOnlySpan<char> Name = MemoryMarshal.Cast<byte, char>(Value.Data.AsSpan(0, Value.Data.Length & ~1)).TrimEnd('\0');
