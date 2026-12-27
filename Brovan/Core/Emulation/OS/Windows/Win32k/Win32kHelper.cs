@@ -331,6 +331,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
         internal const uint ERROR_PRIVILEGE_NOT_HELD = 1314;
         internal const uint ERROR_INVALID_USER_BUFFER = 1784;
         internal const uint ERROR_INVALID_WINDOW_HANDLE = 1400;
+        internal const uint ERROR_HOTKEY_NOT_REGISTERED = 1419;
         private const uint ERROR_TIMEOUT = 1460;
         private const uint SMTO_BLOCK = 0x1;
         private const uint SMTO_NOTIMEOUTIFNOTHUNG = 0x8;

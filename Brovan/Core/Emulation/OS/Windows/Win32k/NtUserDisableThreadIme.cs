@@ -1,8 +1,17 @@
+using static Brovan.Core.Helpers.BinaryHelpers;
+
 namespace Brovan.Core.Emulation.OS.Windows.Win32k
 {
     internal class NtUserDisableThreadIme : IWinSyscall
     {
-        // NT answers this on a system without input methods, whose server information does not have the flag 4.
-        public NTSTATUS Handle(BinaryEmulator Instance) => Win32kHelper.FailWithError(Instance, Win32kHelper.ERROR_CALL_NOT_IMPLEMENTED);
+        private const uint EveryThread = uint.MaxValue;
+
+        public NTSTATUS Handle(BinaryEmulator Instance)
+        {
+            // Every thread has its input methods disabled already.
+            uint ThreadId = (uint)Instance.WinHelper.GetArg(0);
+            Instance.SetBooleanSyscallReturn(ThreadId is 0 or EveryThread || Instance.WinHelper.IsUserThread(ThreadId));
+            return NTSTATUS.STATUS_SUCCESS;
+        }
     }
 }

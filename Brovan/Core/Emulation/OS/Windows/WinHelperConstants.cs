@@ -3397,6 +3397,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool OwesStateMessage;
 
+        // NT: a property of the window that only the kernel sees.
+        internal uint ImeLevel;
+
         // NT: WFFRAMEON. The last WM_NCACTIVATE that the default procedure got.
         internal bool FrameActive;
 

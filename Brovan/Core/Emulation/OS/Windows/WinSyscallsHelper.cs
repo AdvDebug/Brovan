@@ -3958,6 +3958,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private const ulong UserServerInfoSize = 0x2000;
 
+        // NT: IsIMMEnabledSystem. user32 loads imm32 for it, and imm32 keeps user32 loaded.
+        private const uint UserServerInfoInputMethods = 0x4;
         private const ulong UserServerInfoWindowExtraOffset = 0x148;
         private const ulong UserServerInfoSysClassAtomOffset = 0x364;
         private const int UserServerInfoSysClassCount = 25;
@@ -4030,7 +4032,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly (int Index, int Value)[] UserFixedSystemMetrics =
         {
             (5, 1), (6, 1), (7, 3), (8, 3), (19, 1), (36, Win32kHelper.DoubleClickSize), (37, Win32kHelper.DoubleClickSize), (43, 5), (45, 2), (46, 2), (56, 8), (63, 3),
-            (68, 4), (69, 4), (75, 1), (80, 1), (81, 1), (83, 1), (84, 1), (85, 4),
+            (68, 4), (69, 4), (75, 1), (80, 1), (81, 1), (82, 1), (83, 1), (84, 1), (85, 4),
         };
 
         // Windows defaults at 96 DPI, in user32's slot order.
@@ -9013,6 +9015,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!WriteZeroMemory(Address, (uint)UserServerInfoSize))
                 return 0;
 
+            Emulator._emulator.WriteMemory(Address, UserServerInfoInputMethods, 4);
             Emulator._emulator.WriteMemory(Address + 0x08, (ulong)UserHandles.IndexCount, 8);
 
             for (int i = 0; i < UserServerInfoWindowExtraBytes.Length; i++)
@@ -10025,6 +10028,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             EnsureUserClientThreadInfo(Thread);
             return State.Win32ThreadInfo;
         }
+
+        // NT: PtiFromThreadId.
+        internal bool IsUserThread(uint ThreadId)
+            => Emulator.TryGetThread(ThreadId, out EmulatedThread Thread) && WinEmulatedThread.TryGetState(Thread) is { Win32ThreadInfo: not 0 };
 
         /// <summary>
         /// Returns the client-side tagWND address for a tracked window.
