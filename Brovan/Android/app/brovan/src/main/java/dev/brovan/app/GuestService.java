@@ -41,6 +41,7 @@ public class GuestService extends Service {
 
         int slot = GuestSpawner.slotOfService(getClass());
         ui.post(() -> {
+            GuestSpawner.releaseSlot(this, slot);
             if (GuestRun.current() != null) {
                 Log.e(TAG, "[spawn] slot " + slot + " already runs a guest");
                 return;

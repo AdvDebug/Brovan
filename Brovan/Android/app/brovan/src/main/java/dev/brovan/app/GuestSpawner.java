@@ -7,9 +7,13 @@ import android.content.Intent;
 import android.content.ServiceConnection;
 import android.os.IBinder;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.channels.FileLock;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -39,6 +43,7 @@ final class GuestSpawner {
     };
 
     private static final String TAG = "Brovan";
+    private static final long START_MS = 10_000;
 
     private static final class Slot {
         final Class<?> activity;
@@ -73,14 +78,14 @@ final class GuestSpawner {
             return false;
         }
 
-        int slot = freeSlot(context);
-        if (slot < 0) {
-            Log.e(TAG, "[spawn] every guest process of the pool is in use");
+        File program = new File(image).getParentFile();
+        if (program == null) {
             return false;
         }
 
-        File program = new File(image).getParentFile();
-        if (program == null) {
+        int slot = takeSlot(context);
+        if (slot < 0) {
+            Log.e(TAG, "[spawn] every guest process of the pool is in use");
             return false;
         }
 
@@ -88,11 +93,15 @@ final class GuestSpawner {
                 new File(image), arguments, guestDirectory, sessionId, spawnToken, depth);
 
         try {
-            return context.startService(intent) != null;
+            if (context.startService(intent) != null) {
+                return true;
+            }
         } catch (RuntimeException refused) {
             Log.e(TAG, "[spawn] could not start " + SLOTS[slot].service.getSimpleName(), refused);
-            return false;
         }
+
+        releaseSlot(context, slot);
+        return false;
     }
 
     static Class<?> activityOf(int slot) {
@@ -178,17 +187,45 @@ final class GuestSpawner {
         }
     }
 
-    /** The emulator refuses a second guest in a process, and a hidden guest has a process but no task. */
-    private static int freeSlot(Context context) {
-        Map<String, Integer> busy = runningProcesses(context);
+    /**
+     * The emulator refuses a second guest in a process, and a hidden guest has a process but no task. A taken slot has no
+     * process until its service starts, so guests in all processes share a table with the time each slot was taken.
+     */
+    private static synchronized int takeSlot(Context context) {
+        try (RandomAccessFile table = slotTable(context); FileLock ignored = table.getChannel().lock()) {
+            Map<String, Integer> busy = runningProcesses(context);
+            long now = SystemClock.elapsedRealtime();
 
-        for (int index = 1; index < SLOTS.length; index++) {
-            if (!busy.containsKey(processName(context, index))) {
-                return index;
+            for (int index = 1; index < SLOTS.length; index++) {
+                table.seek(index * (long) Long.BYTES);
+                long taken = table.readLong();
+                boolean starting = taken != 0 && taken <= now && now - taken < START_MS;
+                if (!starting && !busy.containsKey(processName(context, index))) {
+                    table.seek(index * (long) Long.BYTES);
+                    table.writeLong(now);
+                    return index;
+                }
             }
+        } catch (IOException failure) {
+            Log.e(TAG, "[spawn] could not use the slot table", failure);
         }
 
         return -1;
+    }
+
+    static synchronized void releaseSlot(Context context, int slot) {
+        try (RandomAccessFile table = slotTable(context); FileLock ignored = table.getChannel().lock()) {
+            table.seek(slot * (long) Long.BYTES);
+            table.writeLong(0);
+        } catch (IOException failure) {
+            Log.e(TAG, "[spawn] could not use the slot table", failure);
+        }
+    }
+
+    private static RandomAccessFile slotTable(Context context) throws IOException {
+        RandomAccessFile table = new RandomAccessFile(new File(context.getCacheDir(), "guest_slots"), "rw");
+        table.setLength(SLOTS.length * (long) Long.BYTES);
+        return table;
     }
 
     private static int slotOf(String activity) {
