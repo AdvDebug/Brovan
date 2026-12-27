@@ -28,6 +28,14 @@ final class GuestSpawner {
             new Slot(GuestActivity2.class, GuestService2.class),
             new Slot(GuestActivity3.class, GuestService3.class),
             new Slot(GuestActivity4.class, GuestService4.class),
+            new Slot(GuestActivity5.class, GuestService5.class),
+            new Slot(GuestActivity6.class, GuestService6.class),
+            new Slot(GuestActivity7.class, GuestService7.class),
+            new Slot(GuestActivity8.class, GuestService8.class),
+            new Slot(GuestActivity9.class, GuestService9.class),
+            new Slot(GuestActivity10.class, GuestService10.class),
+            new Slot(GuestActivity11.class, GuestService11.class),
+            new Slot(GuestActivity12.class, GuestService12.class),
     };
 
     private static final String TAG = "Brovan";

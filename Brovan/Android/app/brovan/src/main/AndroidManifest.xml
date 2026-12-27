@@ -127,6 +127,94 @@
             android:launchMode="singleTask" />
 
         <activity
+            android:name=".GuestActivity5"
+            android:process=":guest5"
+            android:taskAffinity=":guest5"
+            android:autoRemoveFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.Brovan.Player"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|density|uiMode"
+            android:screenOrientation="landscape"
+            android:launchMode="singleTask" />
+
+        <activity
+            android:name=".GuestActivity6"
+            android:process=":guest6"
+            android:taskAffinity=":guest6"
+            android:autoRemoveFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.Brovan.Player"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|density|uiMode"
+            android:screenOrientation="landscape"
+            android:launchMode="singleTask" />
+
+        <activity
+            android:name=".GuestActivity7"
+            android:process=":guest7"
+            android:taskAffinity=":guest7"
+            android:autoRemoveFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.Brovan.Player"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|density|uiMode"
+            android:screenOrientation="landscape"
+            android:launchMode="singleTask" />
+
+        <activity
+            android:name=".GuestActivity8"
+            android:process=":guest8"
+            android:taskAffinity=":guest8"
+            android:autoRemoveFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.Brovan.Player"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|density|uiMode"
+            android:screenOrientation="landscape"
+            android:launchMode="singleTask" />
+
+        <activity
+            android:name=".GuestActivity9"
+            android:process=":guest9"
+            android:taskAffinity=":guest9"
+            android:autoRemoveFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.Brovan.Player"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|density|uiMode"
+            android:screenOrientation="landscape"
+            android:launchMode="singleTask" />
+
+        <activity
+            android:name=".GuestActivity10"
+            android:process=":guest10"
+            android:taskAffinity=":guest10"
+            android:autoRemoveFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.Brovan.Player"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|density|uiMode"
+            android:screenOrientation="landscape"
+            android:launchMode="singleTask" />
+
+        <activity
+            android:name=".GuestActivity11"
+            android:process=":guest11"
+            android:taskAffinity=":guest11"
+            android:autoRemoveFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.Brovan.Player"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|density|uiMode"
+            android:screenOrientation="landscape"
+            android:launchMode="singleTask" />
+
+        <activity
+            android:name=".GuestActivity12"
+            android:process=":guest12"
+            android:taskAffinity=":guest12"
+            android:autoRemoveFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.Brovan.Player"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|density|uiMode"
+            android:screenOrientation="landscape"
+            android:launchMode="singleTask" />
+
+        <activity
             android:name=".DownloadsActivity"
             android:exported="false"
             android:screenOrientation="userLandscape" />
@@ -164,6 +252,46 @@
         <service
             android:name=".GuestService4"
             android:process=":guest4"
+            android:exported="false" />
+
+        <service
+            android:name=".GuestService5"
+            android:process=":guest5"
+            android:exported="false" />
+
+        <service
+            android:name=".GuestService6"
+            android:process=":guest6"
+            android:exported="false" />
+
+        <service
+            android:name=".GuestService7"
+            android:process=":guest7"
+            android:exported="false" />
+
+        <service
+            android:name=".GuestService8"
+            android:process=":guest8"
+            android:exported="false" />
+
+        <service
+            android:name=".GuestService9"
+            android:process=":guest9"
+            android:exported="false" />
+
+        <service
+            android:name=".GuestService10"
+            android:process=":guest10"
+            android:exported="false" />
+
+        <service
+            android:name=".GuestService11"
+            android:process=":guest11"
+            android:exported="false" />
+
+        <service
+            android:name=".GuestService12"
+            android:process=":guest12"
             android:exported="false" />
 
         <provider
