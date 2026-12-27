@@ -389,6 +389,8 @@ namespace Brovan.Android
             private int _requestedY;
             private int _requestedWidth;
             private int _requestedHeight;
+            private int _guestWidth;
+            private int _guestHeight;
             private int _x;
             private int _y;
             private int _width;
@@ -426,6 +428,8 @@ namespace Brovan.Android
                 _requestedY = frame.ContentY;
                 _requestedWidth = frame.ContentWidth;
                 _requestedHeight = frame.ContentHeight;
+                _guestWidth = frame.ContentWidth;
+                _guestHeight = frame.ContentHeight;
             }
 
             // A phone has no window manager, so an unowned window with a caption fills the screen.
@@ -472,8 +476,11 @@ namespace Brovan.Android
                 if (_requestedX != 0 || _requestedY != 0)
                     HostEventQueue.Enqueue(WM_MOVE, 0, 0, _guest);
 
-                if (_requestedWidth != surfaceWidth || _requestedHeight != surfaceHeight)
+                // The size of the last event, because the guest can still work on an older one.
+                if (_guestWidth != surfaceWidth || _guestHeight != surfaceHeight)
                 {
+                    _guestWidth = surfaceWidth;
+                    _guestHeight = surfaceHeight;
                     uint sizeType = _state == WindowState.Maximized ? SIZE_MAXIMIZED : SIZE_RESTORED;
                     HostEventQueue.Enqueue(WM_SIZE, sizeType, HostEventQueue.MakeLParam(surfaceWidth, surfaceHeight), _guest);
                 }
@@ -673,6 +680,8 @@ namespace Brovan.Android
                 _requestedY = y;
                 _requestedWidth = width;
                 _requestedHeight = height;
+                _guestWidth = width;
+                _guestHeight = height;
                 Place();
             }
 
