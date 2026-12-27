@@ -4260,12 +4260,14 @@ namespace Brovan.Core.Emulation
             if (!SmpEnabled)
             {
                 WakeSignal.BeginServing();
+                Frames.Hint?.Join();
                 try
                 {
                     return RunSchedulerLoop(ReadyQueues, InQueue, Levels, MaxTotalInstructions, MaxSlices, AgingThresholdSlices, AgingThresholdBudget, KnownThreadOrderCount);
                 }
                 finally
                 {
+                    Frames.Hint?.Leave();
                     WakeSignal.EndServing();
                     ReleaseDispatch(_mainWorker);
                 }
@@ -4337,6 +4339,7 @@ namespace Brovan.Core.Emulation
             if (!_emulator.SupportsThreadResidency)
                 _emulator.SelectWorker(Worker.Index);
             WakeSignal.BeginServing();
+            Frames.Hint?.Join();
             using (_passWithoutBig ? default : KernelLock.EnterScope())
             {
                 try
@@ -4362,6 +4365,7 @@ namespace Brovan.Core.Emulation
 
                     // Any worker leaving ends the run for all of them.
                     SignalSchedulerExit();
+                    Frames.Hint?.Leave();
                     WakeSignal.EndServing();
                 }
             }
@@ -5371,6 +5375,8 @@ namespace Brovan.Core.Emulation
                     else
                         Utils.LogError("[Scheduler] The workers did not stop before dispose, so the backend is kept.");
                 }
+
+                Frames.Hint?.Dispose();
 
                 // Release retained driver pointers only after all processors stop.
                 WinHelper?.ReleaseHostResources();

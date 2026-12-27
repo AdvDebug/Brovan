@@ -180,6 +180,11 @@ namespace Brovan.Core.Settings
             Help = "Use less memory at some cost in speed. Higher levels save more.")]
         public MemoryProfile LowMemory { get; set; }
 
+        [Setting("platform.frame-hint", SettingCategory.Platform,
+            Platforms = SettingPlatforms.Android,
+            Help = "Tell Android how much work each frame of a game takes, so that it runs the processor as fast as the game needs. Off leaves the speed to Android alone.")]
+        public bool FrameHint { get; set; } = true;
+
         [Setting("net.mode", SettingCategory.Network, Cli = "--net",
             Help = "What the program can reach over the network.")]
         public NetworkAccessMode NetworkMode { get; set; } = NetworkAccessMode.Loopback;

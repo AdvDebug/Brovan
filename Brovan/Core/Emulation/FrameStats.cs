@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Numerics;
 using System.Threading;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation
@@ -29,6 +30,8 @@ namespace Brovan.Core.Emulation
         private long Presented;
         private long LastTicks;
 
+        internal readonly HostFrameHint Hint = HostFrameHint.CreateForHost();
+
         public void NotePresent()
         {
             long Now = Stopwatch.GetTimestamp();
@@ -36,6 +39,8 @@ namespace Brovan.Core.Emulation
             long Index = Interlocked.Increment(ref Presented);
             if (Previous != 0)
                 GapsUs[Index & (GapsUs.Length - 1)] = ToMicroseconds(Now - Previous);
+
+            Hint?.NoteFrame();
         }
 
         // A present that lands during the read can leave a slot from the previous lap.

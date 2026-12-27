@@ -141,6 +141,8 @@ final class ProgramSettings {
             result.put("graphics.relax-vulkan", relaxVulkan());
             result.put("graphics.render-scale", Math.round(Settings.RENDER_SCALES[renderScale()] * 100f) / 100.0);
             result.put("platform.low-memory", Settings.LOW_MEMORY_LEVELS[lowMemory()]);
+            // Sustained performance asks for a steady lower clock, the opposite of the hint.
+            result.put("platform.frame-hint", !sustainedPerformance());
             result.put("backend.cores", cores() + 1);
             result.put("log.silent", !developerMode());
             result.put("backend.hooks", developerMode());
