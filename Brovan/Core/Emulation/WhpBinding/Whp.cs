@@ -2348,6 +2348,9 @@ namespace Brovan.Core.Emulation
             {
                 AllocateProcessorTables(vp);
                 InitializeVirtualProcessorState(vp);
+
+                // Another worker's rebuild clears the mark before its installs are done, and ring 0 code cannot wait for one.
+                RebuildMappings();
             }
             catch
             {

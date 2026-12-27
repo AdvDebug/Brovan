@@ -2275,6 +2275,9 @@ namespace Brovan.Core.Emulation
                 InitializeCpuid(vp);
                 InitializeVirtualProcessorState(vp);
                 AlignTimestampCounter(vp);
+
+                // Another worker's rebuild clears the mark before its installs are done, and ring 0 code cannot wait for one.
+                RebuildMappings();
             }
             catch
             {
