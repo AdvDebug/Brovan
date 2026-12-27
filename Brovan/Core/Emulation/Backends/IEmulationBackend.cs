@@ -309,6 +309,9 @@ namespace Brovan.Core.Emulation
 
         public static bool IsDebugRegister(Registers register) => Index(register) >= 0;
 
+        // NT shows the registers in a CONTEXT when DR7 has an enable bit, LE or GE.
+        public static bool AreVisible(ulong dr7) => (dr7 & 0x3FF) != 0;
+
         public static bool IsDebugBatch(int[] registers, int count)
         {
             for (int i = 0; i < count; i++)
@@ -585,6 +588,11 @@ namespace Brovan.Core.Emulation
         bool Enabled { get; set; }
 
         IReadOnlyList<GuestKernelCallStats> Stats { get; }
+
+        /// <summary>Before the first run and before the calls that park or wake. Null when ring 0 cannot switch threads here.</summary>
+        internal GuestThreadSwitch? TryCreateThreadSwitch(IGuestThreadHost host, int places, ulong cyclesPerSecond);
+
+        internal GuestThreadSwitch? ThreadSwitch { get; }
     }
 
     public readonly record struct GuestKernelCallStats(string Name, ulong Served, ulong Aborted, ulong Declined);
@@ -628,12 +636,14 @@ namespace Brovan.Core.Emulation
         private readonly bool _gate;
         private bool _userAccess;
 
-        internal GuestKernelCallBuilder(Assembler asm, Label abort, Label decline, ulong spillAddress, ulong userEnd, bool smap,
+        internal GuestKernelCallBuilder(Assembler asm, int call, Label abort, Label decline, Label pick, ulong spillAddress, ulong userEnd, bool smap,
             GuestSyscallEntry entry)
         {
+            _call = call;
             Asm = asm;
             Abort = abort;
             Decline = decline;
+            Pick = pick;
             _spillAddress = spillAddress;
             UserEnd = userEnd;
             _smap = smap;
@@ -645,6 +655,11 @@ namespace Brovan.Core.Emulation
         public Label Abort { get; }
 
         public Label Decline { get; }
+
+        // A park jumps here, and the processor goes on with the next ready thread.
+        internal Label Pick { get; }
+
+        internal ulong SpillAddress => _spillAddress;
 
         public ulong UserEnd { get; }
 
@@ -772,6 +787,42 @@ namespace Brovan.Core.Emulation
             Asm.jbe(probe);
         }
 
+        internal List<GuestSwitchPart> Switches { get; } = new();
+
+        private readonly int _call;
+        private Label _switchStart;
+
+        // From here to the end of the switch a stopped processor enters again and goes on, so no exchange before it may count.
+        // RBP is the processor record and RDI the shared page of GuestThreadSwitch.
+        internal void BeginSwitch()
+        {
+            _switchStart = Asm.CreateLabel();
+            Asm.nop();
+            Asm.Label(ref _switchStart);
+            Asm.nop();
+        }
+
+        // The test for a stop comes after the switch, because a processor that goes on between the test and its jump would not stop.
+        internal void EndSwitch()
+        {
+            Label resume = Asm.CreateLabel(), end = MarkSwitchEnd();
+            GuestThreadSwitch.EmitStop(Asm, ref resume);
+            Switches.Add(new GuestSwitchPart(_switchStart, end, resume));
+        }
+
+        internal void EndSwitchWithoutReturn() => Switches.Add(new GuestSwitchPart(_switchStart, MarkSwitchEnd(), null));
+
+        // For a call that does not end at its own return.
+        internal void CountServed() => GuestSyscallStub.Increment(Asm, _spillAddress, GuestSyscallStub.ServedSlot(_call));
+
+        private Label MarkSwitchEnd()
+        {
+            Label end = Asm.CreateLabel();
+            Asm.Label(ref end);
+            Asm.nop();
+            return end;
+        }
+
         internal Label? CommitLabel { get; private set; }
 
         internal bool CommitChecksZero { get; private set; }
@@ -839,11 +890,14 @@ namespace Brovan.Core.Emulation
         }
     }
 
+    internal readonly record struct GuestSwitchPart(Label Start, Label End, Label? Served);
+
     internal sealed class GuestSyscallStub
     {
         public const int RegisterSlots = 16;
         public const int FrameSlot = RegisterSlots;
         public const int MaxCalls = 64;
+        public const int CodeBytes = 0x2000;
         public const uint MaxNumber = 0x2000;
 
         private const int RaxSlot = 0;
@@ -883,6 +937,30 @@ namespace Brovan.Core.Emulation
         private ulong _fastReturnOffset;
         private ulong _commonAbortOffset;
         private CallLayout[] _calls = Array.Empty<CallLayout>();
+        private (ulong Start, ulong End)[] _switches = Array.Empty<(ulong, ulong)>();
+        private ulong[] _servedWakes = Array.Empty<ulong>();
+        private ulong _startingOffset;
+        private ulong _startingEndOffset;
+        private ulong _pickEndOffset;
+
+        public ulong PickResumeOffset { get; private set; } = ulong.MaxValue;
+
+        public bool IsInSwitch(ulong offset)
+        {
+            foreach ((ulong start, ulong end) in _switches)
+            {
+                if (offset >= start && offset < end)
+                    return true;
+            }
+
+            return false;
+        }
+
+        // The thread of the processor record has not run yet, and its area is still the whole thread.
+        public bool IsStarting(ulong offset) => (offset >= _startingOffset && offset < _startingEndOffset) || (offset >= PickResumeOffset && offset < _pickEndOffset);
+
+        // Behind the hlt that ends a stopped wake.
+        public bool IsServedWake(ulong offset) => Array.IndexOf(_servedWakes, offset) >= 0;
 
         private const int CountersPerCall = 3;
 
@@ -908,7 +986,7 @@ namespace Brovan.Core.Emulation
 
         public static GuestSyscallStub Build(ulong codeAddress, ulong spillAddress, ulong tableAddress,
             IReadOnlyList<GuestKernelCall> calls, ulong userEnd, bool smap, bool alwaysSpill, GuestSyscallEntry entry,
-            out ArraySegment<byte> code)
+            GuestThreadSwitch? threads, ulong segmentDescriptor, out ArraySegment<byte> code)
         {
             bool gate = entry == GuestSyscallEntry.InterruptGate;
             Assembler a = new Assembler(64);
@@ -921,6 +999,9 @@ namespace Brovan.Core.Emulation
             Label fastReturn = a.CreateLabel();
             Label commonAbort = a.CreateLabel();
             Label callsEnd = a.CreateLabel();
+            Label pick = a.CreateLabel();
+            List<GuestSwitchPart> switches = new();
+            GuestPickLabels pickLabels = default;
 
             if (alwaysSpill || calls.Count != 0)
             {
@@ -1031,12 +1112,13 @@ namespace Brovan.Core.Emulation
                     bodies[i] = a.CreateLabel();
 
                     a.Label(ref bodies[i]);
-                    GuestKernelCallBuilder builder = new GuestKernelCallBuilder(a, aborts[i], declines[i], spillAddress, userEnd, smap, entry);
+                    GuestKernelCallBuilder builder = new GuestKernelCallBuilder(a, i, aborts[i], declines[i], pick, spillAddress, userEnd, smap, entry);
                     if (gate)
                         EmitGateRegisterArguments(a, spillAddress, aborts[i], userEnd, smap);
                     calls[i].Emit(builder);
                     commits[i] = builder.CommitLabel ?? throw new InvalidOperationException($"Kernel call {calls[i].Name} never commits.");
                     commitChecksZero[i] = builder.CommitChecksZero;
+                    switches.AddRange(builder.Switches);
                     if (builder.UserAccessOpen)
                         throw new InvalidOperationException($"Kernel call {calls[i].Name} leaves user access open.");
 
@@ -1053,6 +1135,8 @@ namespace Brovan.Core.Emulation
 
                 a.Label(ref callsEnd);
                 a.int3();
+                if (threads != null)
+                    pickLabels = threads.EmitPick(a, spillAddress, segmentDescriptor, ref pick);
             }
 
             MemoryStream stream = new MemoryStream();
@@ -1072,6 +1156,8 @@ namespace Brovan.Core.Emulation
             stub._dispatchOffset = result.GetLabelRIP(dispatch) - codeAddress;
             stub._fastReturnOffset = result.GetLabelRIP(fastReturn) - codeAddress;
             stub._commonAbortOffset = result.GetLabelRIP(commonAbort) - codeAddress;
+            if (threads != null)
+                stub.NoteSwitches(result, codeAddress, switches, pick, pickLabels);
             stub._calls = new CallLayout[calls.Count];
             for (int i = 0; i < calls.Count; i++)
             {
@@ -1086,6 +1172,27 @@ namespace Brovan.Core.Emulation
             }
 
             return stub;
+        }
+
+        private void NoteSwitches(AssemblerResult result, ulong codeAddress, List<GuestSwitchPart> switches, Label pick, GuestPickLabels labels)
+        {
+            ulong Offset(Label label) => result.GetLabelRIP(label) - codeAddress;
+
+            _startingOffset = Offset(labels.Starting);
+            _startingEndOffset = Offset(labels.StartingEnd);
+            _pickEndOffset = Offset(labels.End);
+            PickResumeOffset = Offset(labels.Resume);
+            List<(ulong, ulong)> parts = new() { (Offset(pick), _pickEndOffset) };
+            List<ulong> served = new();
+            foreach (GuestSwitchPart part in switches)
+            {
+                parts.Add((Offset(part.Start), Offset(part.End)));
+                if (part.Served is Label resume)
+                    served.Add(Offset(resume));
+            }
+
+            _switches = parts.ToArray();
+            _servedWakes = served.ToArray();
         }
 
         // The call index comes back only while the stub has not counted the outcome itself.
@@ -1171,8 +1278,17 @@ namespace Brovan.Core.Emulation
         internal static void Store(Assembler a, ulong spillAddress, int slot, AssemblerRegister64 register)
             => a.AddInstruction(Instruction.Create(Code.Mov_rm64_r64, At(SlotAddress(spillAddress, slot)), register.Value));
 
-        private static void Increment(Assembler a, ulong spillAddress, int slot)
+        internal static void Increment(Assembler a, ulong spillAddress, int slot)
             => a.AddInstruction(Instruction.Create(Code.Inc_rm64, At(SlotAddress(spillAddress, slot))));
+
+        internal static void LoadSlots(Assembler a, AssemblerRegister64 block, int skippedSlots)
+        {
+            for (int slot = 0; slot < RegisterSlots; slot++)
+            {
+                if ((skippedSlots & (1 << slot)) == 0)
+                    a.mov(SlotRegisters[slot], __qword_ptr[block + slot * 8]);
+            }
+        }
 
         private static void LoadSlotsExcept(Assembler a, ulong spillAddress, int skippedSlots)
         {
@@ -1208,7 +1324,8 @@ namespace Brovan.Core.Emulation
         // 32 GB covers the largest MemoryBudget view budget and ends below the 512 GB of a 39-bit physical address.
         private const int ViewChunks = 16384;
 
-        private readonly record struct StubPages(ulong Code, IntPtr CodeHost, ulong Spill, IntPtr SpillHost);
+        // SegmentDescriptor is the FS descriptor of the processor's own table, for a guest whose FS base comes from there.
+        private readonly record struct StubPages(ulong Code, IntPtr CodeHost, ulong Spill, IntPtr SpillHost, ulong SegmentDescriptor);
 
         private readonly IGuestKernelBackend _backend;
         private readonly GuestEntryGate _gate;
@@ -1227,6 +1344,7 @@ namespace Brovan.Core.Emulation
         private GuestSyscallStub _layout;
         private bool _sealed;
         private bool _enabled = true;
+        private GuestThreadSwitch? _threads;
 
         public GuestKernelHost(IGuestKernelBackend backend, GuestEntryGate gate, ulong guestEnd, ushort userCodeSelector, ushort userDataSelector,
             bool smap, bool alwaysSpill, GuestSyscallEntry entry = GuestSyscallEntry.Syscall)
@@ -1243,9 +1361,9 @@ namespace Brovan.Core.Emulation
 
         public GuestSyscallStub Layout => Volatile.Read(ref _layout);
 
-        public void AddProcessor(ulong code, IntPtr codeHost, ulong spill, IntPtr spillHost)
+        public void AddProcessor(ulong code, IntPtr codeHost, ulong spill, IntPtr spillHost, ulong segmentDescriptor = 0)
         {
-            StubPages stub = new StubPages(code, codeHost, spill, spillHost);
+            StubPages stub = new StubPages(code, codeHost, spill, spillHost, segmentDescriptor);
             WriteStub(stub);
             Volatile.Write(ref _stubs, [.. _stubs, stub]);
         }
@@ -1296,6 +1414,38 @@ namespace Brovan.Core.Emulation
             return false;
         }
 
+        GuestThreadSwitch? IGuestKernel.ThreadSwitch => _threads;
+
+        GuestThreadSwitch? IGuestKernel.TryCreateThreadSwitch(IGuestThreadHost host, int places, ulong cyclesPerSecond)
+        {
+            if (_threads == null && _backend is IGuestSwitchBackend backend && backend.CanSwitchThreads && !Volatile.Read(ref _sealed))
+                _threads = GuestThreadSwitch.TryCreate(this, backend, host, _entry, _userCodeSelector, _userDataSelector, backend.UserSegmentSelector, places, cyclesPerSecond);
+            return _threads;
+        }
+
+        public GuestRunEnd SettleRun(GuestProcessor processor, ulong rip, bool ring0, bool halted, bool stopped, bool stopDue)
+            => _threads == null ? GuestRunEnd.Ordinary : _threads.Settle(processor, rip - processor.SyscallStubGpa, ring0, halted, stopped, stopDue);
+
+        public GuestRunEnd LeavePick(GuestProcessor processor) => _threads!.LeavePick(processor);
+
+        public void LimitUntakenWakes(ProcessorPool pool, SliceDeadlines deadlines)
+        {
+            if (_threads is not { On: true } threads)
+                return;
+
+            foreach (GuestProcessor processor in pool.Snapshot)
+            {
+                if (threads.TakeUntakenWake(processor))
+                    deadlines.TryLimit(processor, 0);
+            }
+        }
+
+        public IEnumerable<IntPtr> SpillPages()
+        {
+            foreach (StubPages stub in Volatile.Read(ref _stubs))
+                yield return stub.SpillHost;
+        }
+
         // Aborted means the host runs the syscall from the spilled registers, Committed that it only returns to user mode.
         public unsafe GuestKernelCallState Settle(IntPtr spill, ulong offset, ulong rflags)
         {
@@ -1315,9 +1465,9 @@ namespace Brovan.Core.Emulation
         private unsafe void WriteStub(StubPages stub)
         {
             GuestSyscallStub layout = GuestSyscallStub.Build(stub.Code, stub.Spill, _tableAddress, _calls, _guestEnd, _smap,
-                _alwaysSpill, _entry, out ArraySegment<byte> code);
-            if ((ulong)code.Count > PageSize)
-                throw new InvalidOperationException("The syscall stub does not fit in its page.");
+                _alwaysSpill, _entry, _threads, stub.SegmentDescriptor, out ArraySegment<byte> code);
+            if (code.Count > GuestSyscallStub.CodeBytes)
+                throw new InvalidOperationException($"{code.Count} bytes are more than the {GuestSyscallStub.CodeBytes} of a syscall stub.");
 
             code.AsSpan().CopyTo(new Span<byte>((void*)stub.CodeHost, code.Count));
             Volatile.Write(ref _layout, layout);

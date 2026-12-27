@@ -155,6 +155,9 @@ namespace Brovan.Core.Emulation
         }
         private EmulatedThreadState _state;
 
+        // Guest ring 0 parked the thread and still owns it.
+        internal void NoteParkedInGuest() => _state = EmulatedThreadState.Waiting;
+
         public int BasePriority = 8;
         public int DynamicBoost;
         public int QueueLevel;
@@ -220,5 +223,9 @@ namespace Brovan.Core.Emulation
         public bool WaitClaimed;
         public bool SwitchingContext;
         public object GuestState { get; set; }
+
+        // The place in GuestThreadTable, 0 without one, and the word that ring 0 changes too.
+        internal int Place;
+        internal unsafe long* GuestWord;
     }
 }

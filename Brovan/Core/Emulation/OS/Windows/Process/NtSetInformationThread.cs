@@ -72,6 +72,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                             return NTSTATUS.STATUS_PRIVILEGE_NOT_HELD;
 
                         Thread.DynamicBoost = Math.Clamp(Priority - Thread.BasePriority, -16, 16);
+                        Instance.GuestThreads?.NoteLevel(Thread);
                         return NTSTATUS.STATUS_SUCCESS;
                     }
 

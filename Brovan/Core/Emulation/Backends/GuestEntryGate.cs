@@ -12,8 +12,21 @@ namespace Brovan.Core.Emulation
 
         public ProcessorPool? Pool;
 
+        public int PoolIndex;
+
         // 0 without a guest thread.
         public uint ThreadId;
+
+        public ulong SyscallStubGpa;
+        public IntPtr SyscallSpill;
+
+        // Of GuestThreadSwitch. The park count that the host has seen, a stop inside a switch that has to go on, a start from a
+        // save area, and registers that are still the ones of the pick.
+        public long SeenParks;
+        public bool RunsOn;
+        public bool AtPick;
+        public bool ArrivedAtPick;
+        public int Worker;
 
         public volatile bool StopRequested;
         public volatile bool Running;

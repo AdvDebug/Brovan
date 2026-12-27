@@ -107,8 +107,6 @@ namespace Brovan.Core.Emulation
             public byte[] XsaveImage;
             public ulong GdtPageGpa;
             public ulong TssPageGpa;
-            public ulong SyscallStubGpa;
-            public IntPtr SyscallSpill;
 
             // Parked in the trap page with kernel CS/SS, so no segment write reaches the vCPU.
             public bool InSyscallStub;
@@ -2563,7 +2561,7 @@ namespace Brovan.Core.Emulation
         // The syscall registers reach the host through the run page, so the stub spills them only for kernel calls.
         private void AllocateSyscallStub(VirtualProcessor vp)
         {
-            vp.SyscallStubGpa = AllocateInternalRange(KvmConstants.PageSize, GuestPagePermission.ReadExecute, out IntPtr code);
+            vp.SyscallStubGpa = AllocateInternalRange(GuestSyscallStub.CodeBytes, GuestPagePermission.ReadExecute, out IntPtr code);
             ulong spillGpa = AllocateInternalRange(KvmConstants.PageSize, GuestPagePermission.ReadWrite, out vp.SyscallSpill);
             _guestKernel ??= new GuestKernelHost(this, _gate, KvmConstants.GuestAddressEnd, KvmConstants.UserCodeSelector,
                 KvmConstants.UserDataSelector, smap: (_cr4Protection & ControlRegister4.Smap) != 0, alwaysSpill: false);
@@ -3909,7 +3907,7 @@ namespace Brovan.Core.Emulation
         }
 
         private bool InSyscallStubPage(VirtualProcessor vp, ulong rip)
-            => _guest64 && rip >= vp.SyscallStubGpa && rip < vp.SyscallStubGpa + KvmConstants.PageSize;
+            => _guest64 && rip >= vp.SyscallStubGpa && rip < vp.SyscallStubGpa + GuestSyscallStub.CodeBytes;
 
         // A kernel call never resumes after an exit, because its views can be unmapped during the wait for the lock.
         private unsafe bool TryFinishKernelCall(VirtualProcessor vp, ref LinuxKvmRun run, ulong rip, ulong rflags, out bool resumed)

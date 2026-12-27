@@ -26,7 +26,7 @@ namespace Brovan.Core.Emulation
         public WhpException() : base("WHP backend exception occurred.") { }
     }
 
-    public sealed class Whp : IDisposable, IGuestKernelBackend, IGuestPagingBackend, IGuestEntryBackend
+    public sealed class Whp : IDisposable, IGuestKernelBackend, IGuestPagingBackend, IGuestEntryBackend, IGuestSwitchBackend
     {
         private IntPtr _partition = IntPtr.Zero;
         private const uint SharedVpIndex = 0;
@@ -166,8 +166,6 @@ namespace Brovan.Core.Emulation
             public IntPtr ExitContextPtr;
             public ulong GdtPageGpa;
             public ulong TssPageGpa;
-            public ulong SyscallStubGpa;
-            public IntPtr SyscallSpill;
             public PendingReturn ReturnArmed;
             public PendingReturn ReturnPending;
             public ulong ExceptionStackTop;
@@ -466,7 +464,7 @@ namespace Brovan.Core.Emulation
             _pool = new ProcessorPool(this);
             _residency = new ProcessorResidency(_pool, TryCreateProcessor);
             _gate = new GuestEntryGate(this, _pool);
-            _deadlines = new SliceDeadlines(_pool, processor => CancelRun((VirtualProcessor)processor), "WhpSliceDeadlines", RefreshMmioBackedRegions);
+            _deadlines = new SliceDeadlines(_pool, processor => CancelRun((VirtualProcessor)processor), "WhpSliceDeadlines", Sweep);
             _paging = new GuestPaging(this, _gate, _mappedPages);
             FreeSite freeSite = new FreeSite(this);
             _frees = new BackingFrees<BackingAllocation>(_backings, freeSite);
@@ -989,6 +987,12 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
+        private void Sweep()
+        {
+            RefreshMmioBackedRegions();
+            _guestKernel?.LimitUntakenWakes(_pool, _deadlines);
+        }
+
         private void RefreshMmioBackedRegions()
         {
             if (_mmioRegions.Count == 0) return;
@@ -1438,13 +1442,19 @@ namespace Brovan.Core.Emulation
             _guestKernel?.Seal();
             VirtualProcessor vp = CurrentVp;
 
-            ref WhpRegisters regs = ref GetRegistersRef(vp);
-            if (regs.Rip != start || regs.Rflags != UserModeFlags.Clamp(regs.Rflags)
-                || vp.ReturnPending != PendingReturn.None)
+            // At the pick the thread's registers are in its save area.
+            if (!vp.AtPick)
             {
-                regs.Rip = start;
-                vp.RegsDirty = true;
+                ref WhpRegisters regs = ref GetRegistersRef(vp);
+                if (regs.Rip != start || regs.Rflags != UserModeFlags.Clamp(regs.Rflags)
+                    || vp.ReturnPending != PendingReturn.None)
+                {
+                    regs.Rip = start;
+                    vp.RegsDirty = true;
+                }
             }
+
+            bool threadLeft = false;
 
             FlushAtSliceEdge(vp);
             vp.StopRequested = false;
@@ -1473,10 +1483,12 @@ namespace Brovan.Core.Emulation
 
                 while (true)
                 {
-                    if (vp.StopRequested || SliceDeadlines.HasExpired(vp, SliceGeneration))
+                    if (!vp.RunsOn && (vp.StopRequested || SliceDeadlines.HasExpired(vp, SliceGeneration)))
                     {
                         if (!vp.CompletionActive)
                         {
+                            if (vp.AtPick)
+                                threadLeft = _guestKernel.LeavePick(vp) == GuestRunEnd.NoThread;
                             break;
                         }
 
@@ -1507,6 +1519,27 @@ namespace Brovan.Core.Emulation
                     InvalidateRegisterCache(vp);
                     if (vp.ReturnPending != PendingReturn.None)
                         SettleReturn(vp, ref exit);
+
+                    bool ring0 = (exit.VpExecutionState & 3) == 0;
+
+                    // A full rebuild can take the map of an internal page away for a moment, and the access runs again then.
+                    bool stopped = exit.ExitReason == WhvRunVpExitReason.Canceled
+                        || (ring0 && exit.ExitReason == WhvRunVpExitReason.MemoryAccess && _paging.TryToAddress(exit.MemGpa, out ulong accessed)
+                            && IsInstalledNow(accessed, IsWriteAccess(exit.MemAccessInfo)));
+                    GuestRunEnd runEnd = _guestKernel.SettleRun(vp, exit.VpRip, ring0, exit.ExitReason == WhvRunVpExitReason.X64Halt, stopped, vp.StopRequested || SliceDeadlines.HasExpired(vp, SliceGeneration));
+                    if (runEnd is GuestRunEnd.RunOn or GuestRunEnd.AtPick)
+                        continue;
+                    if (runEnd is GuestRunEnd.NoThread or GuestRunEnd.ThreadEnded)
+                    {
+                        threadLeft = runEnd == GuestRunEnd.NoThread;
+                        break;
+                    }
+
+                    if (runEnd == GuestRunEnd.CallServed && TryFinishKernelCall(vp, exit.VpRip, exit.VpRflags, exit.VpExecutionState, out bool returned))
+                    {
+                        if (returned) continue;
+                        return _error == WhpErrors.Ok;
+                    }
 
                     switch (exit.ExitReason)
                     {
@@ -1569,6 +1602,11 @@ namespace Brovan.Core.Emulation
                         ClearTrapFlag(vp);
                 }
                 FlushAtSliceEdge(vp);
+                if (threadLeft)
+                {
+                    using RankedLock.Scope mappingHold = _paging.LockMappings();
+                    _residency.AddIdle(vp);
+                }
             }
         }
 
@@ -1617,7 +1655,7 @@ namespace Brovan.Core.Emulation
         private unsafe ref WhvRunVpExitContext RunVirtualProcessor(VirtualProcessor vp, bool releaseRunLock)
         {
             int hr;
-            if (ProcessorPool.BeginRun(vp))
+            if (ProcessorPool.BeginRun(vp) && !vp.RunsOn)
                 CancelRun(vp);
             _gate.EnterGuest(vp, releaseRunLock);
 
@@ -2361,7 +2399,8 @@ namespace Brovan.Core.Emulation
 
         private unsafe void AllocateProcessorTables(VirtualProcessor vp)
         {
-            vp.GdtPageGpa = AllocateInternalPage(GuestPagePermission.Read);
+            // A thread switch in ring 0 writes the FS base of an x86 thread into it.
+            vp.GdtPageGpa = AllocateInternalPage(_guest64 ? GuestPagePermission.Read : GuestPagePermission.ReadWrite);
             vp.TssPageGpa = AllocateInternalPage();
             ulong stackSize = ExceptionStackPages * WhpConstants.PageSize;
             ulong stackTop = AllocateInternalRange(stackSize, GuestPagePermission.ReadWrite, out IntPtr stackHost) + stackSize;
@@ -2530,16 +2569,75 @@ namespace Brovan.Core.Emulation
         // A plain return reloads the registers through the iretq frame, so a syscall needs no register hypercall.
         private void AllocateSyscallStub(VirtualProcessor vp)
         {
-            vp.SyscallStubGpa = AllocateInternalRange(WhpConstants.PageSize, GuestPagePermission.ReadExecute, out IntPtr code);
+            vp.SyscallStubGpa = AllocateInternalRange(GuestSyscallStub.CodeBytes, GuestPagePermission.ReadExecute, out IntPtr code);
             ulong spillGpa = AllocateInternalRange(WhpConstants.PageSize, GuestPagePermission.ReadWrite, out vp.SyscallSpill);
             _guestKernel ??= new GuestKernelHost(this, _gate, WhpConstants.GuestAddressEnd,
                 _guest64 ? WhpConstants.UserCodeSelector : WhpConstants.UserCodeSelector32, WhpConstants.UserDataSelector,
                 smap: (_cr4Protection & ControlRegister4.Smap) != 0, alwaysSpill: true,
                 _guest64 ? GuestSyscallEntry.Syscall : GuestSyscallEntry.InterruptGate);
-            _guestKernel.AddProcessor(vp.SyscallStubGpa, code, spillGpa, vp.SyscallSpill);
+            _guestKernel.AddProcessor(vp.SyscallStubGpa, code, spillGpa, vp.SyscallSpill, vp.GdtPageGpa + (WhpConstants.UserFsSelector32 & ~7UL));
         }
 
         public IGuestKernel GuestKernel => Disposed ? null : _guestKernel;
+
+        bool IGuestSwitchBackend.CanSwitchThreads => _avxEnabled;
+
+        ProcessorPool IGuestSwitchBackend.Pool => _pool;
+
+        ushort IGuestSwitchBackend.UserSegmentSelector => WhpConstants.UserFsSelector32;
+
+        ulong IGuestSwitchBackend.UserSegmentDescriptor => UserFsDescriptor;
+
+        void IGuestSwitchBackend.MoveProcessor(GuestProcessor processor, uint left, uint entered)
+        {
+            using RankedLock.Scope mappingHold = _paging.LockMappings();
+            _residency.Move(processor, left, entered);
+            ForgetThreadSegment((VirtualProcessor)processor);
+        }
+
+        // Ring 0 loaded the base of the thread that it switched to.
+        private void ForgetThreadSegment(VirtualProcessor vp)
+        {
+            if (_guest64)
+                vp.GsBase = ulong.MaxValue;
+            else
+                vp.FsBase = ulong.MaxValue;
+        }
+
+        void IGuestSwitchBackend.LeaveProcessor(uint threadId)
+        {
+            using RankedLock.Scope mappingHold = _paging.LockMappings();
+            _residency.Leave(threadId);
+        }
+
+        unsafe void IGuestSwitchBackend.StandAtPick(GuestProcessor processor, ulong address, bool arrived)
+        {
+            VirtualProcessor vp = (VirtualProcessor)processor;
+            vp.RegsValid = false;
+            vp.RegsDirty = false;
+            vp.XmmValid = false;
+            vp.XmmDirty = false;
+            vp.SegmentsDirty = false;
+            vp.ReturnArmed = PendingReturn.None;
+            ForgetThreadSegment(vp);
+            if (arrived)
+                return;
+
+            const uint Count = 4;
+            byte* raw = stackalloc byte[(int)Count * sizeof(WhvRegisterValue) + 15];
+            WhvRegisterValue* values = AlignRegisterValue(raw);
+            uint* names = stackalloc uint[(int)Count] { (uint)WhvRegisterName.Rip, (uint)WhvRegisterName.Rflags, (uint)WhvRegisterName.Cs, (uint)WhvRegisterName.Ss };
+            values[0] = WhvRegisterValue.FromReg64(address);
+            values[1] = WhvRegisterValue.FromReg64(2);
+            values[2] = WhvRegisterValue.FromSegment(0, 0xFFFFFFFF, WhpConstants.KernelCodeSelector, SegmentAttributes(true, false, true));
+            values[3] = WhvRegisterValue.FromSegment(0, 0xFFFFFFFF, WhpConstants.KernelDataSelector, SegmentAttributes(false, false, false));
+            lock (vp.RegisterLock)
+            {
+                int hr = WhpNative.WHvSetVirtualProcessorRegisters(_partition, vp.Index, names, Count, values);
+                if (WhpNative.Failed(hr))
+                    throw new WhpException("WHvSetVirtualProcessorRegisters(pick) failed", hr);
+            }
+        }
 
         bool IGuestKernelBackend.DisposedCheck() => DisposedCheck();
 
@@ -2621,6 +2719,8 @@ namespace Brovan.Core.Emulation
         private static unsafe void WriteDescriptor(byte* gdt, int index, ulong segmentBase, uint limit, byte access, byte flags)
             => Unsafe.WriteUnaligned(gdt + index * 8, SegmentDescriptor.Make(segmentBase, limit, access, flags));
 
+        private static readonly ulong UserFsDescriptor = SegmentDescriptor.Make(0, 0x0FFF, 0xF3, 0x4);
+
         private void InitializeGdt()
         {
             _gdtPageGpa = AllocateInternalPage(GuestPagePermission.Read);
@@ -2638,7 +2738,7 @@ namespace Brovan.Core.Emulation
                 WriteDescriptor(gdt, WhpConstants.UserDataSelector >> 3, 0, 0xFFFFF, 0xF3, 0xC);
                 WriteDescriptor(gdt, WhpConstants.UserCodeSelector >> 3, 0, 0xFFFFF, 0xFB, 0xA);
                 // RtlGetCurrentProcessorNumber reads this descriptor limit with lsl and shifts it right by 14
-                WriteDescriptor(gdt, WhpConstants.UserFsSelector32 >> 3, 0, 0x0FFF, 0xF3, 0x4);
+                *(ulong*)(gdt + (WhpConstants.UserFsSelector32 >> 3) * sizeof(ulong)) = UserFsDescriptor;
             }
         }
 
@@ -3132,6 +3232,23 @@ namespace Brovan.Core.Emulation
             if (address - start >= map.Size) return false;
             end = start + map.Size;
             return true;
+        }
+
+        private static bool IsWriteAccess(uint accessInfo) => (WhvMemoryAccessType)(accessInfo & 0x3) == WhvMemoryAccessType.Write;
+
+        // Mapping installs are deferred, so a processor can reach a recorded page before its range is installed. It is
+        // installed here, and the access runs again in place of a fault.
+        private bool IsInstalledNow(ulong gpa, bool isWrite)
+        {
+            using RankedLock.Scope mappingHold = _paging.LockMappings();
+            bool mapped = _paging.TryLookupPage(gpa & ~WhpConstants.PageMask, out _);
+            if (mapped && IsAccessInstalled(gpa, isWrite))
+                return true;
+            if (!_mappingsDirty)
+                return false;
+
+            RebuildMappings();
+            return mapped && IsAccessInstalled(gpa, isWrite);
         }
 
         // A fault raised while another processor was replacing the mapping is retried once it is back.
@@ -3739,7 +3856,7 @@ namespace Brovan.Core.Emulation
         private bool TryFinishKernelCall(VirtualProcessor vp, ulong rip, ulong rflags, ushort executionState, out bool resumed)
         {
             resumed = false;
-            if ((executionState & 3) != 0 || rip < vp.SyscallStubGpa || rip >= vp.SyscallStubGpa + WhpConstants.PageSize)
+            if ((executionState & 3) != 0 || rip < vp.SyscallStubGpa || rip >= vp.SyscallStubGpa + GuestSyscallStub.CodeBytes)
                 return false;
 
             GuestKernelCallState state = _guestKernel.Settle(vp.SyscallSpill, rip - vp.SyscallStubGpa, rflags);
@@ -3842,7 +3959,7 @@ namespace Brovan.Core.Emulation
 
             uint info = exit.MemAccessInfo;
             WhvMemoryAccessType accessType = (WhvMemoryAccessType)(info & 0x3);
-            bool isWrite = accessType == WhvMemoryAccessType.Write;
+            bool isWrite = IsWriteAccess(info);
             bool isFetch = accessType == WhvMemoryAccessType.Execute;
             const uint len = 1;
 
@@ -3871,17 +3988,8 @@ namespace Brovan.Core.Emulation
                     return true;
                 }
 
-                if (mapped && IsAccessInstalled(gpa, isWrite))
+                if (IsInstalledNow(gpa, isWrite))
                     return true;
-
-                // Mapping installs are deferred, so a processor can reach a recorded page before its range is
-                // installed. Install it and retry the access instead of reporting a fault.
-                if (_mappingsDirty)
-                {
-                    RebuildMappings();
-                    if (mapped && IsAccessInstalled(gpa, isWrite))
-                        return true;
-                }
             }
 
             BackendHookType required = mapped ? BackendHookType.MemoryProtected : BackendHookType.MemoryUnmapped;

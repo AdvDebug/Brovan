@@ -411,7 +411,31 @@ namespace Brovan.Core.Emulation.OS.Windows
             Array.Clear(WaitObjects, 0, WaitObjectCount);
             WaitObjectCount = 0;
         }
-        public bool AlertByThreadIdPending { get; set; }
+        // The thread's word has the bit while guest ring 0 can set it.
+        public unsafe bool AlertByThreadIdPending
+        {
+            get => GuestWord != null ? (System.Threading.Volatile.Read(ref *GuestWord) & GuestThreadWord.Alert) != 0 : _alertPending;
+            set
+            {
+                if (GuestWord == null)
+                    _alertPending = value;
+                else if (value)
+                    System.Threading.Interlocked.Or(ref *GuestWord, GuestThreadWord.Alert);
+                else
+                    System.Threading.Interlocked.And(ref *GuestWord, ~GuestThreadWord.Alert);
+            }
+        }
+        private bool _alertPending;
+
+        private unsafe long* GuestWord;
+
+        internal unsafe void KeepAlertIn(long* Word)
+        {
+            bool Pending = AlertByThreadIdPending;
+            GuestWord = Word;
+            AlertByThreadIdPending = Pending;
+        }
+
         public ulong AlertByThreadIdAddress { get; set; }
         public uint MsgWaitMask { get; set; }
         public long MsgWaitTimeout { get; set; } = -1;

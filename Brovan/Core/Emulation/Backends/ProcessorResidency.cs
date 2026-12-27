@@ -54,6 +54,26 @@ namespace Brovan.Core.Emulation
             return processor;
         }
 
+        // A thread that ring 0 parked leaves its processor, which goes on with another thread.
+        public void Leave(uint threadId) => _owners.Remove(threadId);
+
+        public void Move(GuestProcessor processor, uint left, uint entered)
+        {
+            // The host can have given the thread another processor since it left this one.
+            if (left != 0 && _owners.TryGetValue(left, out GuestProcessor? owned) && ReferenceEquals(owned, processor))
+                _owners.Remove(left);
+            processor.ThreadId = entered;
+            if (entered != 0)
+                _owners[entered] = processor;
+        }
+
+        // At the end of a run that left the processor without a thread, and by the worker that made the run.
+        public void AddIdle(GuestProcessor processor)
+        {
+            processor.Binding++;
+            _idle.Push(processor);
+        }
+
         public void Clear()
         {
             _idle.Clear();

@@ -39,6 +39,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             using (Instance.SchedulerLock.EnterScope())
             {
+                Instance.GuestThreads?.TakeBack(TargetThread);
                 TargetThread.SuspendCount++;
                 TargetThread.State = EmulatedThreadState.Suspended;
             }

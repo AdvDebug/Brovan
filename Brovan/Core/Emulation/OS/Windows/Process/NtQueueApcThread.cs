@@ -34,6 +34,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
             using RankedLock.Scope SchedulerScope = Instance.SchedulerLock.EnterScope();
+            Instance.GuestThreads?.TakeBack(Thread);
             State.PendingUserApcs.Add(Apc);
 
             // A queued APC makes the target runnable through HasPendingGuestWork even when it stays Waiting.

@@ -824,18 +824,26 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal NTSTATUS ParkUntil(EmulatedThread Thread, long Deadline, bool Alertable, WindowsWaitKind Kind, bool WaitAll = false)
         {
             using RankedLock.Scope SchedulerScope = Emulator.SchedulerLock.EnterScope();
-            WindowsThreadState State = WinEmulatedThread.GetState(Thread);
+            BeginWait(Thread, WinEmulatedThread.GetState(Thread), Deadline, Alertable, Kind, WaitAll, GetSyscallRip());
+            return ContinueParked(Thread);
+        }
+
+        // syscall and int 2E have the same length.
+        internal const uint SyscallLength = 2;
+
+        internal static void BeginWait(EmulatedThread Thread, WindowsThreadState State, long Deadline, bool Alertable, WindowsWaitKind Kind, bool WaitAll,
+            ulong SyscallRip)
+        {
             StartWaitSet(Thread, State, Kind);
             Thread.WaitActive = true;
             Thread.WaitAll = WaitAll;
             Thread.WaitDeadline = Deadline;
             State.WaitCompleted = false;
             State.WaitStatus = NTSTATUS.STATUS_PENDING;
-            State.WaitResumeRIP = GetSyscallRip();
-            State.WaitReturnRIP = State.WaitResumeRIP + 2;
+            State.WaitResumeRIP = SyscallRip;
+            State.WaitReturnRIP = SyscallRip + SyscallLength;
             State.WaitAlertable = Alertable;
             State.ApcAlertable = Alertable;
-            return ContinueParked(Thread);
         }
 
         internal NTSTATUS ContinueParked(EmulatedThread Thread)
@@ -2683,11 +2691,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 BinaryPrimitives.WriteInt64LittleEndian(Data.Slice(0x08, 8), UserTime);
                 BinaryPrimitives.WriteInt64LittleEndian(Data.Slice(0x10, 8), CreateTime);
 
-                if (Thread.State == EmulatedThreadState.Running)
+                EmulatedThreadState Now = Emulator.GuestThreads?.StateOf(Thread) ?? Thread.State;
+                if (Now == EmulatedThreadState.Running)
                     State = KernelStateRunning;
-                else if (Thread.State == EmulatedThreadState.Ready)
+                else if (Now == EmulatedThreadState.Ready)
                     State = KernelStateReady;
-                else if (Thread.State == EmulatedThreadState.Suspended || Thread.SuspendCount > 0)
+                else if (Now == EmulatedThreadState.Suspended || Thread.SuspendCount > 0)
                     WaitReason = WaitReasonSuspended;
 
                 Priority = Thread.EffectivePriority;
@@ -2722,7 +2731,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             CreateTime = State.CreateTime;
             ExitTime = Thread.State == EmulatedThreadState.Terminated ? State.ExitTime : 0;
             KernelTime = 0;
-            UserTime = (long)(Thread.RunTicks * (10_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
+            UserTime = (long)((Emulator.GuestThreads?.RunTicksOf(Thread) ?? Thread.RunTicks) * (10_000_000.0 / System.Diagnostics.Stopwatch.Frequency));
         }
 
         public ulong GetArg64(int Index, bool UInt = false)
@@ -3232,6 +3241,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Thread.BasePriority = State.PrioritySaturation > 0 ? PriorityRange.High : PriorityRange.Low;
             else
                 Thread.BasePriority = BasePriorityOf(State.PriorityIncrement);
+            Emulator.GuestThreads?.NoteLevel(Thread);
         }
 
         // A QPC tick is 100 ns, the unit of a thread or process time.
@@ -3865,6 +3875,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private Mmcss MmcssState;
         internal Mmcss Mmcss => MmcssState ??= new Mmcss(this);
         internal KernelFileTable KernelFiles;
+        internal KernelAlerts KernelAlerts;
         internal KernelFileReads KernelFileReads;
         internal KernelFileInformation KernelFileInformation;
         internal KernelFileVolumeInformation? KernelFileVolumeInformation;

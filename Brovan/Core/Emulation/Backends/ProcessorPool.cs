@@ -21,6 +21,7 @@ namespace Brovan.Core.Emulation
         public void Add(GuestProcessor processor)
         {
             processor.Pool = this;
+            processor.PoolIndex = _processors.Count;
             _processors.Add(processor);
             Volatile.Write(ref _snapshot, _processors.ToArray());
         }

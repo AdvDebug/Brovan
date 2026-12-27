@@ -9,12 +9,17 @@ namespace Brovan.Core.Emulation
         public const ulong Sse = 1UL << 1;
         public const ulong Avx = 1UL << 2;
         public const ulong Components = X87 | Sse | Avx;
+        public const ulong Compacted = 1UL << 63;
+
+        public const ulong InitialControl = 0x37F;
+        public const ulong InitialMxcsr = 0x1F80;
 
         public const int ControlOffset = 0;
         public const int StatusOffset = 2;
         public const int MxcsrOffset = 24;
         public const int XmmOffset = 160;
         public const int HeaderOffset = 512;
+        public const int CompactionOffset = 520;
         public const int YmmHighOffset = 576;
         public const int VectorRegisters = 16;
         public const int Size = YmmHighOffset + VectorRegisters * 16;

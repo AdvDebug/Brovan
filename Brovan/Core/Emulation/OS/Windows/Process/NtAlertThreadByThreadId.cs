@@ -27,7 +27,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             // The alert is consumed by the target's next wait or by the wake below, so no epoch bump.
             using RankedLock.Scope SchedulerScope = Instance.SchedulerLock.EnterScope();
-            State.AlertByThreadIdPending = true;
+            if (Instance.GuestThreads is GuestThreadTable Table && TargetThread.Place != 0)
+            {
+                if (Table.TryEndPark(TargetThread, GuestWaitClient.Alerts, GuestThreadWord.Alert))
+                {
+                    Instance.YieldSliceAfterWake(TargetThread);
+                    return NTSTATUS.STATUS_SUCCESS;
+                }
+            }
+            else
+            {
+                State.AlertByThreadIdPending = true;
+            }
 
             if (State.WaitKind == WindowsWaitKind.Alert && TargetThread.State == EmulatedThreadState.Waiting && Instance.TryWakeWaiter(TargetThread)
                 && TargetThread != Instance.CurrentThread)

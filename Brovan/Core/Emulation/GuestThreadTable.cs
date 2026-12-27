@@ -1,0 +1,357 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+
+namespace Brovan.Core.Emulation
+{
+    // devdocs/architecture.md, thread switches in guest ring 0. The host changes the owner of a thread under the scheduler lock. Only
+    // the worker that ran a thread gives it back without the lock.
+    internal sealed unsafe class GuestThreadTable
+    {
+        private const long ClockAgeLimitMs = 1000;
+
+        private readonly BinaryEmulator _emulator;
+        private readonly GuestThreadSwitch _switch;
+        private readonly EmulatedThread?[] _threads;
+        private readonly Stack<int> _free = new();
+        private int _used;
+
+        // Guest and host clock at one moment. The guest's cycle counter has an offset of its own.
+        private sealed record ClockPair(long Cycles, long Ticks);
+
+        private readonly double _cyclesPerTick;
+        private ClockPair _clock;
+
+        private GuestThreadTable(BinaryEmulator emulator, GuestThreadSwitch threadSwitch, ulong cyclesPerSecond)
+        {
+            _emulator = emulator;
+            _switch = threadSwitch;
+            _threads = new EmulatedThread?[threadSwitch.Places + 1];
+            _cyclesPerTick = (double)cyclesPerSecond / Stopwatch.Frequency;
+            _clock = ReadClock() ?? new ClockPair(0, Stopwatch.GetTimestamp());
+        }
+
+        public static GuestThreadTable? TryCreate(BinaryEmulator emulator, int places)
+        {
+            ulong cyclesPerSecond = emulator._emulator.TimestampCounterFrequency;
+            return emulator.GuestKernel?.TryCreateThreadSwitch(emulator, places, cyclesPerSecond) is GuestThreadSwitch threadSwitch
+                ? new GuestThreadTable(emulator, threadSwitch, cyclesPerSecond)
+                : null;
+        }
+
+        public GuestThreadSwitch Switch => _switch;
+
+        public bool On => _switch.On;
+
+        public bool HasReady
+        {
+            get
+            {
+                for (int level = 0; level < GuestThreadSwitch.Levels; level++)
+                {
+                    if (_switch.HasEntry(level))
+                        return true;
+                }
+
+                return false;
+            }
+        }
+
+        public bool HasReadyAt(int level) => level < GuestThreadSwitch.Levels && _switch.HasEntry(level);
+
+        public EmulatedThread? ThreadAt(int place) => _threads[place];
+
+        public void Begin(bool on, int workers)
+        {
+            _switch.NoteIdle(0, workers);
+            _switch.NoteHostLevel(-1);
+            _switch.On = on && workers <= GuestThreadSwitch.RingRoom;
+        }
+
+        // After the workers are joined, so no processor runs.
+        public void End()
+        {
+            using RankedLock.Scope schedulerHold = _emulator.SchedulerLock.EnterScope();
+            _switch.On = false;
+            _switch.ClearProcessors();
+            for (int place = 1; place <= _used; place++)
+            {
+                if (_threads[place] is not EmulatedThread thread)
+                    continue;
+
+                TakeBack(thread);
+                _switch.TryGiveToHost(place, GuestThreadWord.Running);
+            }
+        }
+
+        private ClockPair? ReadClock()
+            => _emulator._emulator.TryReadTimestampCounter(out ulong cycles) && cycles != 0 ? new ClockPair((long)cycles, Stopwatch.GetTimestamp()) : null;
+
+        private long NowCycles()
+        {
+            ClockPair clock = Volatile.Read(ref _clock);
+            return clock.Cycles + (long)((Stopwatch.GetTimestamp() - clock.Ticks) * _cyclesPerTick);
+        }
+
+        // On a worker outside the guest, because the counter is read from its own processor.
+        private void KeepClock()
+        {
+            if (Stopwatch.GetTimestamp() - Volatile.Read(ref _clock).Ticks > ClockAgeLimitMs * Stopwatch.Frequency / 1000 && ReadClock() is ClockPair clock)
+                Volatile.Write(ref _clock, clock);
+        }
+
+        private long ToTicks(long cycles) => (long)(Math.Max(0, cycles) / _cyclesPerTick);
+
+        private void TryOpenPlace(EmulatedThread thread)
+        {
+            if (!_emulator.Guest.TryGetSegmentBase(thread, out ulong segmentBase))
+                return;
+
+            using RankedLock.Scope schedulerHold = _emulator.SchedulerLock.EnterScope();
+            if (thread.State == EmulatedThreadState.Terminated || (!_free.TryPop(out int place) && (place = NextPlace()) == 0))
+                return;
+
+            _threads[place] = thread;
+            _switch.OpenPlace(place, segmentBase);
+            thread.Place = place;
+            fixed (long* word = &_switch.Word(place))
+                thread.GuestWord = word;
+            _emulator.Guest.OnPlaceOpened(_emulator, thread);
+        }
+
+        private int NextPlace() => _used < _switch.Places ? ++_used : 0;
+
+        public void ClosePlace(EmulatedThread thread)
+        {
+            using RankedLock.Scope schedulerHold = _emulator.SchedulerLock.EnterScope();
+            int place = thread.Place;
+            if (place == 0)
+                return;
+
+            TakeBack(thread);
+            _switch.TryGiveToHost(place, GuestThreadWord.Running);
+            _emulator.Guest.OnPlaceClosing(_emulator, thread);
+            thread.GuestWord = null;
+            thread.Place = 0;
+            _threads[place] = null;
+            _free.Push(place);
+        }
+
+        // Before the backend frees the memory of the words.
+        public void Close()
+        {
+            for (int place = 1; place <= _used; place++)
+            {
+                if (_threads[place] is EmulatedThread thread)
+                    ClosePlace(thread);
+            }
+        }
+
+        public bool TryStart(EmulatedThread thread)
+        {
+            if (!_switch.On || thread.Place == 0)
+                return false;
+
+            _switch.Save(thread.Place, thread.Context);
+            _switch.StandAtPick();
+            return true;
+        }
+
+        public void Attach(EmulatedThread thread)
+        {
+            if (!_switch.On)
+                return;
+
+            KeepClock();
+            if (thread.Place == 0)
+                TryOpenPlace(thread);
+
+            int place = thread.Place;
+            if (place != 0)
+            {
+                NoteLevel(thread);
+                _switch.WriteRunHistory(place, thread.LongRuns, (long)(thread.TicksSinceWait * _cyclesPerTick), NowCycles());
+            }
+
+            // In one section with the suspends and the APCs of other threads, which come before it or find the thread running.
+            using RankedLock.Scope schedulerHold = _emulator.SchedulerLock.EnterScope();
+            _switch.Attach(place, _emulator.WorkerIndex);
+            NoteHostOnly(thread);
+        }
+
+        // Debug registers stay on a processor, and only the host delivers an APC or holds a suspended thread.
+        public void NoteHostOnly(EmulatedThread thread)
+        {
+            if (thread.GuestWord != null && (thread.SuspendCount > 0 || _emulator.Guest.NeedsLiveRegisters(thread)
+                || (thread.Context != null && DebugRegisters.AreVisible(thread.Context.DR7))))
+                Interlocked.Or(ref *thread.GuestWord, GuestThreadWord.HostOnly);
+        }
+
+        public void Detach(EmulatedThread thread) => _switch.Detach(thread.Place);
+
+        // A priority change reaches the ring that the next wake puts the thread into.
+        public void NoteLevel(EmulatedThread thread)
+        {
+            if (thread.GuestWord == null)
+                return;
+
+            long level = (long)Math.Min(_emulator.LevelOf(thread), GuestThreadSwitch.Levels - 1) << GuestThreadWord.LevelShift;
+            ref long word = ref *thread.GuestWord;
+            long seen = Volatile.Read(ref word), was;
+            while ((seen & GuestThreadWord.LevelMask) != level
+                && (was = Interlocked.CompareExchange(ref word, seen & ~GuestThreadWord.LevelMask | level, seen)) != seen)
+                seen = was;
+        }
+
+        // A park in ring 0 is a wait as any other. Returns the ticks of the run that is not over yet.
+        public long TakeCounts(EmulatedThread thread)
+        {
+            int place = thread.Place;
+            thread.RunTicks += ToTicks(_switch.TakeRunCycles(place));
+            int waits = _switch.TakeWaits(place);
+            if (waits != 0)
+            {
+                _switch.ReadRunHistory(place, out thread.LongRuns, out long sinceWait);
+                thread.TicksSinceWait = ToTicks(sinceWait);
+                _emulator.NoteGuestWaits(thread, waits);
+            }
+
+            return ToTicks(NowCycles() - _switch.StartedCycles(place));
+        }
+
+        public bool Holds(EmulatedThread thread) =>
+            thread.GuestWord != null && GuestThreadWord.OwnerOf(Volatile.Read(ref *thread.GuestWord)) is GuestThreadWord.Parked or GuestThreadWord.Ready;
+
+        private void Give(EmulatedThread thread)
+        {
+            _switch.LeaveProcessor(thread.ThreadId);
+            thread.HostWorker = -1;
+            TakeCounts(thread);
+            _switch.Load(thread.Place, thread.Context ??= new CpuContext());
+            thread.State = thread.SuspendCount > 0 ? EmulatedThreadState.Suspended : EmulatedThreadState.Ready;
+            _emulator.AddToWakeScan(thread);
+            _emulator.PulseParkWaiters();
+        }
+
+        // The host is about to read or change the thread.
+        public void TakeBack(EmulatedThread thread)
+        {
+            _emulator.SchedulerLock.AssertHeld(nameof(TakeBack));
+            while (thread.GuestWord != null)
+            {
+                long seen = Volatile.Read(ref *thread.GuestWord);
+                switch (GuestThreadWord.OwnerOf(seen))
+                {
+                    case GuestThreadWord.Host:
+                        return;
+
+                    case GuestThreadWord.Parked:
+                        if (!_switch.TryGiveToHost(thread.Place, GuestThreadWord.Parked))
+                            continue;
+                        Give(thread);
+                        if (thread.State != EmulatedThreadState.Suspended)
+                            thread.State = EmulatedThreadState.Waiting;
+                        _emulator.Guest.OnParkedThreadTaken(_emulator, thread, (GuestWaitClient)GuestThreadWord.ClientOf(seen), _switch.Argument(thread.Place));
+                        return;
+
+                    case GuestThreadWord.Ready:
+                        if (!_switch.TryGiveToHost(thread.Place, GuestThreadWord.Ready))
+                            continue;
+                        Give(thread);
+                        _emulator.EnqueueReady(thread);
+                        return;
+
+                    default:
+                        // A processor runs it, perhaps without the host's knowledge. From here on its next park comes to the host.
+                        if (Interlocked.CompareExchange(ref *thread.GuestWord, seen | GuestThreadWord.HostOnly, seen) != seen)
+                            continue;
+                        thread.HostWorker = _switch.WorkerOf(GuestThreadWord.ProcessorOf(seen));
+                        if (thread.State == EmulatedThreadState.Waiting && !thread.WaitActive)
+                            thread.State = EmulatedThreadState.Running;
+                        return;
+                }
+            }
+        }
+
+        // The slice ended while the thread stood at the pick, so its area is still the whole thread.
+        public void GiveBackUnstarted(EmulatedThread thread)
+        {
+            if (!_switch.TryGiveToHost(thread.Place, GuestThreadWord.Running))
+                return;
+
+            Give(thread);
+            _emulator.EnqueueReady(thread);
+        }
+
+        // A wake by the host. When the thread is not parked for the client, the word gets the pending bit in the same exchange,
+        // because the thread can park right after the look.
+        public bool TryEndPark(EmulatedThread thread, GuestWaitClient client, long pending)
+        {
+            while (true)
+            {
+                long seen = Volatile.Read(ref *thread.GuestWord);
+                if (GuestThreadWord.OwnerOf(seen) != GuestThreadWord.Parked || GuestThreadWord.ClientOf(seen) != (int)client)
+                {
+                    if (Interlocked.CompareExchange(ref *thread.GuestWord, seen | pending, seen) == seen)
+                        return false;
+                }
+                else if (_switch.TryGiveToHost(thread.Place, GuestThreadWord.Parked))
+                {
+                    Give(thread);
+                    return true;
+                }
+            }
+        }
+
+        public bool TryTake(int level, out EmulatedThread? thread)
+        {
+            while (_switch.TryTakeEntry(level, out int place))
+            {
+                thread = _threads[place];
+                if (thread == null || !_switch.TryGiveToHost(place, GuestThreadWord.Ready))
+                    continue;
+
+                Give(thread);
+                if (thread.State == EmulatedThreadState.Ready)
+                    return true;
+            }
+
+            thread = null;
+            return false;
+        }
+
+        public bool TryStop(EmulatedThread thread)
+        {
+            if (thread.GuestWord == null)
+                return false;
+
+            long seen = Volatile.Read(ref *thread.GuestWord);
+            if (GuestThreadWord.OwnerOf(seen) != GuestThreadWord.Running)
+                return false;
+
+            _switch.StopProcessor(GuestThreadWord.ProcessorOf(seen));
+            return true;
+        }
+
+        public EmulatedThreadState StateOf(EmulatedThread thread)
+        {
+            if (thread.GuestWord == null || thread.State is EmulatedThreadState.Terminated or EmulatedThreadState.Suspended)
+                return thread.State;
+
+            return GuestThreadWord.OwnerOf(Volatile.Read(ref *thread.GuestWord)) switch
+            {
+                GuestThreadWord.Parked => EmulatedThreadState.Waiting,
+                GuestThreadWord.Ready => EmulatedThreadState.Ready,
+                GuestThreadWord.Running when thread.State == EmulatedThreadState.Waiting && !thread.WaitActive => EmulatedThreadState.Running,
+                _ => thread.State,
+            };
+        }
+
+        public long RunTicksOf(EmulatedThread thread)
+        {
+            using RankedLock.Scope schedulerHold = _emulator.SchedulerLock.EnterScope();
+            return thread.RunTicks + (thread.Place != 0 ? ToTicks(_switch.RunCycles(thread.Place)) : 0);
+        }
+    }
+}

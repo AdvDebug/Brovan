@@ -310,6 +310,13 @@ namespace Brovan.Core.Emulation
 
             foreach (GuestKernelCallStats Call in Kernel.Stats)
                 Utils.LogError($"[GuestKernel] {Call.Name} served={Call.Served} aborted={Call.Aborted} declined={Call.Declined}");
+            if (Kernel.ThreadSwitch is GuestThreadSwitch Threads)
+            {
+                GuestSwitchStats Switch = Threads.Stats;
+                Utils.LogError($"[GuestKernel] thread switches parks={Switch.Parks} switched={Switch.Switches} nobody={Switch.Nobody} forHost={Switch.ForHost} "
+                    + $"wakes={Switch.Wakes} wakesLeft={Switch.WakesLeft}");
+            }
+
             Utils.FlushLog();
         }
 
@@ -325,6 +332,7 @@ namespace Brovan.Core.Emulation
         private readonly HashSet<int> LongQueuedThreads = new();
         private static readonly long LongRunTicks = System.Diagnostics.Stopwatch.Frequency / 2_000;
         private const int LongRunsNeeded = 6;
+        private const int WaitBoost = 2;
         private readonly uint[] MlfqQuanta = new uint[32];
         private readonly int[] MlfqLevelSkips = new int[32];
         private int MlfqLevels;
@@ -598,6 +606,17 @@ namespace Brovan.Core.Emulation
                 else if (!SchedulerExiting)
                 {
                     IdleWorkers++;
+                    GuestThreads?.Switch.NoteIdle(IdleWorkers, SmpWorkerCount);
+
+                    // Ring 0 leaves a thread for an awake worker, and this one was the last to look awake.
+                    if (GuestThreads is { HasReady: true })
+                    {
+                        IdleWorkers--;
+                        GuestThreads.Switch.NoteIdle(IdleWorkers, SmpWorkerCount);
+                        LeaveQuiescentSpan();
+                        return;
+                    }
+
                     if (IdleWorkers == SmpWorkerCount)
                     {
                         ParkedEpoch = PassEpoch;
@@ -609,6 +628,7 @@ namespace Brovan.Core.Emulation
 
                     SchedulerLock.WaitLeavingOthers(_rankedLocks, IdleWaitBackstopMs);
                     IdleWorkers--;
+                    GuestThreads?.Switch.NoteIdle(IdleWorkers, SmpWorkerCount);
                     ComingWorkers = Math.Clamp(ComingWorkers - 1, 0, IdleWorkers);
                     HostKicksTaken = WakeSignal.HostKicks;
                 }
@@ -771,7 +791,10 @@ namespace Brovan.Core.Emulation
                 return;
 
             Worker.DispatchedThread = null;
-            ReleaseOwnership(Dispatched);
+            if (Dispatched.HostWorker == Worker.Index)
+                ReleaseOwnership(Dispatched);
+            else
+                DispatchedThreads--;
         }
 
         private void ReleaseOwnership(EmulatedThread Thread)
@@ -826,6 +849,7 @@ namespace Brovan.Core.Emulation
             SchedulerLock.AssertHeld(nameof(TryClaimThread));
             Claim = default;
             SchedulerWorker Self = OwnWorker;
+            GuestThreads?.TakeBack(Thread);
             if (Self == null || Thread.HostWorker != -1)
                 return false;
             if (Self.HeldThread != null)
@@ -887,7 +911,8 @@ namespace Brovan.Core.Emulation
         {
             SchedulerLock.AssertHeld(nameof(IdlePassDue));
             long Now = EmulatedTickCount64;
-            if (MlfqQueuedThreads.Count != 0 || WakeSignal.Current != LastScannedWakeEpoch || Now >= EarliestWaitDeadline || _emulator.HasDeferredFrees)
+            if (MlfqQueuedThreads.Count != 0 || GuestThreads is { HasReady: true } || WakeSignal.Current != LastScannedWakeEpoch || Now >= EarliestWaitDeadline
+                || _emulator.HasDeferredFrees)
                 return true;
 
             // A pass sees the change behind a Tick only in its scan.
@@ -997,6 +1022,7 @@ namespace Brovan.Core.Emulation
 
             // The last check and the claim are one section, so no worker dispatches the thread between them.
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
+            GuestThreads?.TakeBack(Thread);
             if (Thread.HostWorker != -1 && !WaitForPark(Thread))
                 return new ThreadClaim(false);
 
@@ -1009,7 +1035,8 @@ namespace Brovan.Core.Emulation
         {
             if (!SmpEnabled || _emulator.SupportsThreadResidency)
             {
-                _emulator.StopThread(Thread.ThreadId);
+                if (GuestThreads?.TryStop(Thread) != true)
+                    _emulator.StopThread(Thread.ThreadId);
                 return;
             }
 
@@ -1048,6 +1075,7 @@ namespace Brovan.Core.Emulation
                     EnterQuiescentSpan();
                     SchedulerLock.WaitLeavingOthers(_rankedLocks, 1);
                     LeaveQuiescentSpan();
+                    GuestThreads?.TakeBack(Thread);
                 }
 
                 return Thread.HostWorker == -1;
@@ -1249,6 +1277,8 @@ namespace Brovan.Core.Emulation
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         internal void CheckStateWrite(EmulatedThread Thread, EmulatedThreadState Value)
         {
+            if (GuestThreads is GuestThreadTable Table && Table.Holds(Thread))
+                RankedLock.FailOrder($"Setting thread {Thread.ThreadId} to {Value} while guest ring 0 owns it.");
             if (!ChecksSchedulerWrites || SchedulerLock.IsHeld)
                 return;
             if (OwnsThread(Thread) && KernelLock.IsHeld && Value != EmulatedThreadState.Waiting)
@@ -1367,6 +1397,11 @@ namespace Brovan.Core.Emulation
             public bool SuppressStatusWrite;
             public bool WakeupScanRequired;
             public EmulatedThread DispatchedThread;
+
+            // Guest ring 0 put another thread on the processor during the slice.
+            public bool ThreadChanged;
+            public bool StartedFromSaveArea;
+            public long SliceStart;
             public EmulatedThread HeldThread;
             public ulong[] GprScratch;
             public object GuestCallState;
@@ -2609,7 +2644,8 @@ namespace Brovan.Core.Emulation
         internal bool HasThreadReadyForYield()
         {
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
-            if (SchedulerRefreshRequested || WakeSignal.Current != LastScannedWakeEpoch || EmulatedTickCount64 >= EarliestWaitDeadline)
+            if (SchedulerRefreshRequested || WakeSignal.Current != LastScannedWakeEpoch || EmulatedTickCount64 >= EarliestWaitDeadline
+                || GuestThreads is { HasReady: true })
                 return true;
 
             foreach (int Tid in MlfqQueuedThreads)
@@ -3026,6 +3062,7 @@ namespace Brovan.Core.Emulation
             if (ReferenceEquals(t, current))
             {
                 WriteDebugRegisterBatch(t.Context, DebugRegisterBatch.Length);
+                GuestThreads?.NoteHostOnly(t);
                 return;
             }
 
@@ -3107,13 +3144,7 @@ namespace Brovan.Core.Emulation
         {
             if (t == null || t.Context == null) return;
 
-            if (t.SwitchingContext)
-            {
-                if (!IsX86Guest)
-                    t.Context.RIP = t.Context.RIP - 2;
-                t.SwitchingContext = false;
-            }
-
+            EnterSwitchedContext(t);
             WriteGprBatch(t.Context);
             if (LoadVectorState)
             {
@@ -3121,6 +3152,16 @@ namespace Brovan.Core.Emulation
                 LoadDebugRegisters(t.Context);
             }
             Guest.OnThreadContextLoaded(this, t);
+        }
+
+        private void EnterSwitchedContext(EmulatedThread t)
+        {
+            if (!t.SwitchingContext)
+                return;
+
+            if (!IsX86Guest)
+                t.Context.RIP = t.Context.RIP - 2;
+            t.SwitchingContext = false;
         }
 
         // DR6 is last so that a load can skip it.
@@ -3206,7 +3247,11 @@ namespace Brovan.Core.Emulation
             bool FirstResidentLoad = BoundThisSwitch || (!Resident && BindThreadProcessor(next));
             if (!SmpEnabled || _emulator.SupportsThreadResidency)
                 _emulator.SelectThread(next.ThreadId);
-            LoadContext(next, FirstResidentLoad || !Resident);
+            SchedulerWorker Self = Worker;
+            Self.StartedFromSaveArea = FirstResidentLoad && TryStartFromSaveArea(next);
+            if (!Self.StartedFromSaveArea)
+                LoadContext(next, FirstResidentLoad || !Resident);
+            GuestThreads?.Attach(next);
         }
 
         private bool _threadProcessorsExhausted;
@@ -3230,7 +3275,7 @@ namespace Brovan.Core.Emulation
             {
                 foreach (EmulatedThread Other in Threads.Values)
                     if (Other.State == EmulatedThreadState.Terminated && Other.HostWorker == -1)
-                        _emulator.UnbindThread(Other.ThreadId);
+                        ReleaseThreadProcessor(Other);
             }
 
             if (_emulator.TryBindThread(Thread.ThreadId))
@@ -3283,6 +3328,7 @@ namespace Brovan.Core.Emulation
 
         internal void ReleaseThreadProcessor(EmulatedThread Thread)
         {
+            GuestThreads?.ClosePlace(Thread);
             using RankedLock.Scope MappingScope = MappingLock.EnterScope();
             if (!_emulator.IsThreadResident(Thread.ThreadId))
                 return;
@@ -3389,6 +3435,7 @@ namespace Brovan.Core.Emulation
         internal void MarkThreadTerminated(EmulatedThread Thread)
         {
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
+            GuestThreads?.TakeBack(Thread);
             Thread.State = EmulatedThreadState.Terminated;
             Guest.OnThreadEnded(this, Thread);
             Thread.WaitActive = false;
@@ -3413,6 +3460,7 @@ namespace Brovan.Core.Emulation
 
             using (SchedulerLock.EnterScope())
             {
+                GuestThreads?.TakeBack(Thread);
                 PreviousSuspendCount = Thread.SuspendCount;
                 Thread.SuspendCount = PreviousSuspendCount + 1;
 
@@ -3498,6 +3546,9 @@ namespace Brovan.Core.Emulation
                 return false;
 
             if (Thread.SuspendCount > 0 || Thread.State == EmulatedThreadState.Suspended)
+                return false;
+
+            if (GuestThreads?.Holds(Thread) == true)
                 return false;
 
             if (Guest.HasPendingGuestWork(this, Thread))
@@ -3823,7 +3874,8 @@ namespace Brovan.Core.Emulation
             else if (!IsWaitFiled(Thread))
                 Changed = UpdateMlfqThreadWakeup(Thread, ReadyQueues, InQueue, Levels, SchedulerTick, Now, ScanEpoch, ref EarliestDeadline);
 
-            Keep = Thread.State != EmulatedThreadState.Terminated && !IsWaitFiled(Thread);
+            // The take-back of a thread that waits in guest ring 0 lists it again.
+            Keep = Thread.State != EmulatedThreadState.Terminated && !IsWaitFiled(Thread) && (Thread.Place == 0 || !GuestThreads!.Holds(Thread));
             if (!Keep)
                 Thread.InWakeScanList = false;
 
@@ -4011,6 +4063,7 @@ namespace Brovan.Core.Emulation
             t.LastReadyTick = SchedulerTick;
 
             ReadyQueues[Level].Enqueue(Tid);
+            PublishQueuedLevel();
 
             if (t.TicksSinceWait >= LongRunTicks || System.Numerics.BitOperations.PopCount(t.LongRuns) >= LongRunsNeeded)
                 LongQueuedThreads.Add(Tid);
@@ -4041,7 +4094,9 @@ namespace Brovan.Core.Emulation
         {
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
             StateBefore = EmulatedThreadState.Ready;
-            if (!TryDequeueMlfqThread(ReadyQueues, InQueue, Levels, out Thread, out SelectedLevel))
+            bool Found = TryDequeueMlfqThread(ReadyQueues, InQueue, Levels, out Thread, out SelectedLevel);
+            PublishQueuedLevel();
+            if (!Found)
                 return false;
 
             UnfileWait(Thread);
@@ -4072,32 +4127,36 @@ namespace Brovan.Core.Emulation
             if (Volatile.Read(ref GuestEnded) != 0)
                 return false;
 
-            for (int Attempt = 0; Attempt < Levels; Attempt++)
+            int Tried = 0;
+            int Level;
+            while ((Level = PickMlfqLevel(ReadyQueues, Levels, Tried)) >= 0)
             {
-                int Level = PickMlfqLevel(ReadyQueues, Levels);
-                if (Level < 0)
-                    return false;
-
-                while (ReadyQueues[Level].Count > 0)
+                if (TryTakeReadyThread(ReadyQueues[Level], InQueue, Level, out Thread))
                 {
-                    int Tid = ReadyQueues[Level].Dequeue();
-                    InQueue.Remove(Tid);
-                    LongQueuedThreads.Remove(Tid);
-
-                    if (!Threads.TryGetValue((uint)Tid, out EmulatedThread Candidate))
-                        continue;
-
-                    if (!IsMlfqRunnableThread(Candidate))
-                        continue;
-
                     ChargeMlfqLevelSkips(ReadyQueues, Levels, Level);
-
-                    Thread = Candidate;
                     SelectedLevel = Level;
                     return true;
                 }
+
+                Tried |= 1 << Level;
             }
 
+            return false;
+        }
+
+        private bool TryDequeueLevel(Queue<int> ReadyQueue, HashSet<int> InQueue, out EmulatedThread Thread)
+        {
+            while (ReadyQueue.Count > 0)
+            {
+                int Tid = ReadyQueue.Dequeue();
+                InQueue.Remove(Tid);
+                LongQueuedThreads.Remove(Tid);
+
+                if (Threads.TryGetValue((uint)Tid, out Thread) && IsMlfqRunnableThread(Thread))
+                    return true;
+            }
+
+            Thread = null;
             return false;
         }
 
@@ -4106,13 +4165,13 @@ namespace Brovan.Core.Emulation
         // queue. A limit on how often a level is skipped gives the lower queues a share of the dispatches.
         private const int MlfqStarvationSkipLimit = 24;
 
-        private int PickMlfqLevel(Queue<int>[] ReadyQueues, int Levels)
+        private int PickMlfqLevel(Queue<int>[] ReadyQueues, int Levels, int Tried)
         {
             int Best = -1;
 
             for (int Level = 0; Level < Levels; Level++)
             {
-                if (ReadyQueues[Level].Count == 0)
+                if ((Tried & (1 << Level)) != 0 || !HasReadyThread(ReadyQueues, Level))
                     continue;
 
                 if (Best < 0)
@@ -4131,9 +4190,32 @@ namespace Brovan.Core.Emulation
 
             for (int Level = SelectedLevel + 1; Level < Levels; Level++)
             {
-                if (ReadyQueues[Level].Count > 0 && MlfqLevelSkips[Level] < int.MaxValue)
+                if (HasReadyThread(ReadyQueues, Level) && MlfqLevelSkips[Level] < int.MaxValue)
                     MlfqLevelSkips[Level]++;
             }
+        }
+
+        private const ulong SchedulerRescanInstructions = 1_000_000;
+        private const uint FullWakeupScanSliceLimit = 1024;
+        private const long FullWakeupScanIntervalMs = 1;
+
+        private void NoteSliceEnd(uint Work, out bool TimedWaitScanDue)
+        {
+            _schedulerSlices++;
+            _schedulerTotal += Work;
+            SlicesSinceFullWakeupScan++;
+            if (Work > 1 && (_schedulerPendingInstructions += Work) >= SchedulerRescanInstructions)
+            {
+                _schedulerPendingInstructions = 0;
+                TimedWaitScanDue = true;
+                return;
+            }
+
+            // A guest whose threads all block early never accumulates instructions, so the fallback sweep is
+            // bounded by wall time. The slice count is a second bound that does not depend on the clock.
+            long NowTick = EmulatedTickCount64;
+            TimedWaitScanDue = SlicesSinceFullWakeupScan >= FullWakeupScanSliceLimit
+                || (NowTick - LastFullWakeupScanTick >= FullWakeupScanIntervalMs && NowTick >= EarliestWaitDeadline);
         }
 
         private bool HasLiveMlfqThread()
@@ -4173,6 +4255,7 @@ namespace Brovan.Core.Emulation
                 EnqueueMlfqThread(t, ReadyQueues, InQueue, Levels, SchedulerTick);
             }
 
+            PublishQueuedLevel();
             if (Debug)
                 TriggerDebugMessage($"scheduler: rebuilt queues live={ThreadOrder.Count} queued={InQueue.Count} tick={SchedulerTick}");
         }
@@ -4317,6 +4400,7 @@ namespace Brovan.Core.Emulation
             SchedulerWorker[] Workers = new SchedulerWorker[WorkerCount];
             Workers[0] = _mainWorker;
             _mainWorker.Quiescence |= 1;
+            GuestThreads?.Begin(on: !_dispatchObserved, WorkerCount);
             for (int i = 1; i < WorkerCount; i++)
                 Workers[i] = new SchedulerWorker(this, i);
             Volatile.Write(ref _runWorkers, Workers);
@@ -4347,6 +4431,7 @@ namespace Brovan.Core.Emulation
                 for (int i = 0; i < Helpers.Length; i++)
                     Helpers[i]?.Join();
 
+                GuestThreads?.End();
                 _passWithoutBig = false;
                 _emulator.CompleteDeferredFrees(true);
                 foreach (SchedulerWorker Joined in Workers)
@@ -4401,9 +4486,6 @@ namespace Brovan.Core.Emulation
 
         private bool RunSchedulerLoop(Queue<int>[] ReadyQueues, HashSet<int> InQueue, int Levels, ulong MaxTotalInstructions, uint MaxSlices, long AgingThresholdSlices, long AgingThresholdBudget, int KnownThreadOrderCount)
         {
-            const ulong SchedulerRescanInstructions = 1_000_000;
-            const long FullWakeupScanIntervalMs = 1;
-            const uint FullWakeupScanSliceLimit = 1024;
             SchedulerWorker Self = Worker;
             Self.WakeupScanRequired = true;
 
@@ -4541,7 +4623,7 @@ namespace Brovan.Core.Emulation
                             // session requests until its creator resumes or ends it. A slice on another worker can still make
                             // threads runnable, and a thread made ready since the dispatch runs on the next pass. A wait
                             // check that a scan deferred to its worker can also make one ready.
-                            if (InQueue.Count != 0)
+                            if (InQueue.Count != 0 || GuestThreads is { HasReady: true })
                                 WaitMs = 0;
                             else if (DispatchedThreads != 0 || DeferredWaitChecks != 0)
                                 WaitMs = SweepIntervalMs;
@@ -4638,15 +4720,22 @@ namespace Brovan.Core.Emulation
                 bool SliceRequestedRefresh = false;
 
                 SchedulerRefreshRequested = false;
-                long SliceStart = _wallClock.ElapsedTicks;
+                Self.SliceStart = _wallClock.ElapsedTicks;
+                Self.ThreadChanged = false;
                 NoteHold(HoldSite.Dispatch, Mark);
                 Mark = HoldMark();
                 try
                 {
                     Guest.ExecuteThreadSlice(this, ImmaBeEmulatedOOO, QuantumInstructions, out State);
                 }
+                catch (Exception ex) when (Self.DispatchedThread == null)
+                {
+                    Utils.LogError($"[Scheduler] Worker {Self.Index} failed between two threads with an unhandled {ex.GetType().Name}: {ex.Message}");
+                    SchedulerRefreshRequested = true;
+                }
                 catch (Exception ex)
                 {
+                    ImmaBeEmulatedOOO = Self.DispatchedThread;
                     if (Debug)
                         TriggerDebugMessage($"scheduler: slice exception tid={ImmaBeEmulatedOOO.ThreadId} {ex.GetType().Name}: {ex.Message}");
 
@@ -4668,13 +4757,31 @@ namespace Brovan.Core.Emulation
 
                 NoteHold(HoldSite.Slice, Mark);
                 Mark = HoldMark();
-                long SliceTicks = _wallClock.ElapsedTicks - SliceStart;
+                Self.StartedFromSaveArea = false;
+                if (Self.ThreadChanged)
+                {
+                    if (Self.DispatchedThread == null)
+                    {
+                        CurrentContextSaved = true;
+                        bool EmptySliceScanDue;
+                        using (SchedulerLock.EnterScope())
+                            NoteSliceEnd(1, out EmptySliceScanDue);
+                        Self.WakeupScanRequired = EmptySliceScanDue || SliceRequestedRefresh;
+                        Guest.RefreshGuestClock(this);
+                        continue;
+                    }
+
+                    ImmaBeEmulatedOOO = Self.DispatchedThread;
+                }
+
+                long SliceTicks = _wallClock.ElapsedTicks - Self.SliceStart;
                 ImmaBeEmulatedOOO.RunTicks += SliceTicks;
                 if (SmpEnabled && _emulator.SupportsThreadResidency)
                     SaveContext(ImmaBeEmulatedOOO, true);
                 else
                     SaveContext(ImmaBeEmulatedOOO);
                 CurrentContextSaved = true;
+                GuestThreads?.Detach(ImmaBeEmulatedOOO);
 
                 // One section hands the thread back, so no other worker sees it released before its state after the
                 // slice. A thread that ended keeps its claim until its termination is done.
@@ -4706,30 +4813,7 @@ namespace Brovan.Core.Emulation
                         }
 
                         ImmaBeEmulatedOOO.InstructionsExecuted += SchedulerSliceWork;
-                        _schedulerTotal += SchedulerSliceWork;
-
-                        if (SchedulerSliceWork > 1)
-                        {
-                            _schedulerPendingInstructions += SchedulerSliceWork;
-                            if (_schedulerPendingInstructions >= SchedulerRescanInstructions)
-                            {
-                                _schedulerPendingInstructions = 0;
-                                TimedWaitRescanDue = true;
-                            }
-                        }
-
-                        // A guest whose threads all block early never accumulates instructions, so the fallback sweep is
-                        // bounded by wall time. The slice count is a second bound that does not depend on the clock.
-                        SlicesSinceFullWakeupScan++;
-                        if (!TimedWaitRescanDue)
-                        {
-                            long NowTick = EmulatedTickCount64;
-                            if (SlicesSinceFullWakeupScan >= FullWakeupScanSliceLimit
-                                || (NowTick - LastFullWakeupScanTick >= FullWakeupScanIntervalMs && NowTick >= EarliestWaitDeadline))
-                                TimedWaitRescanDue = true;
-                        }
-
-                        _schedulerSlices++;
+                        NoteSliceEnd(SchedulerSliceWork, out TimedWaitRescanDue);
                         ImmaBeEmulatedOOO.LastRunTick = SchedulerTick;
                         NoteRun(ImmaBeEmulatedOOO, SliceTicks);
 
@@ -4748,7 +4832,7 @@ namespace Brovan.Core.Emulation
                         }
 
                         if (ImmaBeEmulatedOOO.State == EmulatedThreadState.Waiting)
-                            ImmaBeEmulatedOOO.DynamicBoost = ClampInt(ImmaBeEmulatedOOO.DynamicBoost + 2, -16, 16);
+                            ImmaBeEmulatedOOO.DynamicBoost = ClampInt(ImmaBeEmulatedOOO.DynamicBoost + WaitBoost, -16, 16);
                         else if (ImmaBeEmulatedOOO.State == EmulatedThreadState.Exception)
                             ImmaBeEmulatedOOO.DynamicBoost = ClampInt(ImmaBeEmulatedOOO.DynamicBoost - 1, -16, 16);
                         else if (ImmaBeEmulatedOOO.State != EmulatedThreadState.Terminated)
@@ -5395,6 +5479,7 @@ namespace Brovan.Core.Emulation
                     // A worker that never stopped may still run a slice, so the backend stays.
                     if (WorkersStopped)
                     {
+                        DropGuestThreads();
                         Guest?.Shutdown(this);
                         _emulator.PersistCodeCache();
                         if (HostReadersDone == null || HostReadersDone.IsCompleted)

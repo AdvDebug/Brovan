@@ -510,6 +510,37 @@ namespace Brovan.Core.Emulation.Guests
             }
         }
 
+        public bool TryGetSegmentBase(EmulatedThread Thread, out ulong Base)
+        {
+            WindowsThreadState State = WinEmulatedThread.TryGetState(Thread);
+            Base = State?.Teb ?? 0;
+            return Base != 0 && !State!.LoaderThunkPending;
+        }
+
+        public bool NeedsLiveRegisters(EmulatedThread Thread) => HasWorkBeforeRun(WinEmulatedThread.GetState(Thread));
+
+        // Ring 0 finds the thread only while its word holds the alert.
+        public unsafe void OnPlaceOpened(BinaryEmulator Instance, EmulatedThread Thread)
+        {
+            WinEmulatedThread.GetState(Thread).KeepAlertIn(Thread.GuestWord);
+            WinHelper.KernelAlerts?.NotePlace(Thread, Thread.Place);
+        }
+
+        public unsafe void OnPlaceClosing(BinaryEmulator Instance, EmulatedThread Thread)
+        {
+            WinHelper.KernelAlerts?.NotePlace(Thread, 0);
+            WinEmulatedThread.GetState(Thread).KeepAlertIn(null);
+        }
+
+        public void OnParkedThreadTaken(BinaryEmulator Instance, EmulatedThread Thread, GuestWaitClient Client, ulong Argument)
+        {
+            if (Client == GuestWaitClient.Alerts)
+                WinHelper.KernelAlerts.TakeParked(Thread, Argument);
+        }
+
+        private static bool HasWorkBeforeRun(WindowsThreadState State) => State.LoaderThunkPending || State.DispatchException
+            || (State.PendingUserApcs != null && State.PendingUserApcs.Count != 0);
+
         public bool HasPendingGuestWork(BinaryEmulator Instance, EmulatedThread Thread)
         {
             Instance.SchedulerLock.AssertHeld(nameof(HasPendingGuestWork));
@@ -938,9 +969,7 @@ namespace Brovan.Core.Emulation.Guests
             WindowsThreadState ThreadState = WinEmulatedThread.GetState(Thread);
             // An APC queued after this check runs at the start of the next slice.
             bool DispatchException = false;
-            bool PreWork = ThreadState.LoaderThunkPending || ThreadState.DispatchException
-                || (ThreadState.PendingUserApcs != null && ThreadState.PendingUserApcs.Count != 0);
-            if (PreWork)
+            if (!Instance.StartedFromSaveArea && HasWorkBeforeRun(ThreadState))
             {
                 using RankedLock.Scope KernelScope = Instance.EnterKernelLockScope();
                 if (ThreadState.LoaderThunkPending)
@@ -967,11 +996,20 @@ namespace Brovan.Core.Emulation.Guests
             {
                 ThreadState.ReleaseHeldContext();
                 State = Instance._emulator.Emulate(Instance.ReadRegister(Instance.IPRegister), 0, 0, QuantumInstructions);
+                Thread = Instance.CurrentThread;
             }
             else
             {
                 ThreadState.ReleaseHeldContext();
                 State = Instance._emulator.Emulate(Thread.Context.RIP, 0, 0, QuantumInstructions);
+                Thread = Instance.CurrentThread;
+                if (Thread == null)
+                {
+                    State = true;
+                    return true;
+                }
+
+                ThreadState = WinEmulatedThread.GetState(Thread);
                 if (!State && Instance._emulator.GetLastError() == BackendError.Exception)
                 {
                     ulong EFlags = Instance.ReadRegister(Registers.UC_X86_REG_EFLAGS);
@@ -987,7 +1025,7 @@ namespace Brovan.Core.Emulation.Guests
                     State = true;
             }
 
-            if (Thread.State == EmulatedThreadState.Waiting && WinHelper != null && WinHelper.HasPendingConnectReplies)
+            if (Thread?.State == EmulatedThreadState.Waiting && WinHelper != null && WinHelper.HasPendingConnectReplies)
             {
                 using RankedLock.Scope KernelScope = Instance.EnterKernelLockScope();
                 if (WinHelper.PendingConnectReplies.Count != 0)
@@ -2859,6 +2897,8 @@ namespace Brovan.Core.Emulation.Guests
             WinHelper.KernelFileReads = KernelFileReads.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileInformation = KernelFileInformation.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileVolumeInformation = KernelFileVolumeInformation.TryCreate(Instance, this, WinHelper.KernelFiles);
+            Instance.CreateGuestThreads();
+            WinHelper.KernelAlerts = KernelAlerts.TryCreate(Instance, this);
             JoinGuestSession(Instance, MainModule);
 
             if (IsPeImage)

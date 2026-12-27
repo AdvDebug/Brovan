@@ -199,6 +199,26 @@ namespace Brovan.Core.Emulation
         void RefreshGuestClock(BinaryEmulator Instance) { }
 
         bool IsHandleSignaled(BinaryEmulator Instance, ulong Handle) => false;
+
+        // False while the thread cannot park in guest ring 0.
+        bool TryGetSegmentBase(EmulatedThread Thread, out ulong Base)
+        {
+            Base = 0;
+            return false;
+        }
+
+        // An APC, an exception or a loader thunk changes the registers before the first instruction of a slice.
+        bool NeedsLiveRegisters(EmulatedThread Thread) => true;
+
+        // Both under SchedulerLock, while the thread has its place and its word.
+        void OnPlaceOpened(BinaryEmulator Instance, EmulatedThread Thread) { }
+
+        void OnPlaceClosing(BinaryEmulator Instance, EmulatedThread Thread) { }
+
+        // Under SchedulerLock. The thread gets the wait that its system call would have started in the host.
+        void OnParkedThreadTaken(BinaryEmulator Instance, EmulatedThread Thread, GuestWaitClient Client, ulong Argument) { }
+
+        // The run can end with another thread than Thread, or with none. CurrentThread says which.
         bool ExecuteThreadSlice(BinaryEmulator Instance, EmulatedThread Thread, uint QuantumInstructions, out bool State);
         void OnThreadWaitSatisfied(BinaryEmulator Instance, EmulatedThread Thread);
     }
