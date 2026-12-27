@@ -27,7 +27,7 @@ namespace Brovan.Core.Emulation
         public bool SingleStepRequested;
         // Retry the store alone if it can change its own translated block.
         public bool SmcStepPending;
-        public ulong SmcRetryAddress = ulong.MaxValue;
+        public int SmcRetries;
     }
 
     // Core's hooks run after FEX exits, as on WHP and KVM.
@@ -1289,7 +1289,7 @@ namespace Brovan.Core.Emulation
                     if (!ran)
                         return Fail(BackendError.InternalError);
                     if (exit.Kind != FexNative.ExitAccess)
-                        processor.SmcRetryAddress = ulong.MaxValue;
+                        processor.SmcRetries = 0;
                     if (stepped && exit.Kind == FexNative.ExitException && exit.Vector == 1)
                     {
                         SmcStats.Step();
@@ -1453,7 +1453,10 @@ namespace Brovan.Core.Emulation
             return Fail(write ? BackendError.MemoryWriteProtected : BackendError.MemoryReadProtected);
         }
 
-        // Retry once at the same address if another processor cleared the code mark first.
+        private const int SmcRetryLimit = 1 << 16;
+
+        // SmcAlready says that the guest may write the page and that no code mark is on it any more, so the store runs again.
+        // Another processor can mark the page and clear it again between any two tries.
         private bool SmcWrite(FexProcessor processor, in FexNative.Exit exit)
         {
             int code;
@@ -1465,12 +1468,25 @@ namespace Brovan.Core.Emulation
                 WindowClosed();
                 return false;
             }
-            bool retry = code == FexNative.SmcCleared || (code == FexNative.SmcAlready && processor.SmcRetryAddress != exit.Address);
-            if (code == FexNative.SmcAlready && !retry)
-                SmcStats.Repeat();
-            processor.SmcRetryAddress = code == FexNative.SmcAlready && retry ? exit.Address : ulong.MaxValue;
-            if (!retry)
+            if (code == FexNative.SmcNone)
+            {
+                processor.SmcRetries = 0;
                 return false;
+            }
+
+            if (code == FexNative.SmcAlready)
+            {
+                if (++processor.SmcRetries > SmcRetryLimit)
+                {
+                    SmcStats.Repeat();
+                    Utils.LogError($"[FEX] A store to 0x{exit.Address:X} keeps faulting although the page is writable.");
+                    return false;
+                }
+            }
+            else
+            {
+                processor.SmcRetries = 0;
+            }
 
             SmcStats.Cleared(code == FexNative.SmcCleared);
             if ((exit.Flags & FexNative.ExitMayHitBlock) != 0)
