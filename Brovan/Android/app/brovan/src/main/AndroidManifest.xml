@@ -235,6 +235,11 @@
 
         <!-- One per pool slot, in the slot's process, so a spawned guest can run with nothing on screen. -->
         <service
+            android:name=".GuestService0"
+            android:process=":guest"
+            android:exported="false" />
+
+        <service
             android:name=".GuestService1"
             android:process=":guest1"
             android:exported="false" />

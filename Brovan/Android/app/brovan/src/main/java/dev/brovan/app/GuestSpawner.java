@@ -27,7 +27,7 @@ final class GuestSpawner {
 
     /** Each must match the android:process of its activity and service in the manifest. */
     private static final Slot[] SLOTS = {
-            new Slot(PlayerActivity.class, null),
+            new Slot(PlayerActivity.class, GuestService0.class),
             new Slot(GuestActivity1.class, GuestService1.class),
             new Slot(GuestActivity2.class, GuestService2.class),
             new Slot(GuestActivity3.class, GuestService3.class),
@@ -297,13 +297,8 @@ final class GuestSpawner {
 
         void start() {
             Map<String, Integer> processes = runningProcesses(context);
-            boolean[] shown = new boolean[SLOTS.length];
-            for (Guest guest : running(context, processes)) {
-                shown[guest.slot] = true;
-            }
-
-            for (int index = 1; index < SLOTS.length; index++) {
-                if (!shown[index] && processes.containsKey(processName(context, index))) {
+            for (int index = 0; index < SLOTS.length; index++) {
+                if (processes.containsKey(processName(context, index))) {
                     wake(index);
                 }
 
@@ -312,7 +307,7 @@ final class GuestSpawner {
         }
 
         void stop() {
-            for (int index = 1; index < SLOTS.length; index++) {
+            for (int index = 0; index < SLOTS.length; index++) {
                 unbind(index);
             }
         }
@@ -326,7 +321,7 @@ final class GuestSpawner {
             }
         }
 
-        // The binding keeps a hidden guest from being frozen. Flags 0, so it never starts one.
+        // The binding keeps a guest without a visible screen from being frozen. Flags 0, so it never starts one.
         private void bind(int slot) {
             if (connections[slot] != null) {
                 return;

@@ -13,13 +13,28 @@ public class GuestService extends Service {
     static final String ACTION_WAKE = "dev.brovan.app.action.WAKE_GUEST";
 
     private static final String TAG = "Brovan";
+    private static final long START_WAIT_MS = 5000;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private boolean started;
+
+    // Android can create a bound service again after its guest ended, and then no start follows.
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        ui.postDelayed(() -> {
+            if (!started && GuestRun.current() == null) {
+                stopSelf();
+                android.os.Process.killProcess(android.os.Process.myPid());
+            }
+        }, START_WAIT_MS);
+    }
 
     // Android redelivers a start whose process died inside this call, and that guest's spawn token is spent.
     // The work is posted, so the call returns before native code runs.
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        started = true;
         if (intent == null || (flags & START_FLAG_RETRY) != 0) {
             Log.e(TAG, "[spawn] " + getClass().getSimpleName() + " was restarted after its guest ended");
             end(startId);
@@ -31,7 +46,7 @@ public class GuestService extends Service {
             ui.post(() -> {
                 GuestRun run = GuestRun.current();
                 if (run != null) {
-                    run.keep(this, startId);
+                    run.woken();
                 } else {
                     end(startId);
                 }
@@ -47,7 +62,7 @@ public class GuestService extends Service {
                 return;
             }
 
-            GuestRun.create(this, intent, slot).startHidden(this, startId);
+            GuestRun.create(this, intent, slot).startHidden();
         });
         return START_NOT_STICKY;
     }

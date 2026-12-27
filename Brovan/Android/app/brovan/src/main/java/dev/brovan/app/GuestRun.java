@@ -32,8 +32,6 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
     private final int slot;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
-    private GuestService service;
-    private int serviceStartId;
     private boolean started;
     private boolean shown;
     private boolean attached;
@@ -181,9 +179,7 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
         return startStatus;
     }
 
-    void startHidden(GuestService owner, int startId) {
-        keep(owner, startId);
-
+    void startHidden() {
         // The debugger prompt needs the screen, and without a host window per guest window Brovan cannot tell a
         // hidden window from a shown one.
         if (init() != BrovanNative.STATUS_OK
@@ -203,27 +199,15 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
         }
     }
 
-    void keep(GuestService owner, int startId) {
-        if (attached) {
-            owner.stopSelf(startId);
-            return;
-        }
-
-        service = owner;
-        serviceStartId = startId;
-
-        // Android drops an activity start without an error while no Brovan screen is visible, so each wake tries again.
-        if (shown) {
+    // Android drops an activity start without an error while no Brovan screen is visible, so each wake tries again.
+    void woken() {
+        if (shown && !attached) {
             show();
         }
     }
 
     void attach() {
         attached = true;
-        if (service != null) {
-            service.stopSelf(serviceStartId);
-            service = null;
-        }
     }
 
     private void show() {
