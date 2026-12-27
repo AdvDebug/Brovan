@@ -115,6 +115,7 @@ public class PlayerActivity extends AppCompatActivity
     private static final float MENU_LIMIT = 0.92f;
     private static final int MENU_MIN_DP = 320;
     private static final int MENU_MAX_DP = 520;
+    private static final int TOUCHED_PLACE_DP = 32;
 
     private final ArrayDeque<CharSequence> lines = new ArrayDeque<>();
     private final ArrayDeque<CharSequence> pending = new ArrayDeque<>();
@@ -257,6 +258,8 @@ public class PlayerActivity extends AppCompatActivity
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         applySustainedPerformance();
 
+        // The menu and the keyboard bring the system bars back for a while, and that must not resize the guest window.
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         setContentView(R.layout.activity_player);
 
         Theming.apply(this, Palette.defaults(), palette);
@@ -281,6 +284,10 @@ public class PlayerActivity extends AppCompatActivity
         surfaceSoftInputMode = getWindow().getAttributes().softInputMode;
 
         getWindow().getDecorView().getViewTreeObserver().addOnGlobalLayoutListener(this::fitTerminalAboveKeyboard);
+        ViewCompat.setOnApplyWindowInsetsListener(surface, (view, insets) -> {
+            keepTouchedPlaceVisible(insets);
+            return insets;
+        });
         controls = findViewById(R.id.controls);
         debugger = findViewById(R.id.debugger);
         debugger.setListener(this);
@@ -928,6 +935,21 @@ public class PlayerActivity extends AppCompatActivity
         if (terminalPanel.getPaddingBottom() != covered) {
             terminalPanel.setPadding(0, 0, 0, covered);
         }
+    }
+
+    private void keepTouchedPlaceVisible(WindowInsetsCompat insets) {
+        int keyboard = consoleShown || !insets.isVisible(WindowInsetsCompat.Type.ime())
+                ? 0 : insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+        float shift = 0;
+        if (keyboard > 0) {
+            View place = (View) surface.getParent();
+            place.getLocationInWindow(panelOrigin);
+            int visible = getWindow().getDecorView().getHeight() - keyboard - panelOrigin[1];
+            float below = TOUCHED_PLACE_DP * getResources().getDisplayMetrics().density;
+            shift = Math.min(0, visible - below - surface.touchedY());
+        }
+
+        surface.setTranslationY(shift);
     }
 
     private void focusShownView() {

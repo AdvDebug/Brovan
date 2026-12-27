@@ -151,6 +151,10 @@ public class BrovanSurfaceView extends SurfaceView implements SurfaceHolder.Call
         return autoDpi(width, height, getResources().getDisplayMetrics().densityDpi);
     }
 
+    public float touchedY() {
+        return lastY;
+    }
+
     public int reportedDpi() {
         return reportedDpi;
     }
