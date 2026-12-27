@@ -23,7 +23,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Status;
 
             using BinaryEmulator.ThreadClaim Claim = Instance.WaitUntilParked(Thread);
-            if (!Claim.Parked)
+
+            // NT cannot queue the APC that reads or writes the context to a thread that has ended.
+            if (!Claim.Parked || Thread.State == EmulatedThreadState.Terminated)
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
 
             WindowsThreadContext64.WriteContext(Instance, Thread, ContextPtr, Flags, ContextSource.SyscallReturn);
