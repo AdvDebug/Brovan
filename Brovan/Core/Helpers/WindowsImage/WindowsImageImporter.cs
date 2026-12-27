@@ -35,7 +35,7 @@ namespace Brovan.Core.Helpers.WindowsImage
         // what an import writes raises CurrentLayout, and imports from OldestServedLayout on still load.
         private const string LayoutFileName = "layout";
         private const string OwnedListFileName = "owned";
-        private const int CurrentLayout = 4;
+        private const int CurrentLayout = 5;
         private const int OldestServedLayout = 1;
 
         private const string RegistryStagingDirectory = RegistryDirectory + ".staging";
@@ -58,6 +58,7 @@ namespace Brovan.Core.Helpers.WindowsImage
             new ImportRule(SysWow64Path, Subdirectories.Language, static Name => HasExtension(Name, ".mui")),
             new ImportRule("Windows/Globalization/Sorting", Subdirectories.None, static Name => HasExtension(Name, ".nls")),
             new ImportRule("Windows/SystemResources", Subdirectories.None, static Name => HasExtension(Name, ".mun")),
+            new ImportRule("Windows/Fonts", Subdirectories.None, IsFont),
             new ImportRule("Windows/WinSxS", Subdirectories.Assembly, static Name => true),
             new ImportRule("Windows/WinSxS/Manifests", Subdirectories.None, IsAssemblyManifest),
             new ImportRule(WindowsPath, Subdirectories.None, static Name => string.Equals(Name, "WindowsShell.Manifest", StringComparison.OrdinalIgnoreCase)),
@@ -834,8 +835,15 @@ namespace Brovan.Core.Helpers.WindowsImage
         private static bool HasExtension(string Name, string Extension)
             => Name.EndsWith(Extension, StringComparison.OrdinalIgnoreCase);
 
-        private static bool IsSystemFile(string Name)
-            => HasExtension(Name, ".dll") || HasExtension(Name, ".nls") || HasExtension(Name, ".exe") || HasExtension(Name, ".com");
+        // Programs import winspool.drv and bthprops.cpl by name, and COM, ACM and DirectShow load the others.
+        private static readonly string[] SystemFileExtensions =
+        {
+            ".dll", ".nls", ".exe", ".com", ".drv", ".cpl", ".ocx", ".acm", ".ax", ".ime", ".tsp", ".tlb",
+        };
+
+        private static bool IsFont(string Name) => HasExtension(Name, ".ttf") || HasExtension(Name, ".ttc") || HasExtension(Name, ".otf") || HasExtension(Name, ".fon");
+
+        private static bool IsSystemFile(string Name) => Array.Exists(SystemFileExtensions, Extension => HasExtension(Name, Extension));
 
         // A culture tag such as en-US, sr-Latn-RS or qps-ploc.
         private static bool IsLanguageDirectory(string Name)
