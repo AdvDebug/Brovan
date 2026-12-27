@@ -1142,6 +1142,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Status;
         }
 
+        internal bool TryGetOtherOwner(in MemberIncarnation Caller, int Id, uint Generation, out MemberIncarnation Owner)
+        {
+            Record? Found = Get(Id, Generation);
+            Owner = Found?.Owner.Member ?? default;
+            return Found is { Kind: SharedObjectKind.Mutex, Recursion: > 0 } && Owner != Caller;
+        }
+
         internal NTSTATUS Query(in SharedOwner Caller, int Id, uint Generation, out SharedMutexState State)
         {
             State = default;

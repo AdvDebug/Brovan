@@ -395,6 +395,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // NT abandons the mutexes of a process before it signals the process, so a caller that saw the end must find them abandoned.
+        private static void SweepEndedOwner(SharedObjectTable Table, in MemberIncarnation Caller, int Id, uint Generation)
+        {
+            if (!Table.TryGetOtherOwner(Caller, Id, Generation, out MemberIncarnation Owner))
+                return;
+
+            // An end rings every member, and they all take the lock for a moment then, so one attempt is not enough.
+            using SessionLock Lock = GuestSession.Acquire(OwnerLookMilliseconds);
+            if (Lock.Held && GuestSession.HasEndedLocked(Owner))
+                Table.Sweep(Owner);
+        }
+
+        private const int OwnerLookMilliseconds = 5;
+
         internal static bool SweepDue => SweepDelayMs == HostWorkDelay.Due;
 
         private static int SweepDelayMs => IsHome ? HostWorkDelay.Until(Volatile.Read(ref _nextSweep), HostWorkDelay.FineClock) : HostWorkDelay.Quiet;
@@ -533,6 +547,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case SessionOperation.ObjectRelease:
                 {
+                    SweepEndedOwner(Table, Sender, Id, Generation);
                     NTSTATUS Status = Table.Release(Caller, Id, Generation, out int Previous);
                     Result = (ulong)(long)Previous;
                     return Status;
@@ -559,6 +574,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case SessionOperation.ObjectQuery:
                 {
+                    SweepEndedOwner(Table, Sender, Id, Generation);
                     NTSTATUS Status = Table.Query(Caller, Id, Generation, out SharedMutexState State);
                     if (Status != NTSTATUS.STATUS_SUCCESS)
                         return Status;
@@ -579,6 +595,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 {
                     if (!TryReadObjects(Body, out bool All, out ulong Sequence, out long Deadline, out SharedElement[] Objects))
                         return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+                    foreach (ref readonly SharedElement Object in Objects.AsSpan())
+                    {
+                        if (Object.Kind == SharedObjectKind.Mutex)
+                            SweepEndedOwner(Table, Sender, Object.Id, Object.Generation);
+                    }
 
                     if (Operation == SessionOperation.ObjectTryWait)
                         return Table.TryWait(Caller, ThreadSequence, Objects, All);

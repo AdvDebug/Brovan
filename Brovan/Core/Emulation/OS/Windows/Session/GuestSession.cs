@@ -1022,6 +1022,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             return MemberEnd.Exited;
         }
 
+        // A host that was killed leaves its slot live until somebody fences it.
+        internal static bool HasEndedLocked(in MemberIncarnation Member)
+            => ReadEndLocked(Member, -1, out _) is MemberEnd.Exited or MemberEnd.Ended || !HasMailboxLocked(Member) || !MayHolderBeAlive(Member.Holder);
+
         // The caller holds the session lock, and _table changes only under it.
         internal static bool HasIncarnationLocked(in MemberIncarnation Member, bool LiveOnly)
         {
@@ -1402,7 +1406,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Never waits, so a caller under KernelLock can use it.
         internal static SessionLock TryAcquire() => Acquire(0);
 
-        private static SessionLock Acquire(int TimeoutMilliseconds)
+        internal static SessionLock Acquire(int TimeoutMilliseconds)
         {
             CrossProcessLock Lock = Volatile.Read(ref _lock);
             if (Lock == null || !Lock.Enter(TimeoutMilliseconds).IsAcquired())
