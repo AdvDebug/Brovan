@@ -10,6 +10,9 @@ namespace Brovan.Core.Emulation
         public const ulong Avx = 1UL << 2;
         public const ulong Components = X87 | Sse | Avx;
 
+        public const int ControlOffset = 0;
+        public const int StatusOffset = 2;
+        public const int MxcsrOffset = 24;
         public const int XmmOffset = 160;
         public const int HeaderOffset = 512;
         public const int YmmHighOffset = 576;
@@ -19,7 +22,6 @@ namespace Brovan.Core.Emulation
         public const int X87Values = X87Registers * 2;
 
         private const int X87Registers = 8;
-        private const int StatusOffset = 2;
         private const int TagOffset = 4;
         private const int X87Offset = 32;
         private const int X87Stride = 16;

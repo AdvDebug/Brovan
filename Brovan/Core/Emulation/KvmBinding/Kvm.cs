@@ -4464,34 +4464,40 @@ namespace Brovan.Core.Emulation
             return transferred;
         }
 
+        // KVM_SET_FPU takes no MXCSR.
         private unsafe bool TransferFpControl(ReadOnlySpan<int> registers, Span<ulong> values, bool Write)
         {
-            LinuxKvmFpu Fpu = default;
+            if (!_supportsXsave)
+                return false;
 
-            lock (CurrentVp.RegisterLock)
+            VirtualProcessor vp = CurrentVp;
+            lock (vp.RegisterLock)
             {
-                if (KvmNative.ioctl(CurrentVp.Fd, KvmConstants.KvmIoGetFpu, (IntPtr)(&Fpu)) < 0)
-                    return false;
-
-                for (int i = 0; i < registers.Length; i++)
+                fixed (byte* image = vp.XsaveImage ??= new byte[_xsaveSize])
                 {
-                    switch ((Registers)registers[i])
-                    {
-                        case Registers.UC_X86_REG_FPCW:
-                            if (Write) Fpu.Fcw = (ushort)values[i]; else values[i] = Fpu.Fcw;
-                            break;
-                        case Registers.UC_X86_REG_FPSW:
-                            if (Write) Fpu.Fsw = (ushort)values[i]; else values[i] = Fpu.Fsw;
-                            break;
-                        case Registers.UC_X86_REG_MXCSR:
-                            if (Write) Fpu.Mxcsr = (uint)values[i]; else values[i] = Fpu.Mxcsr;
-                            break;
-                        default:
-                            return false;
-                    }
-                }
+                    if (!ReadXsaveImage(vp, image))
+                        return false;
 
-                return !Write || KvmNative.ioctl(CurrentVp.Fd, KvmConstants.KvmIoSetFpu, (IntPtr)(&Fpu)) >= 0;
+                    for (int i = 0; i < registers.Length; i++)
+                    {
+                        int offset = (Registers)registers[i] switch
+                        {
+                            Registers.UC_X86_REG_FPCW => XsaveImage.ControlOffset,
+                            Registers.UC_X86_REG_FPSW => XsaveImage.StatusOffset,
+                            _ => XsaveImage.MxcsrOffset,
+                        };
+                        if (offset == XsaveImage.MxcsrOffset)
+                        {
+                            if (Write) *(uint*)(image + offset) = (uint)values[i]; else values[i] = *(uint*)(image + offset);
+                        }
+                        else
+                        {
+                            if (Write) *(ushort*)(image + offset) = (ushort)values[i]; else values[i] = *(ushort*)(image + offset);
+                        }
+                    }
+
+                    return !Write || WriteXsaveImage(vp, image, XsaveImage.X87 | XsaveImage.Sse);
+                }
             }
         }
 
