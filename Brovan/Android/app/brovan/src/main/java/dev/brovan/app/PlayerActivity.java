@@ -102,6 +102,7 @@ public class PlayerActivity extends AppCompatActivity
     private static final long FLUSH_DELAY_MS = 80;
     private static final long CLOSE_GRACE_MS = 5_000;
     private static final long STOP_TIMEOUT_MS = 10_000;
+    private static final long HAND_OVER_WAIT_MS = 1500;
 
     private static final int VK_ESCAPE = 0x1B;
     private static final int ESCAPE_SCAN_CODE = 1;
@@ -981,7 +982,7 @@ public class PlayerActivity extends AppCompatActivity
     @Override
     public void finish() {
         if (!isFinishing() && getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) {
-            GuestSpawner.showNext(this);
+            GuestSpawner.showNext(this, !quitting);
         }
 
         super.finish();
@@ -1163,7 +1164,13 @@ public class PlayerActivity extends AppCompatActivity
         setStatus(getString(reason == 0 ? R.string.player_status_finished : R.string.player_status_stopped));
         runOnUiThread(() -> {
             if (quitting || (!developerMode && !consoleShown)) {
-                finish();
+                // A helper that ends with its program gets the time to do so. Android lets no program without a screen
+                // start another one, so a program that the ended one left behind takes the screen over.
+                if (quitting || GuestSpawner.hiddenSlot(this) < 0) {
+                    finish();
+                } else {
+                    surface.postDelayed(this::finish, HAND_OVER_WAIT_MS);
+                }
                 return;
             }
 

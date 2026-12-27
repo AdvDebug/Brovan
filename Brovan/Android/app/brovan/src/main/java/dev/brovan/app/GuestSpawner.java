@@ -169,13 +169,35 @@ final class GuestSpawner {
         return false;
     }
 
-    static void showNext(Context context) {
+    static void showNext(Context context, boolean hiddenToo) {
         int self = Process.myPid();
         for (Guest guest : running(context)) {
             if (guest.pid != self && moveToFront(guest.task)) {
                 return;
             }
         }
+
+        int hidden = hiddenToo ? hiddenSlot(context) : -1;
+        if (hidden > 0) {
+            context.startActivity(new Intent(context, SLOTS[hidden].activity).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        }
+    }
+
+    static int hiddenSlot(Context context) {
+        Map<String, Integer> processes = runningProcesses(context);
+        boolean[] shown = new boolean[SLOTS.length];
+        for (Guest guest : running(context, processes)) {
+            shown[guest.slot] = true;
+        }
+
+        for (int index = 1; index < SLOTS.length; index++) {
+            Integer pid = processes.get(processName(context, index));
+            if (!shown[index] && pid != null && pid != Process.myPid()) {
+                return index;
+            }
+        }
+
+        return -1;
     }
 
     private static boolean moveToFront(ActivityManager.AppTask task) {
