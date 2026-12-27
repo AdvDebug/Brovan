@@ -12,6 +12,7 @@ import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -81,6 +82,7 @@ public class BrovanSurfaceView extends SurfaceView implements SurfaceHolder.Call
     private boolean secondFinger;
     private boolean moving;
     private boolean pressPending;
+    private final int touchSlop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
     private final Runnable pressLeft = this::pressLeft;
     private int pointerId = MotionEvent.INVALID_POINTER_ID;
     private int pairId = MotionEvent.INVALID_POINTER_ID;
@@ -258,7 +260,7 @@ public class BrovanSurfaceView extends SurfaceView implements SurfaceHolder.Call
                 // The cursor stays where it is until the finger has travelled far enough to mean a move,
                 // so a tap clicks the spot the guest is already pointing at instead of jumping to the finger.
                 if (!moving) {
-                    if (travelled < TAP_SLOP) {
+                    if (pressed() ? Math.hypot(lastX - cursorX, lastY - cursorY) < touchSlop : travelled < TAP_SLOP) {
                         return true;
                     }
 
@@ -319,7 +321,6 @@ public class BrovanSurfaceView extends SurfaceView implements SurfaceHolder.Call
 
     private void pressLeft() {
         pressPending = false;
-        moving = true;
         buttons |= BrovanNative.MK_LBUTTON;
         inject(BrovanNative.POINTER_DOWN);
     }
@@ -441,8 +442,12 @@ public class BrovanSurfaceView extends SurfaceView implements SurfaceHolder.Call
         inject(BrovanNative.POINTER_MOVE);
     }
 
+    private boolean pressed() {
+        return (buttons & BrovanNative.MK_LBUTTON) != 0;
+    }
+
     private void releaseLeft() {
-        if ((buttons & BrovanNative.MK_LBUTTON) == 0) {
+        if (!pressed()) {
             return;
         }
 
