@@ -319,6 +319,12 @@ namespace Brovan.Core.Emulation
         internal RegionList<FreedRange> _freedmemory => AddressSpace.Freed;
         private readonly Queue<int>[] MlfqReadyQueues = new Queue<int>[32];
         private readonly HashSet<int> MlfqQueuedThreads = new();
+
+        // The members of MlfqQueuedThreads whose next run is expected to take LongRunTicks or more. An average would not do.
+        // Workers that wait for each other's locks make a few runs very long, and more workers would make them longer.
+        private readonly HashSet<int> LongQueuedThreads = new();
+        private static readonly long LongRunTicks = System.Diagnostics.Stopwatch.Frequency / 2_000;
+        private const int LongRunsNeeded = 6;
         private readonly uint[] MlfqQuanta = new uint[32];
         private readonly int[] MlfqLevelSkips = new int[32];
         private int MlfqLevels;
@@ -455,6 +461,10 @@ namespace Brovan.Core.Emulation
 
         private volatile bool SchedulerExiting;
         private int IdleWorkers;
+
+        // Idle workers that were pulsed and have not left their wait. One of them takes every kick made until then.
+        private int ComingWorkers;
+
         private int ParkWaiters;
         private int DispatchedThreads;
         private int DeferredWaitChecks;
@@ -547,9 +557,6 @@ namespace Brovan.Core.Emulation
         // The host kicks that a worker serves in a pass it still has to begin.
         private long HostKicksTaken;
 
-        // An idle worker was pulsed and has not left its wait. It takes every kick made until then.
-        private bool IdleWorkerComes;
-
         private static readonly bool KeepsIdleTick = Environment.GetEnvironmentVariable("BROVAN_NO_IDLE_SLEEP") == "1";
 
         private int IdleLimitMs => IdleGaps != null ? IdleGapCheck.SleepLimitMs : KeepsIdleTick ? HostWorkDelay.Tick : IdleSleepLimitMs;
@@ -584,7 +591,7 @@ namespace Brovan.Core.Emulation
             using (SchedulerLock.EnterScope())
             {
                 // A kick that came during the pass found nobody idle, so this worker makes one more pass for it.
-                if (WakeSignal.HostKicks != HostKicksTaken && !IdleWorkerComes)
+                if (WakeSignal.HostKicks != HostKicksTaken && ComingWorkers == 0)
                 {
                     HostKicksTaken = WakeSignal.HostKicks;
                 }
@@ -602,7 +609,7 @@ namespace Brovan.Core.Emulation
 
                     SchedulerLock.WaitLeavingOthers(_rankedLocks, IdleWaitBackstopMs);
                     IdleWorkers--;
-                    IdleWorkerComes = false;
+                    ComingWorkers = Math.Clamp(ComingWorkers - 1, 0, IdleWorkers);
                     HostKicksTaken = WakeSignal.HostKicks;
                 }
             }
@@ -869,7 +876,7 @@ namespace Brovan.Core.Emulation
 
         private void WakeIdleWorker()
         {
-            IdleWorkerComes = true;
+            ComingWorkers = Math.Min(ComingWorkers + 1, IdleWorkers);
             if (ParkWaiters != 0)
                 SchedulerLock.PulseAll();
             else
@@ -920,7 +927,7 @@ namespace Brovan.Core.Emulation
                 using (SchedulerLock.EnterScope())
                 {
                     WakeSignal.SweepKick.Reset();
-                    bool Kicked = WakeSignal.HostKicks != HostKicksTaken && !IdleWorkerComes;
+                    bool Kicked = WakeSignal.HostKicks != HostKicksTaken && ComingWorkers == 0;
                     bool Woken = IdleWorkers != 0 && (Kicked || (Pulse && (WasAllParked || KeepsIdleTick || IdlePassDue())));
                     if (Woken)
                     {
@@ -928,7 +935,7 @@ namespace Brovan.Core.Emulation
                         ParkedEpoch = WakeSignal.Current;
                     }
 
-                    AllParked = !IdleWorkerComes && IdleWorkers == SmpWorkerCount;
+                    AllParked = ComingWorkers == 0 && IdleWorkers == SmpWorkerCount;
                     Observed = ParkedEpoch;
                     SleepMs = ParkedSleepMs;
                 }
@@ -4005,8 +4012,16 @@ namespace Brovan.Core.Emulation
 
             ReadyQueues[Level].Enqueue(Tid);
 
-            if (IdleWorkers != 0 && (IdleWorkers == SmpWorkerCount
-                || (WokeThread && InQueue.Count == 1 && IdleWorkers == SmpWorkerCount - 1)))
+            if (t.TicksSinceWait >= LongRunTicks || System.Numerics.BitOperations.PopCount(t.LongRuns) >= LongRunsNeeded)
+                LongQueuedThreads.Add(Tid);
+
+            // Threads that hand over after a few microseconds run fastest on the workers that are awake. A longer run is
+            // worth the wake of a worker of its own.
+            int Wanted = LongQueuedThreads.Count;
+            if (IdleWorkers == SmpWorkerCount || (WokeThread && InQueue.Count == 1 && IdleWorkers == SmpWorkerCount - 1))
+                Wanted = Math.Max(Wanted, 1);
+            Wanted = Math.Min(Wanted, IdleWorkers);
+            while (ComingWorkers < Wanted)
                 WakeIdleWorker();
         }
 
@@ -4039,6 +4054,16 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
+        private static void NoteRun(EmulatedThread Thread, long Ticks)
+        {
+            Thread.TicksSinceWait += Ticks;
+            if (Thread.State != EmulatedThreadState.Waiting)
+                return;
+
+            Thread.LongRuns = (byte)(Thread.LongRuns << 1 | (Thread.TicksSinceWait >= LongRunTicks ? 1 : 0));
+            Thread.TicksSinceWait = 0;
+        }
+
         private bool TryDequeueMlfqThread(Queue<int>[] ReadyQueues, HashSet<int> InQueue, int Levels, out EmulatedThread Thread, out int SelectedLevel)
         {
             SchedulerLock.AssertHeld(nameof(TryDequeueMlfqThread));
@@ -4057,6 +4082,7 @@ namespace Brovan.Core.Emulation
                 {
                     int Tid = ReadyQueues[Level].Dequeue();
                     InQueue.Remove(Tid);
+                    LongQueuedThreads.Remove(Tid);
 
                     if (!Threads.TryGetValue((uint)Tid, out EmulatedThread Candidate))
                         continue;
@@ -4130,6 +4156,7 @@ namespace Brovan.Core.Emulation
                 ReadyQueues[i]?.Clear();
 
             InQueue.Clear();
+            LongQueuedThreads.Clear();
             if (ThreadOrderHasDead)
                 TrimDeadThreadsFromOrder();
             IndexNewThreads();
@@ -4217,6 +4244,7 @@ namespace Brovan.Core.Emulation
 
             HashSet<int> InQueue = MlfqQueuedThreads;
             InQueue.Clear();
+            LongQueuedThreads.Clear();
 
             long AgingThresholdBudget = AgingThresholdSlices <= 0 ? 0 : AgingThresholdSlices;
             int KnownThreadOrderCount = ThreadOrder.Count;
@@ -4248,7 +4276,7 @@ namespace Brovan.Core.Emulation
 
             SchedulerExiting = false;
             IdleWorkers = 0;
-            IdleWorkerComes = false;
+            ComingWorkers = 0;
             HostKicksTaken = WakeSignal.HostKicks;
             ParkWaiters = 0;
             DispatchedThreads = 0;
@@ -4640,7 +4668,8 @@ namespace Brovan.Core.Emulation
 
                 NoteHold(HoldSite.Slice, Mark);
                 Mark = HoldMark();
-                ImmaBeEmulatedOOO.RunTicks += _wallClock.ElapsedTicks - SliceStart;
+                long SliceTicks = _wallClock.ElapsedTicks - SliceStart;
+                ImmaBeEmulatedOOO.RunTicks += SliceTicks;
                 if (SmpEnabled && _emulator.SupportsThreadResidency)
                     SaveContext(ImmaBeEmulatedOOO, true);
                 else
@@ -4702,6 +4731,7 @@ namespace Brovan.Core.Emulation
 
                         _schedulerSlices++;
                         ImmaBeEmulatedOOO.LastRunTick = SchedulerTick;
+                        NoteRun(ImmaBeEmulatedOOO, SliceTicks);
 
                         if (ImmaBeEmulatedOOO.Context?.RIP == 0 && ImmaBeEmulatedOOO.State != EmulatedThreadState.Exception)
                         {

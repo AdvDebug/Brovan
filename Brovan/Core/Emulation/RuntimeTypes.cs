@@ -159,6 +159,11 @@ namespace Brovan.Core.Emulation
         public int DynamicBoost;
         public int QueueLevel;
         public ulong AffinityMask = ulong.MaxValue;
+
+        // Under SchedulerLock. One bit for each of the last eight runs between two waits, set when it was a long one. A new
+        // thread counts as one that runs long.
+        internal long TicksSinceWait;
+        internal byte LongRuns = byte.MaxValue;
         public bool DisablePriorityBoost;
         public long LastReadyTick;
         public long LastRunTick = -1;
