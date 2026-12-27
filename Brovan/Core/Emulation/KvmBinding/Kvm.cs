@@ -26,7 +26,7 @@ namespace Brovan.Core.Emulation
         public KvmException() : base("KVM backend exception occurred.") { }
     }
 
-    public sealed class Kvm : IDisposable, IGuestKernelBackend, IGuestPagingBackend, IGuestEntryBackend
+    public sealed class Kvm : IDisposable, IGuestKernelBackend, IGuestPagingBackend, IGuestEntryBackend, IGuestSwitchBackend
     {
         private int _systemFd = -1;
         private int _partitionFd = -1;
@@ -239,7 +239,8 @@ namespace Brovan.Core.Emulation
             _pool = new ProcessorPool(this);
             _residency = new ProcessorResidency(_pool, TryCreateProcessor);
             _gate = new GuestEntryGate(this, _pool);
-            _deadlines = new SliceDeadlines(_pool, processor => KickProcessor((VirtualProcessor)processor), "KvmSliceDeadlines");
+            _deadlines = new SliceDeadlines(_pool, processor => KickProcessor((VirtualProcessor)processor), "KvmSliceDeadlines",
+                () => _guestKernel?.LimitUntakenWakes(_pool, _deadlines));
             _paging = new GuestPaging(this, _gate, _mappedPages);
             FreeSite freeSite = new FreeSite(this);
             _frees = new BackingFrees<BackingAllocation>(_backings, freeSite);
@@ -1266,9 +1267,14 @@ namespace Brovan.Core.Emulation
             VirtualProcessor vp = CurrentVp;
             ref LinuxKvmRun run = ref GetRunRef(vp);
 
-            run.Regs.Rip = start;
-            MarkRegistersDirty();
+            // At the pick the thread's registers are in its save area.
+            if (!vp.AtPick)
+            {
+                run.Regs.Rip = start;
+                MarkRegistersDirty();
+            }
 
+            bool threadLeft = false;
             vp.StopRequested = false;
             vp.MmioCompletionPending = false;
             vp.FaultRegistersSaved = false;
@@ -1304,8 +1310,12 @@ namespace Brovan.Core.Emulation
                 while (true)
                 {
                     bool sliceOver = vp.StopRequested || (bounded && SliceDeadlines.HasExpired(vp, sliceGeneration));
-                    if (sliceOver && !vp.MmioCompletionPending)
+                    if (sliceOver && !vp.RunsOn && !vp.MmioCompletionPending)
+                    {
+                        if (vp.AtPick)
+                            threadLeft = _guestKernel.LeavePick(vp) == GuestRunEnd.NoThread;
                         break;
+                    }
 
                     // RIP can only become non-canonical through a register write, which marks it dirty.
                     if ((run.DirtyRegs & KvmConstants.SyncGeneralRegisters) != 0 && !LongModeAddress.IsCanonical(run.Regs.Rip))
@@ -1320,7 +1330,7 @@ namespace Brovan.Core.Emulation
 
                     bool flushTlb = _gate.NeedsTlbFlush(vp, out long tlbGeneration);
 
-                    if ((run.DirtyRegs & KvmConstants.SyncGeneralRegisters) != 0)
+                    if ((run.DirtyRegs & KvmConstants.SyncGeneralRegisters) != 0 && !vp.AtPick)
                         run.Regs.Rflags = UserModeFlags.Clamp(run.Regs.Rflags);
                     if (vp.InSyscallStub) PrepareSyscallReturn(vp, ref run, flushTlb || vp.TlbFlushOnSyscallReturn);
                     vp.TlbFlushOnSyscallReturn = false;
@@ -1352,22 +1362,58 @@ namespace Brovan.Core.Emulation
                     }
 
                     uint exitReason = run.ExitReason;
+                    bool viewFault = false;
                     if (rc < 0)
                     {
                         // A host file that shrank under a kernel view leaves pages KVM cannot fault in.
-                        if (errno == KvmNative.ErrnoEfault && TryFinishInterruptedKernelCall(vp, ref run, out bool faulted))
-                        {
-                            if (faulted) continue;
-                            return _error == KvmErrors.Ok;
-                        }
-
-                        if (errno != KvmNative.ErrnoEintr)
+                        viewFault = errno == KvmNative.ErrnoEfault && _guestKernel != null;
+                        if (errno != KvmNative.ErrnoEintr && !viewFault)
                         {
                             _error = KvmErrors.InternalError;
                             throw new KvmException("KVM_RUN failed", errno);
                         }
 
                         exitReason = KvmConstants.ExitIntr;
+                    }
+
+                    if (_guestKernel != null)
+                    {
+                        GuestRunEnd runEnd = _guestKernel.SettleRun(vp, run.Regs.Rip, run.Sregs.Cs.Dpl == 0, exitReason == KvmConstants.ExitHlt,
+                            exitReason == KvmConstants.ExitIntr && !viewFault, vp.StopRequested || (bounded && SliceDeadlines.HasExpired(vp, sliceGeneration)));
+                        if (runEnd == GuestRunEnd.RunOn)
+                        {
+                            run.ImmediateExit = 0;
+                            continue;
+                        }
+                        if (runEnd == GuestRunEnd.AtPick)
+                        {
+                            ClearImmediateExit(vp, ref run, bounded, sliceGeneration);
+                            continue;
+                        }
+                        if (runEnd is GuestRunEnd.NoThread or GuestRunEnd.ThreadEnded)
+                        {
+                            threadLeft = runEnd == GuestRunEnd.NoThread;
+                            break;
+                        }
+
+                        if (runEnd == GuestRunEnd.CallServed && TryFinishKernelCall(vp, ref run, run.Regs.Rip, run.Regs.Rflags, out bool returned))
+                        {
+                            ClearImmediateExit(vp, ref run, bounded, sliceGeneration);
+                            if (returned) continue;
+                            return _error == KvmErrors.Ok;
+                        }
+                    }
+
+                    if (viewFault)
+                    {
+                        if (TryFinishInterruptedKernelCall(vp, ref run, out bool faulted))
+                        {
+                            if (faulted) continue;
+                            return _error == KvmErrors.Ok;
+                        }
+
+                        _error = KvmErrors.InternalError;
+                        throw new KvmException("KVM_RUN failed", errno);
                     }
 
                     switch (exitReason)
@@ -1434,6 +1480,12 @@ namespace Brovan.Core.Emulation
                     if (!vp.GuestTrapFlag)
                         ClearTrapFlag();
                 }
+
+                if (threadLeft)
+                {
+                    using RankedLock.Scope mappingHold = _paging.LockMappings();
+                    _residency.AddIdle(vp);
+                }
             }
         }
 
@@ -1444,7 +1496,7 @@ namespace Brovan.Core.Emulation
             // A run that may not enter goes through KVM_RUN with immediate_exit, so KVM takes the dirty registers and
             // the loop sees an interrupted run, the same as a kick before entry.
             bool entered = _gate.TryEnterGuest(vp, releaseRunLock);
-            if (!entered || stopped)
+            if (!entered || (stopped && !vp.RunsOn))
                 Volatile.Write(ref GetRunRef(vp).ImmediateExit, 1);
             try
             {
@@ -2569,6 +2621,45 @@ namespace Brovan.Core.Emulation
         }
 
         public IGuestKernel GuestKernel => Disposed ? null : _guestKernel;
+
+        // Only a 64-bit guest has a guest kernel here.
+        bool IGuestSwitchBackend.CanSwitchThreads => _avxEnabled;
+
+        ProcessorPool IGuestSwitchBackend.Pool => _pool;
+
+        ushort IGuestSwitchBackend.UserSegmentSelector => 0;
+
+        ulong IGuestSwitchBackend.UserSegmentDescriptor => 0;
+
+        void IGuestSwitchBackend.MoveProcessor(GuestProcessor processor, uint left, uint entered)
+        {
+            using RankedLock.Scope mappingHold = _paging.LockMappings();
+            _residency.Move(processor, left, entered);
+        }
+
+        void IGuestSwitchBackend.LeaveProcessor(uint threadId)
+        {
+            using RankedLock.Scope mappingHold = _paging.LockMappings();
+            _residency.Leave(threadId);
+        }
+
+        void IGuestSwitchBackend.StandAtPick(GuestProcessor processor, ulong address, bool arrived)
+        {
+            VirtualProcessor vp = (VirtualProcessor)processor;
+            ref LinuxKvmRun run = ref GetRunRef(vp);
+            vp.InSyscallStub = false;
+            run.Sregs.Cs = StubCodeSegment;
+            run.Sregs.Ss = StubStackSegment;
+            if (arrived)
+            {
+                run.DirtyRegs &= ~(KvmConstants.SyncGeneralRegisters | KvmConstants.SyncSpecialRegisters);
+                return;
+            }
+
+            run.Regs.Rip = address;
+            run.Regs.Rflags = 0x2;
+            run.DirtyRegs |= KvmConstants.SyncGeneralRegisters | KvmConstants.SyncSpecialRegisters;
+        }
 
         bool IGuestKernelBackend.DisposedCheck() => DisposedCheck();
 
@@ -3997,7 +4088,7 @@ namespace Brovan.Core.Emulation
                 CurrentVp.SyscallScratchWritten = true;
         }
 
-        // The last thread may have left the processor in the syscall stub or in the other code mode.
+        // The last thread may have left the processor in the syscall stub, at the pick of a thread switch or in the other code mode.
         private void LeaveThread(VirtualProcessor vp)
         {
             LeaveSyscallStub(vp);
@@ -4006,6 +4097,7 @@ namespace Brovan.Core.Emulation
                 return;
 
             run.Sregs.Cs = MakeSegment(_userCodeSelector, true, true);
+            run.Sregs.Ss = MakeSegment(KvmConstants.UserDataSelector, false, true);
             run.DirtyRegs |= KvmConstants.SyncSpecialRegisters;
         }
 
