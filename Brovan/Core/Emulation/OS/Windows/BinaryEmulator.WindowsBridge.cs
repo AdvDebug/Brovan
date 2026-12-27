@@ -923,7 +923,7 @@ namespace Brovan.Core.Emulation
 
         internal bool TrySatisfyThreadWait(EmulatedThread Thread) => TrySatisfyThreadWait(Thread, EmulatedTickCount64);
 
-        // A wait on objects alone stays unsatisfiable until one signals or the deadline passes.
+        // A wait that can be filed stays unsatisfiable until an object signals, an alert comes or the deadline passes.
         internal bool CanSkipWaitCheck(EmulatedThread Thread, long Now)
         {
             AssertWaitLockHeld(Thread, nameof(CanSkipWaitCheck));
@@ -931,8 +931,10 @@ namespace Brovan.Core.Emulation
             if (State == null || !State.WaitCheckedFileable || State.WaitCheckedGeneration != Thread.WaitGeneration)
                 return false;
 
-            return !IsDeadlineExpired(Thread.WaitDeadline, Now) && !WaitObjectSignalledSince(State, State.WaitCheckedEpoch);
+            return !IsDeadlineExpired(Thread.WaitDeadline, Now) && !WaitObjectSignalledSince(State, State.WaitCheckedEpoch) && !IsAlerted(State);
         }
+
+        private static bool IsAlerted(WindowsThreadState State) => State.WaitKind == WindowsWaitKind.Alert && State.AlertByThreadIdPending;
 
         private static bool WaitObjectSignalledSince(WindowsThreadState State, long Epoch)
         {
@@ -973,7 +975,7 @@ namespace Brovan.Core.Emulation
             State.WaitCheckedFileable = false;
             State.WaitCheckedEpoch = ScanEpoch;
 
-            if (State.WaitKind != WindowsWaitKind.Objects || State.WaitAlertable || State.ApcAlertable)
+            if (!State.WaitKind.CanBeFiled())
                 return;
 
             // A signal reaches a filed waiter only through an object that entered the handle table.
@@ -1021,6 +1023,7 @@ namespace Brovan.Core.Emulation
                 State.FiledSlots = new int[Count];
             }
 
+            State.WaitFiled = true;
             State.FiledCount = Count;
             State.FiledGeneration = Thread.WaitGeneration;
             for (int i = 0; i < Count; i++)
@@ -1047,7 +1050,7 @@ namespace Brovan.Core.Emulation
         private bool IsWaitFileable(EmulatedThread Thread, WindowsThreadState State, long Now) =>
             State.WaitCheckedFileable && State.WaitCheckedGeneration == Thread.WaitGeneration
             && Thread.State == EmulatedThreadState.Waiting && Thread.WaitActive && Thread.HostWorker == -1
-            && !IsDeadlineExpired(Thread.WaitDeadline, Now) && !Guest.HasPendingGuestWork(this, Thread);
+            && !IsDeadlineExpired(Thread.WaitDeadline, Now) && !IsAlerted(State) && !Guest.HasPendingGuestWork(this, Thread);
 
         internal void UnfileWait(EmulatedThread Thread)
         {
@@ -1072,6 +1075,7 @@ namespace Brovan.Core.Emulation
                 RemoveFiledDeadline(State.FiledDeadlineIndex);
 
             State.FiledCount = 0;
+            State.WaitFiled = false;
         }
 
         private static int AddFiledWaiter(WaitableHandleObject Object, EmulatedThread Thread, int Slot)

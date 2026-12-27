@@ -47,6 +47,9 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         internal static bool HoldsObjects(this WindowsWaitKind Kind) => Kind is WindowsWaitKind.Objects or WindowsWaitKind.MessageObjects;
 
+        // Only a signal of its objects, NtAlertThreadByThreadId, an APC or the deadline ends one of these.
+        internal static bool CanBeFiled(this WindowsWaitKind Kind) => Kind is WindowsWaitKind.Objects or WindowsWaitKind.Alert or WindowsWaitKind.Timeout;
+
         internal static bool IsRetry(this WindowsWaitKind Kind) => Kind is WindowsWaitKind.Retry or WindowsWaitKind.HostWorkRetry;
 
         internal static bool TakesCompletions(this WindowsWaitKind Kind) => Kind is WindowsWaitKind.WorkerFactory or WindowsWaitKind.IoCompletion;
@@ -248,7 +251,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal long FiledGeneration;
         internal int[] FiledSlots;
         internal int FiledDeadlineIndex = -1;
-        internal bool WaitFiled => FiledCount != 0;
+        internal bool WaitFiled;
 
         internal ThreadEndObject EndObject;
 
