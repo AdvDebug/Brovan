@@ -16,6 +16,8 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private static readonly Guid Scm = new Guid("412f241e-c12a-11ce-abff-0020af6e7a17");
         private static readonly Guid ScmLocalActivator = new Guid("00000136-0000-0000-c000-000000000046");
         private static readonly Guid LocalSystemActivator = new Guid("00000132-0000-0000-c000-000000000046");
+        // combase fails to start without this bind. No procedure is served.
+        private static readonly Guid MachineActivatorControl = new Guid("c6f3ee72-ce7e-11d1-b71e-00c04fc3111a");
         private static readonly Guid ErrorExtension = new Guid("0000031c-0000-0000-c000-000000000046");
         private static readonly Guid RestrictedErrorObject = new Guid("00000352-0000-0000-c000-000000000046");
         private static readonly Guid ActivationPropertiesOut = new Guid("00000339-0000-0000-c000-000000000046");
@@ -23,7 +25,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         private static readonly Guid InstantiationInfo = new Guid("000001ab-0000-0000-c000-000000000046");
         private static readonly Guid ScmReplyInfo = new Guid("000001b6-0000-0000-c000-000000000046");
         private static readonly Guid WinRtActivationProperties = new Guid("9fc104cb-0379-43b5-a1a0-ce1260700e0a");
-        private static readonly Guid[] ServedInterfaces = { LocalObjectExporter, Scm, ScmLocalActivator, EndpointMapper.Interface, RunningObjectTable.Interface };
+        private static readonly Guid[] ServedInterfaces = { LocalObjectExporter, Scm, ScmLocalActivator, MachineActivatorControl, EndpointMapper.Interface, RunningObjectTable.Interface };
 
         // The flat part of ComWinRTActivationProperties on the wire. The class id is the first pointee after it.
         private const int WinRtPropertiesFlatSize = 64;

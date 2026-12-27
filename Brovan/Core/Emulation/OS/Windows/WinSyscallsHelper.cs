@@ -4384,6 +4384,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 "\\RPC Control\\tapsrv",
                 "\\RPC Control\\keysvc",
                 "\\RPC Control\\lsapolicylookup",
+                RPC.Ports.LsarpcPortHandler.PortName,
                 RPC.Ports.LsaSspiPortHandler.PortName,
                 RPC.Ports.ProtectedStoragePortHandler.PortName,
             })

@@ -6,6 +6,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
     internal static class LsarpcPortHandler
     {
         public const string PortName = "\\RPC Control\\LSARPC_ENDPOINT";
+        internal static readonly Guid Interface = new Guid("12345778-1234-abcd-ef00-0123456789ab");
 
         // MS-LSAD opnums, the ones this build's advapi32 calls. OpenPolicy3 (130) gets the fault that an LSA without it
         // gives, and advapi32 then calls OpenPolicy2.

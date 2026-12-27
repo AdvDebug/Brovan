@@ -7,6 +7,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
     internal static class LsaSspiPortHandler
     {
         public const string PortName = "\\RPC Control\\lsasspirpc";
+        internal static readonly Guid Interface = new Guid("4f32adc8-6052-4a04-8701-293ccf2096f0");
         public const string ReadyEventName = "\\SECURITY\\LSA_AUTHENTICATION_INITIALIZED";
 
         private const uint ProcConnect = 0;

@@ -8,6 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
     internal static class ProtectedStoragePortHandler
     {
         public const string PortName = "\\RPC Control\\protected_storage";
+        internal static readonly Guid Interface = new Guid("11220835-5b26-4d94-ae86-c3e475a809de");
 
         private const uint ProcProtect = 0;
         private const uint ProcUnprotect = 1;

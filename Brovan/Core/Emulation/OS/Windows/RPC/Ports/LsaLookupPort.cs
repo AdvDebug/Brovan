@@ -12,6 +12,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
     internal static class LsaLookupPortHandler
     {
         public const string PortName = "\\RPC Control\\lsapolicylookup";
+        internal static readonly Guid Interface = new Guid("fb8a0729-2d04-4658-be93-27b4ad553fac");
 
         // Opnums from this build's sechost.
         private const uint ProcOpenLocalPolicy = 0;

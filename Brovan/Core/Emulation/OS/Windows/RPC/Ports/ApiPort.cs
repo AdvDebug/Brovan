@@ -85,6 +85,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
 
         private static readonly HashSet<string> EventLogRpcPorts = new(StringComparer.OrdinalIgnoreCase);
 
+        private static readonly Dictionary<string, Guid> PortInterfaces = new(StringComparer.OrdinalIgnoreCase)
+        {
+            [LsaLookupPortHandler.PortName] = LsaLookupPortHandler.Interface,
+            [LsarpcPortHandler.PortName] = LsarpcPortHandler.Interface,
+            [LsaSspiPortHandler.PortName] = LsaSspiPortHandler.Interface,
+            [ProtectedStoragePortHandler.PortName] = ProtectedStoragePortHandler.Interface,
+        };
+
         private static ulong _fakeServerInfo = 0;
         private static uint _tempFileCounter = 1;
         private static readonly Dictionary<Guid, string> EventLogContexts = new();
@@ -222,6 +230,18 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return Reply;
         }
 
+        private static byte[] AnswerBind(WinPort Port, PortReply Served, in LrpcMessage Message, BinaryEmulator Instance)
+        {
+            ReadOnlySpan<Guid> Interfaces = Port?.Name != null && PortInterfaces.TryGetValue(Port.Name, out Guid Known) ? [Known] : default;
+            if (LrpcBindings.TryAccept(Served.Client.Bindings, Message, Interfaces, out Guid Interface, out byte[] Answer))
+                return Answer;
+
+            if ((Instance.Settings.Flags & LogFlags.General) != 0)
+                Instance.TriggerEventMessage($"[!] No server for interface {Interface} on \"{Port?.Name}\"; refusing the bind.", LogFlags.General);
+
+            return LrpcPacket.BuildFault(Message, LrpcPacket.RpcSUnknownIf);
+        }
+
         private static byte[] HandleGenericRpcPort(WinPort Port, byte[] SendData, PortReply Served, BinaryEmulator Instance)
         {
             if (TryBuildDceRpcReply(Port, SendData, out byte[] RpcReply, Instance))
@@ -240,7 +260,7 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
                     return ScmReply;
 
                 if (Message.Type == LrpcMessageType.Bind)
-                    return LrpcPacket.BuildBindAccept(Message, out _);
+                    return AnswerBind(Port, Served, Message, Instance);
 
                 if (Message.Type == LrpcMessageType.Request)
                 {
