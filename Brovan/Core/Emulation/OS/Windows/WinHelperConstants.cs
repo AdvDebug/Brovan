@@ -3674,6 +3674,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal readonly List<WinWaitCompletionPacket> WaitPackets = new List<WinWaitCompletionPacket>();
 
+        // Under SchedulerLock. The wake epoch at which none of the packets had a signalled target.
+        internal long PacketsCheckedEpoch = -1;
+
         // Of those, the ones whose target has no wait object, such as console input, which only KernelLock covers.
         internal int UnwaitableTargetPackets;
 
@@ -4084,6 +4087,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Shared != 0)
                 Port.SharedPackets++;
             Port.WaitPackets.Add(this);
+            Port.PacketsCheckedEpoch = -1;
             if (TargetWait.Waitable != null)
                 (TargetWait.Waitable.TargetedBy ??= new List<WinWaitCompletionPacket>()).Add(this);
             else

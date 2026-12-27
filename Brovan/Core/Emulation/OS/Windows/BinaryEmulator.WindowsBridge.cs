@@ -768,7 +768,10 @@ namespace Brovan.Core.Emulation
                 if (State == null || State.WaitFiled)
                     continue;
 
-                if (State.WaitKind.TakesCompletions() || WaitsOn(State, Target))
+                bool CanEnd = State.WaitKind.TakesCompletions()
+                    ? CompletionTakenBy(Thread) is WinIoCompletion Port && (Port == Target || Port.PendingCount != 0)
+                    : WaitsOn(State, Target);
+                if (CanEnd)
                     Candidates.Add(Thread);
             }
 
@@ -813,12 +816,22 @@ namespace Brovan.Core.Emulation
                 return;
 
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
+            // Every waiter of the port asks, and a target cannot change without a bump, apart from a polled one.
+            long Epoch = WakeSignal.Current;
+            if (Completion.PacketsCheckedEpoch == Epoch)
+                return;
+
+            bool AllStamped = true;
             List<WinWaitCompletionPacket> Packets = Completion.WaitPackets;
             for (int i = 0; i < Packets.Count; i++)
             {
                 WinWaitCompletionPacket Packet = Packets[i];
+                if (Packet.QueuedCompletion)
+                    continue;
+
+                AllStamped &= Packet.Target.Waitable is { WakeSignal: not null, IsPolled: false };
                 // A target with no wait object needs KernelLock.
-                if (Packet.QueuedCompletion || (Packet.Target.Waitable == null && !KernelLockCovered))
+                if (Packet.Target.Waitable == null && !KernelLockCovered)
                     continue;
 
                 // Reading the session can block under KernelLock.
@@ -830,6 +843,9 @@ namespace Brovan.Core.Emulation
 
                 QueueWaitPacket(Packet);
             }
+
+            if (AllStamped)
+                Completion.PacketsCheckedEpoch = Epoch;
         }
 
         private static void QueueWaitPacket(WinWaitCompletionPacket Packet)
