@@ -65,6 +65,7 @@ import dev.brovan.TerminalKeysView;
 import dev.brovan.TerminalView;
 import dev.brovan.input.ControlLayout;
 import dev.brovan.input.ControlOverlay;
+import dev.brovan.input.CursorView;
 import dev.brovan.input.GamepadInput;
 import dev.brovan.input.PadEmitter;
 import dev.brovan.input.PointerState;
@@ -122,6 +123,7 @@ public class PlayerActivity extends AppCompatActivity
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private BrovanSurfaceView surface;
+    private CursorView cursor;
     private AlertDialog messageDialog;
     private TerminalView terminal;
     private View terminalPanel;
@@ -276,6 +278,8 @@ public class PlayerActivity extends AppCompatActivity
             return;
         }
         surface = findViewById(R.id.surface);
+        cursor = findViewById(R.id.cursor);
+        cursor.setGuestDpi(surface::reportedDpi);
         surface.setDisplayDpi(Settings.DISPLAY_DPIS[displayScale()]);
         terminal = findViewById(R.id.terminal);
         terminalPanel = findViewById(R.id.terminal_panel);
@@ -301,6 +305,8 @@ public class PlayerActivity extends AppCompatActivity
         controls.apply(ControlOverlay.Scheme.values()[scheme]);
         rumbleOnPhone = new Settings(this).rumble();
         BrovanNative.setRumbleListener(this::rumble);
+        BrovanNative.setCursorListener(cursor);
+        PointerState.setListener(cursor);
         gamepads = new GamepadInput(this, controls::setPhysicalPads);
         gamepads.start();
 
@@ -950,6 +956,7 @@ public class PlayerActivity extends AppCompatActivity
         }
 
         surface.setTranslationY(shift);
+        cursor.setTranslationY(shift);
     }
 
     private void focusShownView() {
@@ -1338,6 +1345,8 @@ public class PlayerActivity extends AppCompatActivity
         super.onDestroy();
         ui.removeCallbacksAndMessages(null);
         BrovanNative.setRumbleListener(null);
+        BrovanNative.setCursorListener(null);
+        PointerState.setListener(null);
         rumble(PadEmitter.TOUCH_PAD, 0, 0);
         if (gamepads != null) {
             gamepads.stop();

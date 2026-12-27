@@ -58,6 +58,7 @@ extern void brovan_gamepad_disconnect(int id);
 extern void brovan_gamepad_state(int id, int buttons, int leftTrigger, int rightTrigger, int leftX, int leftY,
                                  int rightX, int rightY);
 extern void brovan_set_rumble_sink(void *sink);
+extern void brovan_set_cursor_sink(void *sink);
 extern int brovan_get_window_title(char *buffer, int capacity);
 extern int brovan_install_failure_text(char *buffer, int capacity);
 extern int brovan_list_windows(char *buffer, int capacity);
@@ -83,6 +84,7 @@ static jmethodID g_onSpawn;
 static jmethodID g_onPlayer;
 static jmethodID g_onMessageBox;
 static jmethodID g_onRumble;
+static jmethodID g_onCursor;
 static jclass g_layers;
 static jmethodID g_layerCreate;
 static jmethodID g_layerApply;
@@ -252,6 +254,37 @@ static void on_rumble(int id, int lowMotor, int highMotor) {
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionDescribe(env);
         (*env)->ExceptionClear(env);
+    }
+
+    detach(attachment);
+}
+
+static void on_cursor(int shape, const int *pixels, int width, int height, int hotX, int hotY) {
+    if (g_callbacks == NULL || g_onCursor == NULL) {
+        return;
+    }
+
+    Attachment attachment = attach();
+    JNIEnv *env = attachment.env;
+    if (env == NULL) {
+        return;
+    }
+
+    jintArray array = pixels == NULL ? NULL : (*env)->NewIntArray(env, width * height);
+    if (array != NULL) {
+        (*env)->SetIntArrayRegion(env, array, 0, width * height, (const jint *)pixels);
+    }
+
+    if (pixels == NULL || array != NULL) {
+        (*env)->CallStaticVoidMethod(env, g_callbacks, g_onCursor, (jint)shape, array, (jint)width, (jint)height,
+                                     (jint)hotX, (jint)hotY);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+    }
+    if (array != NULL) {
+        (*env)->DeleteLocalRef(env, array);
     }
 
     detach(attachment);
@@ -672,6 +705,7 @@ JNIEXPORT jint JNICALL METHOD(Init)(JNIEnv *env, jclass clazz, jstring baseDirec
         g_onMessageBox = (*env)->GetStaticMethodID(env, clazz, "onNativeMessageBox",
                                                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[IIII)I");
         g_onRumble = (*env)->GetStaticMethodID(env, clazz, "onNativeRumble", "(III)V");
+        g_onCursor = (*env)->GetStaticMethodID(env, clazz, "onNativeCursor", "(I[IIIII)V");
         (*env)->ExceptionClear(env);
     }
 
@@ -694,6 +728,7 @@ JNIEXPORT jint JNICALL METHOD(Init)(JNIEnv *env, jclass clazz, jstring baseDirec
         brovan_set_player_sink((void *)&on_player);
         brovan_set_message_sink((void *)&on_message_box);
         brovan_set_rumble_sink((void *)&on_rumble);
+        brovan_set_cursor_sink((void *)&on_cursor);
         register_layers(env);
         trap_sigill();
     } else {

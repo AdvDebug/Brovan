@@ -131,6 +131,42 @@ public final class BrovanNative {
         void onRumble(int gamepad, int lowMotor, int highMotor);
     }
 
+    /** The values of HostCursorShape. */
+    public static final int CURSOR_ARROW = 0;
+    public static final int CURSOR_IBEAM = 1;
+    public static final int CURSOR_WAIT = 2;
+    public static final int CURSOR_CROSS = 3;
+    public static final int CURSOR_UP = 4;
+    public static final int CURSOR_SIZE_NWSE = 5;
+    public static final int CURSOR_SIZE_NESW = 6;
+    public static final int CURSOR_SIZE_WE = 7;
+    public static final int CURSOR_SIZE_NS = 8;
+    public static final int CURSOR_SIZE_ALL = 9;
+    public static final int CURSOR_NO = 10;
+    public static final int CURSOR_APP_STARTING = 11;
+    public static final int CURSOR_HELP = 12;
+    public static final int CURSOR_PEN = 13;
+    public static final int CURSOR_HAND = 14;
+
+    public static final class Cursor {
+        public final int shape;
+        public final Bitmap image;
+        public final int hotX;
+        public final int hotY;
+
+        Cursor(int shape, Bitmap image, int hotX, int hotY) {
+            this.shape = shape;
+            this.image = image;
+            this.hotX = hotX;
+            this.hotY = hotY;
+        }
+    }
+
+    public interface CursorListener {
+        /** @param cursor null while the program hides it. */
+        void onCursor(Cursor cursor);
+    }
+
     public interface InstallListener {
         void onInstallProgress(long filesDone, long filesTotal, long bytesDone, long bytesTotal);
     }
@@ -166,6 +202,10 @@ public final class BrovanNative {
     private static volatile PlayerListener playerListener;
     private static volatile MessageListener messageListener;
     private static volatile RumbleListener rumbleListener;
+
+    // The guest starts with the arrow and tells only changes.
+    private static volatile Cursor cursor = new Cursor(CURSOR_ARROW, null, 0, 0);
+    private static CursorListener cursorListener;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile MessageRequest openMessage;
     private static volatile boolean consoleAttached;
@@ -196,6 +236,15 @@ public final class BrovanNative {
 
     public static void setInstallListener(InstallListener value) {
         installListener = value;
+    }
+
+    public static Cursor cursor() {
+        return cursor;
+    }
+
+    /** Main thread only. */
+    public static void setCursorListener(CursorListener value) {
+        cursorListener = value;
     }
 
     public static void setRumbleListener(RumbleListener value) {
@@ -538,6 +587,17 @@ public final class BrovanNative {
             RumbleListener current = rumbleListener;
             if (current != null) {
                 current.onRumble(gamepad, lowMotor, highMotor);
+            }
+        });
+    }
+
+    @SuppressWarnings("unused")
+    private static void onNativeCursor(int shape, int[] pixels, int width, int height, int hotX, int hotY) {
+        Bitmap image = pixels == null ? null : Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
+        cursor = shape < 0 ? null : new Cursor(shape, image, hotX, hotY);
+        MAIN.post(() -> {
+            if (cursorListener != null) {
+                cursorListener.onCursor(cursor);
             }
         });
     }

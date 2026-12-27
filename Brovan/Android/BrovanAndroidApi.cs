@@ -414,6 +414,9 @@ namespace Brovan.Android
 
         private static short ClampAxis(int value) => (short)Math.Clamp(value, short.MinValue, short.MaxValue);
 
+        [UnmanagedCallersOnly(EntryPoint = "brovan_set_cursor_sink")]
+        public static void SetCursorSink(IntPtr sink) => AndroidHost.SetCursorSink(sink);
+
         [UnmanagedCallersOnly(EntryPoint = "brovan_set_rumble_sink")]
         public static void SetRumbleSink(IntPtr sink) => AndroidGamepads.SetRumbleSink(sink);
 

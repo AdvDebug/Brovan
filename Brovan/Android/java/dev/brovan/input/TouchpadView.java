@@ -94,7 +94,7 @@ public class TouchpadView extends ControlView {
                 cursorX = clamp(cursorX + dx, surfaceWidth());
                 cursorY = clamp(cursorY + dy, surfaceHeight());
                 reportTravel(dx, dy);
-                PointerState.moved((int) cursorX, (int) cursorY);
+                PointerState.moved((int) cursorX, (int) cursorY, true);
                 BrovanNative.injectPointer(BrovanNative.POINTER_MOVE, BrovanNative.BUTTON_LEFT,
                         (int) cursorX, (int) cursorY, 0);
                 return true;
@@ -134,11 +134,11 @@ public class TouchpadView extends ControlView {
     }
 
     private void click() {
-        PointerState.moved((int) cursorX, (int) cursorY);
+        PointerState.moved((int) cursorX, (int) cursorY, true);
         PointerState.click(BrovanNative.BUTTON_LEFT);
     }
 
     private static float clamp(float value, int limit) {
-        return Math.max(0f, Math.min(value, limit));
+        return Math.max(0f, Math.min(value, limit - 1));
     }
 }

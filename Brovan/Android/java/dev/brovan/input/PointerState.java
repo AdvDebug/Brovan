@@ -21,6 +21,13 @@ public final class PointerState {
     private static volatile int x;
     private static volatile int y;
     private static volatile float speed = 1f;
+    private static Listener listener;
+
+    /** Main thread only. */
+    public interface Listener {
+        /** @param trackpad whether the finger is somewhere else than the cursor. */
+        void onPointer(int x, int y, boolean trackpad);
+    }
 
     private PointerState() {
     }
@@ -34,9 +41,16 @@ public final class PointerState {
         return speed;
     }
 
-    public static void moved(int px, int py) {
+    public static void setListener(Listener value) {
+        listener = value;
+    }
+
+    public static void moved(int px, int py, boolean trackpad) {
         x = px;
         y = py;
+        if (listener != null) {
+            listener.onPointer(px, py, trackpad);
+        }
     }
 
     /** One notch forward is positive, the way a wheel turning away from the hand reports it. */

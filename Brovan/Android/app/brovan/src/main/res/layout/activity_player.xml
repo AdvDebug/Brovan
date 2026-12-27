@@ -24,6 +24,12 @@
                 android:layout_height="match_parent" />
         </dev.brovan.input.ControlOverlay>
 
+        <dev.brovan.input.CursorView
+            android:id="@+id/cursor"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:importantForAccessibility="no" />
+
         <include
             layout="@layout/view_control_editor"
             android:visibility="gone" />

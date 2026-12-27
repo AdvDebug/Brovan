@@ -184,6 +184,7 @@ public class BrovanSurfaceView extends SurfaceView implements SurfaceHolder.Call
 
     public void setPointerMode(PointerMode value) {
         mode = value;
+        PointerState.moved((int) cursorX, (int) cursorY, mode != PointerMode.DRAG);
     }
 
     @Override
@@ -191,7 +192,7 @@ public class BrovanSurfaceView extends SurfaceView implements SurfaceHolder.Call
         super.onSizeChanged(width, height, oldWidth, oldHeight);
         cursorX = width / 2f;
         cursorY = height / 2f;
-        PointerState.moved((int) cursorX, (int) cursorY);
+        PointerState.moved((int) cursorX, (int) cursorY, mode != PointerMode.DRAG);
     }
 
     @Override
@@ -438,7 +439,7 @@ public class BrovanSurfaceView extends SurfaceView implements SurfaceHolder.Call
     }
 
     private void move() {
-        PointerState.moved((int) cursorX, (int) cursorY);
+        PointerState.moved((int) cursorX, (int) cursorY, mode != PointerMode.DRAG);
         inject(BrovanNative.POINTER_MOVE);
     }
 
@@ -460,7 +461,7 @@ public class BrovanSurfaceView extends SurfaceView implements SurfaceHolder.Call
     }
 
     private static float clamp(float value, int limit) {
-        return Math.max(0f, Math.min(value, limit));
+        return Math.max(0f, Math.min(value, limit - 1));
     }
 
     public void showKeyboard() {

@@ -130,6 +130,8 @@ namespace Brovan.Android
                 ((AndroidTopLevel)topToBottom[i]).SetOrder(topToBottom.Length - i);
         }
 
+        public void SetCursor(HostCursor cursor) => AndroidHost.ShowCursor(cursor);
+
         public void PumpEvents()
         {
             if (_disposed)

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 
 namespace Brovan.Android
 {
@@ -18,6 +19,7 @@ namespace Brovan.Android
 
         private static IntPtr _playerSink;
         private static IntPtr _messageSink;
+        private static IntPtr _cursorSink;
         private static IntPtr _layerCreate;
         private static IntPtr _layerApply;
         private static IntPtr _layerRelease;
@@ -72,6 +74,27 @@ namespace Brovan.Android
             IntPtr sink = Volatile.Read(ref _playerSink);
             if (sink != IntPtr.Zero)
                 ((delegate* unmanaged<int, void>)sink)(playerEvent);
+        }
+
+        public static void SetCursorSink(IntPtr sink) => Volatile.Write(ref _cursorSink, sink);
+
+        public static unsafe void ShowCursor(HostCursor cursor)
+        {
+            IntPtr sink = Volatile.Read(ref _cursorSink);
+            if (sink == IntPtr.Zero)
+                return;
+
+            var show = (delegate* unmanaged<int, uint*, int, int, int, int, void>)sink;
+            if (cursor?.Pixels == null)
+            {
+                show(cursor == null ? -1 : (int)cursor.Shape, null, 0, 0, 0, 0);
+                return;
+            }
+
+            // Android cannot invert the screen under a pixel, so such a pixel is black.
+            uint[] pixels = Array.ConvertAll(cursor.Pixels, static pixel => pixel is > 0 and <= 0xFFFFFF ? 0xFF000000 : pixel);
+            fixed (uint* first = pixels)
+                show((int)cursor.Shape, first, cursor.Width, cursor.Height, cursor.HotspotX, cursor.HotspotY);
         }
 
         public static void SetMessageSink(IntPtr sink) => Volatile.Write(ref _messageSink, sink);
