@@ -4573,6 +4573,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             return NTSTATUS.STATUS_SUCCESS;
         }
 
+        internal bool EndsMembersOnClose()
+        {
+            for (WinJob Level = this; Level != null; Level = Level.Parent)
+            {
+                if ((Level.LimitFlags & NtTerminateJobObject.JobLimitKillOnJobClose) != 0)
+                    return true;
+            }
+
+            return false;
+        }
+
         internal NTSTATUS CheckRoom(WinJob Above)
         {
             const uint LimitActiveProcess = 0x8;

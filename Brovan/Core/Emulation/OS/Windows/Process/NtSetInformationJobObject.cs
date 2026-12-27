@@ -127,6 +127,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Job.PerProcessUserTimeLimit = ReadUInt64(Data, 0x00);
             Job.PerJobUserTimeLimit = ReadUInt64(Data, 0x08);
             Job.LimitFlags = ReadUInt32(Data, 0x10);
+            Instance.WinHelper.PublishJobMembers();
 
             if (IsX64)
             {

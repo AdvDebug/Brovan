@@ -14800,7 +14800,30 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Status != NTSTATUS.STATUS_SUCCESS)
                 return Status;
 
-            return IsProcessAlive(Process) ? Job.Assign(Process) : NTSTATUS.STATUS_ACCESS_DENIED;
+            if (!IsProcessAlive(Process))
+                return NTSTATUS.STATUS_ACCESS_DENIED;
+
+            Status = Job.Assign(Process);
+            PublishJobMembers();
+            return Status;
+        }
+
+        private bool JobMembersPublished;
+
+        internal void PublishJobMembers()
+        {
+            List<MemberIncarnation> Members = new List<MemberIncarnation>();
+            foreach (WinProcess Process in WinProcesses)
+            {
+                if (Process.Remote is { EndLatched: false } Remote && Process.Job != null && Process.Job.EndsMembersOnClose())
+                    Members.Add(Remote.Incarnation);
+            }
+
+            if (Members.Count == 0 && !JobMembersPublished)
+                return;
+
+            JobMembersPublished = Members.Count != 0;
+            GuestSession.PublishJobMembers(Members.ToArray());
         }
 
         // Statuses follow ObReferenceObjectByHandle.

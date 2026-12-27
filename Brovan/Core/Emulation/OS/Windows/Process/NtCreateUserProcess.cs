@@ -436,6 +436,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Status = Listed.Assign(Process);
             }
 
+            if (Process.Job != null)
+                Instance.WinHelper.PublishJobMembers();
+
             return Status;
         }
 

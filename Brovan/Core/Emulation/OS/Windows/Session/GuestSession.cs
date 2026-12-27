@@ -23,7 +23,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string TableFileName = "processes.bin";
 
         // Builds that disagree on the session files never share a session.
-        private const string ProtocolSuffix = "-m29";
+        private const string ProtocolSuffix = "-m30";
 
         private const int SlotSize = 256;
         private const int TableSize = SlotCount * SlotSize;
@@ -59,7 +59,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int CellsOffset = ClaimEpochsOffset + SlotCount * 8;
         private const int CellCount = SlotCount * 4;
         private const int CellSize = 32;
-        private const int FileSize = OpenersOffset + OpenerSlots * OpenerSize;
+        private const int FileSize = JobMembersOffset + SlotCount * 8;
 
         private const int CellMemberOffset = 0x00;
         private const int CellHolderOffset = 0x08;
@@ -86,6 +86,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int OpenersOffset = ProcessFactsOffset + SlotCount * ProcessFactsSize;
         private const int OpenerSlots = SlotCount;
         private const int OpenerSize = 8;
+
+        // For each slot, the members in a job that ends them when it closes with the process of the slot.
+        private const int JobMembersOffset = OpenersOffset + OpenerSlots * OpenerSize;
 
         private const uint FenceRetired = 1;
         private const uint FenceDead = 2;
@@ -136,6 +139,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static uint _exitCode;
         private static bool _terminating;
         private static bool _retirePending;
+        private static MemberIncarnation[] _unpublishedJobMembers;
         private static bool _slotLostReported;
         private static bool _unavailableReported;
         private static bool _cellsFullReported;
@@ -358,6 +362,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                             continue;
 
                         SettleCellsLocked(Index);
+                        if (_table.ReadUInt32(Offset + StateOffset) == SlotLive)
+                            EndJobMembersLocked(Index);
 
                         bool CanRing = SessionPump.Reset(Index) && CrossProcessWake.IsSupported;
                         ClaimSlot(Index, Process, CanRing);
@@ -531,6 +537,55 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             _retirePending = HasFenceIntentLocked(_ownSlot);
+        }
+
+        internal static void PublishJobMembers(MemberIncarnation[] Members)
+        {
+            lock (Sync)
+            {
+                _unpublishedJobMembers = Members;
+                TryPublishJobMembersLocked(RetryMilliseconds);
+                if (_unpublishedJobMembers != null)
+                    RequestWatcher(DueMembers);
+            }
+        }
+
+        // Under Sync. A miss is retried by the watcher.
+        private static void TryPublishJobMembersLocked(int TimeoutMilliseconds)
+        {
+            if (_unpublishedJobMembers == null || _ownSlot < 0 || _table == null)
+                return;
+
+            using SessionLock Lock = Acquire(TimeoutMilliseconds);
+            if (!Lock.Held)
+                return;
+
+            ulong Mask = 0;
+            foreach (MemberIncarnation Member in _unpublishedJobMembers)
+            {
+                if (HasIncarnationLocked(Member, true))
+                    Mask |= MaskOf(Member.Slot);
+            }
+
+            if (OwnsSlotLocked())
+                _table.WriteUInt64(JobMembersOffset + _ownSlot * 8, Mask);
+            _unpublishedJobMembers = null;
+        }
+
+        // NT closes the handles of a process that was killed, and with them its jobs. The mask goes last, so a member that dies here leaves
+        // the rest to the next one.
+        private static void EndJobMembersLocked(int Holder)
+        {
+            int Entry = JobMembersOffset + Holder * 8;
+            for (ulong Members = _table.ReadUInt64(Entry); Members != 0; Members &= Members - 1)
+            {
+                int Slot = System.Numerics.BitOperations.TrailingZeroCount(Members);
+                int Offset = SlotOffset(Slot);
+                if (_table.ReadUInt32(Offset + StateOffset) == SlotLive && _table.ReadUInt32(Offset + ControlOffset) == ControlNone)
+                    WriteTerminateLocked(Slot, 0);
+            }
+
+            _table.WriteUInt64(Entry, 0UL);
         }
 
         // Under Sync. A miss is retried by the watcher and by Leave.
@@ -1846,8 +1901,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 DrainReleases();
                 TryCommitExitLocked(RetryMilliseconds);
                 TryRetireMailboxLocked(RetryMilliseconds);
+                TryPublishJobMembersLocked(RetryMilliseconds);
                 Ending = _exitKnown || _terminating;
-                Retry |= (_exitKnown && !_exitPublished) || _retirePending;
+                Retry |= (_exitKnown && !_exitPublished) || _retirePending || _unpublishedJobMembers != null;
 
                 bool PublishCannotWake = SessionPump.RingFailed && !_cannotWakePublished;
                 if (!Everything && !CrashDue && !PublishCannotWake && View.Control == ControlNone)
@@ -2000,6 +2056,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             FenceLocked(IncarnationAt(Slot), FenceDead);
             SettleCellsLocked(Slot);
+            EndJobMembersLocked(Slot);
             _table.WriteUInt32(SlotOffset(Slot) + StateOffset, SlotFree);
             SessionPump.ForgetSlot(Slot);
             AdvanceMembershipLocked();
@@ -2036,6 +2093,14 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             _table.WriteUInt16(Offset + WakeOffset, (ushort)((CanRing ? 0 : CannotWakeBit) | (_background ? BackgroundBit : 0)));
             _cannotWakePublished = !CanRing;
+
+            // The jobs of the last process in the slot do not have this one.
+            _table.WriteUInt64(JobMembersOffset + Slot * 8, 0UL);
+            for (int Holder = 0; Holder < SlotCount; Holder++)
+            {
+                int Entry = JobMembersOffset + Holder * 8;
+                _table.WriteUInt64(Entry, _table.ReadUInt64(Entry) & ~MaskOf(Slot));
+            }
 
             _table.WriteUInt64(ClaimEpochsOffset + Slot * 8, _table.ReadUInt64(MembershipEpochOffset) + 1);
             _table.WriteUInt32(SlotsEverTakenOffset, (uint)Math.Max(SlotsEverTakenLocked, Slot + 1));
