@@ -11,6 +11,10 @@ namespace Brovan.Core.Emulation
         public bool TlbFlushPending;
 
         public ProcessorPool? Pool;
+
+        // 0 without a guest thread.
+        public uint ThreadId;
+
         public volatile bool StopRequested;
         public volatile bool Running;
 

@@ -168,7 +168,6 @@ namespace Brovan.Core.Emulation
             public uint Index;
             public readonly object RegisterLock = new();
             public byte[] XsaveImage;
-            public uint ThreadId;
             public IntPtr ExitContextPtr;
             public ulong GdtPageGpa;
             public ulong TssPageGpa;
@@ -211,9 +210,7 @@ namespace Brovan.Core.Emulation
 
         // One VP per guest thread, so a thread switch moves no register state. A thread that cannot get one waits.
         private readonly ProcessorPool _pool;
-        private readonly Stack<VirtualProcessor> _idleProcessors = new();
-        private readonly Dictionary<uint, VirtualProcessor> _threadProcessors = new();
-        private uint _processorLimit;
+        private readonly ProcessorResidency _residency;
 
         private VirtualProcessor CurrentVp => (VirtualProcessor)_pool.Current;
 
@@ -472,6 +469,7 @@ namespace Brovan.Core.Emulation
                 throw new WhpException("WHP backend only supports x86 32-bit and x86-64 guests.");
 
             _pool = new ProcessorPool(this);
+            _residency = new ProcessorResidency(_pool, TryCreateProcessor);
             _gate = new GuestEntryGate(this, _pool);
             _deadlines = new SliceDeadlines(_pool, processor => CancelRun((VirtualProcessor)processor), "WhpSliceDeadlines", RefreshMmioBackedRegions);
             _paging = new GuestPaging(this, _gate, _mappedPages);
@@ -1600,9 +1598,8 @@ namespace Brovan.Core.Emulation
         {
             if (Disposed || Disposing) return;
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            if (!_threadProcessors.TryGetValue(threadId, out VirtualProcessor vp)) return;
-
-            _pool.Stop(vp);
+            if (_residency.TryGet(threadId, out GuestProcessor vp))
+                _pool.Stop(vp);
         }
 
         public void StopAllProcessors()
@@ -2282,7 +2279,7 @@ namespace Brovan.Core.Emulation
             if (WhpNative.Failed(hr))
                 return false;
 
-            _processorLimit = processorCount;
+            _residency.Limit = (int)processorCount;
             return true;
         }
 
@@ -2320,6 +2317,18 @@ namespace Brovan.Core.Emulation
                 (uint)(count * sizeof(WhvX64CpuidResult2)));
             if (WhpNative.Failed(hr))
                 Utils.LogError($"[Whp] WHvSetPartitionProperty(CpuidResultList2) failed with 0x{hr:X8}. The guest sees no hypervisor.");
+        }
+
+        private VirtualProcessor TryCreateProcessor(int index)
+        {
+            try
+            {
+                return CreateProcessor((uint)index);
+            }
+            catch (WhpException)
+            {
+                return null;
+            }
         }
 
         private unsafe VirtualProcessor CreateProcessor(uint index)
@@ -2408,14 +2417,14 @@ namespace Brovan.Core.Emulation
             QueueCsSs(vp, _userCodeSegment, _userDataSegment);
         }
 
-        public bool SupportsThreadResidency => _processorLimit > 1;
+        public bool SupportsThreadResidency => _residency.Limit > 1;
 
-        public int ProcessorLimit => (int)_processorLimit;
+        public int ProcessorLimit => _residency.Limit;
 
         public bool IsThreadResident(uint threadId)
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            return _threadProcessors.ContainsKey(threadId);
+            return _residency.TryGet(threadId, out _);
         }
 
         public bool TryBindThread(uint threadId)
@@ -2424,55 +2433,31 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck() || threadId == 0)
                 return false;
 
-            if (_threadProcessors.ContainsKey(threadId))
+            if (_residency.TryGet(threadId, out _))
                 return true;
+            if (_residency.TryBind(threadId) is not VirtualProcessor vp)
+                return false;
 
-            VirtualProcessor vp;
-            if (_idleProcessors.Count != 0)
-            {
-                vp = _idleProcessors.Pop();
-            }
-            else
-            {
-                if ((uint)_pool.Count >= _processorLimit)
-                    return false;
-
-                try
-                {
-                    vp = CreateProcessor((uint)_pool.Count);
-                }
-                catch (WhpException)
-                {
-                    _processorLimit = (uint)_pool.Count;
-                    return false;
-                }
-            }
-
-            vp.ThreadId = threadId;
             ResetProcessorCache(vp);
-            _threadProcessors[threadId] = vp;
             return true;
         }
 
         public void UnbindThread(uint threadId)
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            if (!_threadProcessors.Remove(threadId, out VirtualProcessor vp))
+            if (_residency.Unbind(threadId) is not VirtualProcessor vp)
                 return;
 
             // A completion the next thread on this processor would finish against the wrong page.
             AbandonSteppedCompletion(vp);
             vp.StopRequested = false;
             vp.SingleStepRequested = false;
-            vp.ThreadId = 0;
-            vp.Binding++;
-            _idleProcessors.Push(vp);
         }
 
         public void SelectThread(uint threadId)
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            ProcessorPool.Select(_threadProcessors.TryGetValue(threadId, out VirtualProcessor vp) ? vp : _pool[(int)SharedVpIndex]);
+            ProcessorPool.Select(_residency.TryGet(threadId, out GuestProcessor vp) ? vp : _pool[(int)SharedVpIndex]);
         }
 
         private unsafe void InitializeVirtualProcessorState(VirtualProcessor vp)

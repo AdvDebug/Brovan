@@ -105,7 +105,6 @@ namespace Brovan.Core.Emulation
             public IntPtr RunPtr;
             public readonly object RegisterLock = new();
             public byte[] XsaveImage;
-            public uint ThreadId;
             public ulong GdtPageGpa;
             public ulong TssPageGpa;
             public ulong SyscallStubGpa;
@@ -168,9 +167,7 @@ namespace Brovan.Core.Emulation
 
         // One vCPU per guest thread. A thread that cannot get one waits.
         private readonly ProcessorPool _pool;
-        private readonly Stack<VirtualProcessor> _idleProcessors = new();
-        private readonly Dictionary<uint, VirtualProcessor> _threadProcessors = new();
-        private int _processorLimit;
+        private readonly ProcessorResidency _residency;
 
         private VirtualProcessor CurrentVp => (VirtualProcessor)_pool.Current;
 
@@ -242,6 +239,7 @@ namespace Brovan.Core.Emulation
                 throw new KvmException("KVM backend only supports x86 32-bit and x86-64 guests.");
 
             _pool = new ProcessorPool(this);
+            _residency = new ProcessorResidency(_pool, TryCreateProcessor);
             _gate = new GuestEntryGate(this, _pool);
             _deadlines = new SliceDeadlines(_pool, processor => KickProcessor((VirtualProcessor)processor), "KvmSliceDeadlines");
             _paging = new GuestPaging(this, _gate, _mappedPages);
@@ -1502,9 +1500,8 @@ namespace Brovan.Core.Emulation
         {
             if (Disposed || Disposing) return;
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            if (!_threadProcessors.TryGetValue(threadId, out VirtualProcessor vp)) return;
-
-            _pool.Stop(vp);
+            if (_residency.TryGet(threadId, out GuestProcessor vp))
+                _pool.Stop(vp);
         }
 
         public void StopAllProcessors()
@@ -1696,8 +1693,7 @@ namespace Brovan.Core.Emulation
                         vp.Fd = -1;
                     }
                 }
-                _idleProcessors.Clear();
-                _threadProcessors.Clear();
+                _residency.Clear();
 
                 using (_paging.LockMappings())
                     _frees.CompletePassed(true);
@@ -2194,8 +2190,8 @@ namespace Brovan.Core.Emulation
                 throw new KvmException("KVM_CAP_SYNC_REGS with register and segment sync is required (Linux 4.18 or later).");
 
             int maxVcpus = KvmNative.ioctl(_systemFd, KvmConstants.KvmIoCheckExtension, KvmConstants.CapMaxVcpus);
-            _processorLimit = maxVcpus <= 0 ? 1 : Math.Min(maxVcpus, MaxVirtualProcessors);
-            _processorLimit = Math.Max(1, Math.Min(_processorLimit, ReserveFileDescriptors()));
+            int limit = maxVcpus <= 0 ? 1 : Math.Min(maxVcpus, MaxVirtualProcessors);
+            _residency.Limit = Math.Max(1, Math.Min(limit, ReserveFileDescriptors()));
 
             _runMmapSize = KvmNative.ioctl(_systemFd, KvmConstants.KvmIoGetVcpuMmapSize, IntPtr.Zero);
             if (_runMmapSize <= 0)
@@ -2241,6 +2237,18 @@ namespace Brovan.Core.Emulation
                 Arg0 = KvmConstants.QuirkSlotZapAll,
             };
             KvmNative.ioctl(_partitionFd, KvmConstants.KvmIoEnableCap, ref cap);
+        }
+
+        private VirtualProcessor TryCreateProcessor(int index)
+        {
+            try
+            {
+                return CreateProcessor(index);
+            }
+            catch (KvmException)
+            {
+                return null;
+            }
         }
 
         private VirtualProcessor CreateProcessor(int index)
@@ -2485,14 +2493,14 @@ namespace Brovan.Core.Emulation
             }
         }
 
-        public bool SupportsThreadResidency => _processorLimit > 1;
+        public bool SupportsThreadResidency => _residency.Limit > 1;
 
-        public int ProcessorLimit => _processorLimit;
+        public int ProcessorLimit => _residency.Limit;
 
         public bool IsThreadResident(uint threadId)
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            return _threadProcessors.ContainsKey(threadId);
+            return _residency.TryGet(threadId, out _);
         }
 
         public bool TryBindThread(uint threadId)
@@ -2501,53 +2509,26 @@ namespace Brovan.Core.Emulation
             if (DisposedCheck() || threadId == 0)
                 return false;
 
-            if (_threadProcessors.ContainsKey(threadId))
+            if (_residency.TryGet(threadId, out _))
                 return true;
+            if (_residency.TryBind(threadId) is not VirtualProcessor vp)
+                return false;
 
-            VirtualProcessor vp;
-            if (_idleProcessors.Count != 0)
-            {
-                vp = _idleProcessors.Pop();
-            }
-            else
-            {
-                if (_pool.Count >= _processorLimit)
-                    return false;
-
-                try
-                {
-                    vp = CreateProcessor(_pool.Count);
-                }
-                catch (KvmException)
-                {
-                    _processorLimit = _pool.Count;
-                    return false;
-                }
-            }
-
-            if (vp.ThreadId != threadId)
-                LeaveThread(vp);
-            vp.ThreadId = threadId;
-            _threadProcessors[threadId] = vp;
+            LeaveThread(vp);
             return true;
         }
 
         public void UnbindThread(uint threadId)
         {
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            if (!_threadProcessors.Remove(threadId, out VirtualProcessor vp))
-                return;
-
-            vp.ThreadId = 0;
-            vp.Binding++;
-            _idleProcessors.Push(vp);
+            _residency.Unbind(threadId);
         }
 
         public void SelectThread(uint threadId)
         {
             if (Disposed || Disposing) return;
             using RankedLock.Scope mappingHold = _paging.LockMappings();
-            VirtualProcessor vp = _threadProcessors.TryGetValue(threadId, out VirtualProcessor bound) ? bound : (VirtualProcessor)_pool[0];
+            VirtualProcessor vp = (VirtualProcessor)(_residency.TryGet(threadId, out GuestProcessor bound) ? bound : _pool[0]);
             if (vp.ThreadId != threadId)
             {
                 LeaveThread(vp);
