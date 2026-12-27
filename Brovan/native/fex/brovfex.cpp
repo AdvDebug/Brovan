@@ -294,6 +294,8 @@ struct Context final : public FEXCore::HLE::SyscallHandler {
     brovmem_lock();
     const int Status = brovmem_mark_code(Start, Length);
     brovmem_unlock();
+    // A host writer stores its bytes and then reads the mark. A compile marks and then reads the bytes.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     if (Status != BROVMEM_OK) {
       // A writable code page could leave stale translations.
       LogMan::Msg::EFmt("Write could not be taken from code at 0x{:x}", Start);
