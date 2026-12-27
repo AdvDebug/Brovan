@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define BROV_FEX_ABI_VERSION 6u
+#define BROV_FEX_ABI_VERSION 7u
 
 enum {
     BROV_FEX_OK = 0,
@@ -69,7 +69,22 @@ struct brov_fex_config {
     uint64_t guest_tsc_hz;
     /* 64 for an x86-64 guest, 32 for an x86 guest. FEX has one mode per process. */
     uint32_t guest_bits;
-    uint32_t reserved;
+    /* The most ranges and places the context holds of brov_fex_set_ordered_places. */
+    uint32_t ordered_limit;
+};
+
+/* Offsets from the image base. */
+struct brov_fex_ordered_range {
+    uint32_t begin;
+    uint32_t size;
+};
+
+enum {
+    BROV_FEX_ORDERED_HELD = 0,
+    BROV_FEX_ORDERED_UNMAPPED = 1,
+    BROV_FEX_ORDERED_WRITABLE = 2,
+    BROV_FEX_ORDERED_WRITTEN = 3,
+    BROV_FEX_ORDERED_COUNT = 4
 };
 
 struct brov_fex_cpuid_leaf {
@@ -147,9 +162,17 @@ int brov_fex_set_interrupt_gates(struct brov_fex_context *context, const uint64_
 int brov_fex_set_cycle_counter(struct brov_fex_context *context, int64_t host_start, int64_t host_frequency,
                                int64_t qpc_frequency, uint64_t tsc_per_qpc, int64_t skew_counts);
 
-/* Revoking execute also drops translated code. */
+/* Revoking execute also drops translated code and the ordered places of the range. */
 int brov_fex_set_executable(struct brov_fex_context *context, uint64_t guest, uint64_t size, int executable);
 int brov_fex_invalidate(struct brov_fex_context *context, uint64_t guest, uint64_t size);
+/* In the ranges only the listed places keep the x86 memory order. places is sorted. BROV_FEX_FAILED means the limit. */
+/* The caller holds its mapping lock from the check that the guest cannot write the ranges until this returns. */
+int brov_fex_set_ordered_places(struct brov_fex_context *context, uint64_t image, const struct brov_fex_ordered_range *ranges,
+                                uint32_t range_count, const uint32_t *places, uint32_t place_count);
+/* Call before the guest can write the range. */
+int brov_fex_drop_ordered_places(struct brov_fex_context *context, uint64_t guest, uint64_t size);
+/* What the context holds, and how often it dropped something for each reason. */
+int brov_fex_ordered_counts(struct brov_fex_context *context, uint64_t counts[BROV_FEX_ORDERED_COUNT]);
 /* Under the caller's mapping lock, invalidate every view of the code page and clear the mark. */
 int brov_fex_smc(struct brov_fex_context *context, uint64_t guest);
 /* After a host write, invalidate code through all aliases under the caller's mapping lock. */

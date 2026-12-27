@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation
     {
         private const string Library = "libbrovanfex.so";
 
-        public const uint AbiVersion = 6;
+        public const uint AbiVersion = 7;
 
         public const int Ok = 0;
         public const int Failed = 1;
@@ -34,6 +34,12 @@ namespace Brovan.Core.Emulation
         public const int SmcAlready = 2;
         public const int SmcFailed = 3;
 
+        public const int OrderedHeld = 0;
+        public const int OrderedUnmapped = 1;
+        public const int OrderedWritable = 2;
+        public const int OrderedWritten = 3;
+        public const int OrderedCount = 4;
+
         public enum Register : uint
         {
             Rax = 0, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi,
@@ -55,7 +61,7 @@ namespace Brovan.Core.Emulation
             public uint ProcessorId;
             public ulong GuestTscHz;
             public uint GuestBits;
-            public uint Reserved;
+            public uint OrderedLimit;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -105,6 +111,16 @@ namespace Brovan.Core.Emulation
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         public static extern int brov_fex_invalidate(IntPtr context, ulong guest, ulong size);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        public static extern unsafe int brov_fex_set_ordered_places(IntPtr context, ulong image, OrderedRange* ranges, uint rangeCount,
+            uint* places, uint placeCount);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int brov_fex_drop_ordered_places(IntPtr context, ulong guest, ulong size);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        public static extern unsafe int brov_fex_ordered_counts(IntPtr context, ulong* counts);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         public static extern int brov_fex_smc(IntPtr context, ulong guest);

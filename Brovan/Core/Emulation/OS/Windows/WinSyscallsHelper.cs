@@ -5745,6 +5745,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Module.CanonicalImagePath = CanonicalPath;
             Module.ImageSectionId = ImageSectionId;
             WinImageView View = new WinImageView(Module.MappedBase, Module.SizeOfImage, ImageSectionId, CanonicalPath, GuestPath, Module);
+            // An unmap finds only tracked views, so until then no other image can take this address.
+            ImageOrderList.Publish(Emulator, Module);
             TrackSectionRange(View.Base, View.Size, SectionRangeKind.Image, Image: View);
             Direct3DRuntimeChoice.NoteImageMapped(this, GuestPath);
         }

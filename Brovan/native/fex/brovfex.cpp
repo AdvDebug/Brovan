@@ -12,9 +12,11 @@
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/FPState.h>
+#include <FEXCore/Utils/IntervalList.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/LongJump.h>
 #include <FEXCore/Utils/TypeDefines.h>
+#include <FEXCore/fextl/set.h>
 
 #include <algorithm>
 #include <asm/sigcontext.h>
@@ -256,6 +258,9 @@ struct Context final : public FEXCore::HLE::SyscallHandler {
   bool ReducedX87 {};
   uint32_t ProcessorId {};
   uint64_t GuestTscHz {};
+  uint32_t OrderedLimit {};
+  // Under the code invalidation mutex.
+  uint64_t OrderedDropped[BROV_FEX_ORDERED_COUNT] {};
   uint64_t CycleOffset {};
   uint64_t Gates[4] {};
   std::vector<brov_fex_cpuid_leaf> Leaves;
@@ -287,6 +292,11 @@ struct Context final : public FEXCore::HLE::SyscallHandler {
     for (auto* P : Processors) {
       Fex->InvalidateThreadCachedCodeRange(P->Thread, Start, Length);
     }
+  }
+
+  // Under the code invalidation mutex. Translations stay, because they still belong to the bytes they came from.
+  void DropOrderedLocked(uint64_t Start, uint64_t Length, int Reason) {
+    OrderedDropped[Reason] += Fex->RemoveForceTSOInformation(Start, Length);
   }
 
   // Called while a compile holds the code invalidation mutex.
@@ -940,6 +950,7 @@ BROV_FEX_EXPORT brov_fex_context* brov_fex_context_create(const brov_fex_config*
   C->AddressBits = Config->address_bits;
   C->ProcessorId = Config->processor_id;
   C->GuestTscHz = Config->guest_tsc_hz;
+  C->OrderedLimit = Config->ordered_limit;
   C->ReducedX87 = (Config->flags & BROV_FEX_CONFIG_X87_REDUCED) != 0;
   C->Unaligned = (Config->flags & BROV_FEX_CONFIG_TSO) ? FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier :
                                                          FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::NonAtomic;
@@ -1017,6 +1028,9 @@ BROV_FEX_EXPORT int brov_fex_set_executable(brov_fex_context* Handle, uint64_t G
     return BROV_FEX_INVALID;
   }
   std::unique_lock Lock(C->Fex->GetCodeInvalidationMutex());
+  if (!Executable) {
+    C->DropOrderedLocked(Guest, Size, BROV_FEX_ORDERED_UNMAPPED);
+  }
   auto& Map = C->Executable;
   auto It = Map.upper_bound(Guest);
   if (It != Map.begin()) {
@@ -1097,6 +1111,54 @@ int SmcState(int State) {
 } // namespace
 
 // Lock order: caller's mapping lock, code invalidation mutex, window lock.
+BROV_FEX_EXPORT int brov_fex_set_ordered_places(brov_fex_context* Handle, uint64_t Image, const brov_fex_ordered_range* Ranges,
+                                                uint32_t RangeCount, const uint32_t* Places, uint32_t PlaceCount) {
+  auto* C = reinterpret_cast<Context*>(Handle);
+  if (!C || (RangeCount && !Ranges) || (PlaceCount && !Places)) {
+    return BROV_FEX_INVALID;
+  }
+  const uint64_t Added = uint64_t(RangeCount) + PlaceCount;
+  if (Added > C->OrderedLimit) {
+    return BROV_FEX_FAILED;
+  }
+  FEXCore::IntervalList<uint64_t> Covered;
+  for (uint32_t i = 0; i < RangeCount; i++) {
+    const uint64_t Begin = Image + Ranges[i].begin;
+    Covered.Insert({Begin, Begin + Ranges[i].size});
+  }
+  fextl::set<uint64_t> Ordered;
+  for (uint32_t i = 0; i < PlaceCount; i++) {
+    Ordered.emplace_hint(Ordered.end(), Image + Places[i]);
+  }
+  std::unique_lock Lock(C->Fex->GetCodeInvalidationMutex());
+  if (C->Fex->ForceTSOInformationSize() + Added > C->OrderedLimit) {
+    return BROV_FEX_FAILED;
+  }
+  C->Fex->AddForceTSOInformation(Covered, std::move(Ordered));
+  return BROV_FEX_OK;
+}
+
+BROV_FEX_EXPORT int brov_fex_drop_ordered_places(brov_fex_context* Handle, uint64_t Guest, uint64_t Size) {
+  auto* C = reinterpret_cast<Context*>(Handle);
+  if (!C || !Size || Guest + Size < Guest) {
+    return BROV_FEX_INVALID;
+  }
+  std::unique_lock Lock(C->Fex->GetCodeInvalidationMutex());
+  C->DropOrderedLocked(Guest, Size, BROV_FEX_ORDERED_WRITABLE);
+  return BROV_FEX_OK;
+}
+
+BROV_FEX_EXPORT int brov_fex_ordered_counts(brov_fex_context* Handle, uint64_t* Counts) {
+  auto* C = reinterpret_cast<Context*>(Handle);
+  if (!C || !Counts) {
+    return BROV_FEX_INVALID;
+  }
+  std::unique_lock Lock(C->Fex->GetCodeInvalidationMutex());
+  std::copy(std::begin(C->OrderedDropped), std::end(C->OrderedDropped), Counts);
+  Counts[BROV_FEX_ORDERED_HELD] = C->Fex->ForceTSOInformationSize();
+  return BROV_FEX_OK;
+}
+
 int Context::HandleSmc(uint64_t Guest, bool GuestWrite) {
   brovmem_lock();
   int State = brovmem_code_views(Guest, GuestWrite, nullptr, nullptr);
@@ -1114,9 +1176,11 @@ int Context::HandleSmc(uint64_t Guest, bool GuestWrite) {
   }
   // Invalidate every translation before restoring write access.
   for (uint32_t i = 0; i < Views.Count; i++) {
+    DropOrderedLocked(Views.Pages[i], FEXCore::Utils::FEX_PAGE_SIZE, BROV_FEX_ORDERED_WRITTEN);
     InvalidateLocked(Views.Pages[i], FEXCore::Utils::FEX_PAGE_SIZE);
   }
   for (uint64_t Page : Views.More) {
+    DropOrderedLocked(Page, FEXCore::Utils::FEX_PAGE_SIZE, BROV_FEX_ORDERED_WRITTEN);
     InvalidateLocked(Page, FEXCore::Utils::FEX_PAGE_SIZE);
   }
   brovmem_lock();

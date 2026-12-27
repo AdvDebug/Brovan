@@ -49,6 +49,9 @@ namespace Brovan.Core.Emulation
         public bool QueryWrites(ulong address, ulong pageCount, Span<ulong> written) => Inner.QueryWrites(address, pageCount, written);
         public bool ResetWrites(ulong address, ulong pageCount, ReadOnlySpan<ulong> pages) => Inner.ResetWrites(address, pageCount, pages);
         public bool InvalidateCodeRange(ulong address, ulong size) => Inner.InvalidateCodeRange(address, size);
+        public bool WantsOrderedPlaces => Inner.WantsOrderedPlaces;
+        public bool SetOrderedPlaces(ulong imageBase, ReadOnlySpan<OrderedRange> ranges, ReadOnlySpan<uint> places)
+            => Inner.SetOrderedPlaces(imageBase, ranges, places);
         public IntPtr GetHostPointer(ulong address, ulong size) => Inner.GetHostPointer(address, size);
         public bool MirrorHostMemory(ulong address, ulong size, IntPtr hostPointer, MemoryProtection protection, out ulong token)
             => Inner.MirrorHostMemory(address, size, hostPointer, protection, out token);

@@ -35,6 +35,8 @@ namespace Brovan.Core.Emulation
     {
         private const ulong PageSize = 0x1000;
         private const ulong PageMask = PageSize - 1;
+
+        private static readonly bool OrderListsDisabled = Environment.GetEnvironmentVariable("BROVAN_NO_ORDER_LISTS") == "1";
         private const int HostRead = 1;
         private const int HostWrite = 2;
         private const ulong TrapFlag = 0x100;
@@ -147,7 +149,9 @@ namespace Brovan.Core.Emulation
                     ProcessorId = 0,
                     GuestTscHz = guestCyclesPerSecond,
                     GuestBits = mode == Mode.MODE_64 ? 64u : 32u,
+                    OrderedLimit = MemoryBudget.OrderedPlaces,
                 };
+                WantsOrderedPlaces = count > 1 && !OrderListsDisabled;
                 byte[] error = new byte[256];
                 _context = FexNative.brov_fex_context_create(in config, error, (uint)error.Length);
                 if (_context == IntPtr.Zero)
@@ -663,6 +667,12 @@ namespace Brovan.Core.Emulation
 
         private bool ProtectMapped(ulong address, ulong size, MemoryProtection protection)
         {
+            // Before the page becomes writable, or another processor could translate new bytes with the old list. Without
+            // execute, ApplyView drops the list the same way.
+            if (WantsOrderedPlaces && (GuestPagePermissions.FromProtection(protection) & GuestPagePermission.WriteExecute) == GuestPagePermission.WriteExecute
+                && FexNative.brov_fex_drop_ordered_places(_context, address, size) != FexNative.Ok)
+                return Fail(BackendError.InternalError);
+
             ulong start = address;
             ulong end = address + size;
             while (start < end)
@@ -767,6 +777,81 @@ namespace Brovan.Core.Emulation
 
         public bool InvalidateCodeRange(ulong address, ulong size)
             => !Disposed && size != 0 && FexNative.brov_fex_invalidate(_context, address, size) == FexNative.Ok;
+
+        internal bool WantsOrderedPlaces { get; }
+
+        internal bool SetOrderedPlaces(ulong imageBase, ReadOnlySpan<OrderedRange> ranges, ReadOnlySpan<uint> places)
+        {
+            t_error = BackendError.None;
+            if (!WantsOrderedPlaces)
+                return false;
+
+            using RankedLock.Scope hold = _pages.LockMappings();
+            if (WindowCheck())
+                return false;
+
+            List<OrderedRange> kept = new List<OrderedRange>(ranges.Length);
+            foreach (OrderedRange range in ranges)
+            {
+                ulong begin = imageBase + range.Begin;
+                ulong end = begin + range.Size;
+                ulong run = begin;
+                for (ulong page = begin & ~PageMask; page < end; page += PageSize)
+                {
+                    if (_pages.TryLookupPage(page, out GuestPage held)
+                        && (held.Permissions & GuestPagePermission.WriteExecute) == GuestPagePermission.Execute)
+                        continue;
+
+                    if (run < page)
+                        kept.Add(new OrderedRange((uint)(run - imageBase), (uint)(page - run)));
+                    run = page + PageSize;
+                }
+
+                if (run < end)
+                    kept.Add(new OrderedRange((uint)(run - imageBase), (uint)(end - run)));
+            }
+
+            int status;
+            fixed (OrderedRange* first = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(kept))
+            fixed (uint* place = places)
+                status = FexNative.brov_fex_set_ordered_places(_context, imageBase, first, (uint)kept.Count, place, (uint)places.Length);
+            OrderStats.Note(_context, status == FexNative.Ok);
+            return status == FexNative.Ok;
+        }
+
+        private static class OrderStats
+        {
+            private static readonly PeriodicStats Log = new PeriodicStats("BROVAN_FEX_ORDER_STATS", "FEX order lists:", Describe, 1);
+            private static long s_taken;
+            private static long s_refused;
+            private static IntPtr s_context;
+
+            // Under the mapping lock.
+            public static void Note(IntPtr context, bool taken)
+            {
+                if (!Log.Enabled)
+                    return;
+                if (taken)
+                    s_taken++;
+                else
+                    s_refused++;
+                s_context = context;
+                Log.Tick();
+            }
+
+            private static void Describe(StringBuilder sb)
+            {
+                ulong* counts = stackalloc ulong[FexNative.OrderedCount];
+                if (FexNative.brov_fex_ordered_counts(s_context, counts) != FexNative.Ok)
+                    return;
+                sb.Append(" images=").Append(s_taken)
+                    .Append(" overLimit=").Append(s_refused)
+                    .Append(" held=").Append(counts[FexNative.OrderedHeld])
+                    .Append(" droppedUnmapped=").Append(counts[FexNative.OrderedUnmapped])
+                    .Append(" droppedWritable=").Append(counts[FexNative.OrderedWritable])
+                    .Append(" droppedWritten=").Append(counts[FexNative.OrderedWritten]);
+            }
+        }
 
         public bool IsRangeMapped(ulong address, ulong size) => !Disposed && _pages.IsRangeMapped(address, size);
 

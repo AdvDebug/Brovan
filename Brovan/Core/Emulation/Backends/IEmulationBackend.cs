@@ -76,6 +76,8 @@ namespace Brovan.Core.Emulation
         Table,
     }
 
+    public readonly record struct OrderedRange(uint Begin, uint Size);
+
     // A leaf that is not in the table answers zeros.
     public readonly record struct CpuIdLeaf(uint Leaf, uint SubLeaf, bool UsesSubLeaf, uint Eax, uint Ebx, uint Ecx, uint Edx);
 
@@ -1577,6 +1579,11 @@ namespace Brovan.Core.Emulation
         /// Discards any cached translation of the range. Only a translating backend has work to do here.
         /// </summary>
         bool InvalidateCodeRange(ulong address, ulong size) => true;
+
+        bool WantsOrderedPlaces => false;
+
+        // Offsets from the image base, with the places sorted. The backend forgets a page once the guest can write to it.
+        bool SetOrderedPlaces(ulong imageBase, ReadOnlySpan<OrderedRange> ranges, ReadOnlySpan<uint> places) => false;
 
         bool MapMmio(ulong address, ulong size, MmioReadCallback read, MmioWriteCallback write) => false;
 
