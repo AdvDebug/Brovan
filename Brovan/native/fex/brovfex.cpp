@@ -291,6 +291,10 @@ struct Context final : public FEXCore::HLE::SyscallHandler {
 
   // Called while a compile holds the code invalidation mutex.
   void MarkGuestExecutableRange(InternalThreadState*, uint64_t Start, uint64_t Length) override {
+    // No view reaches past the window, so a page there has no write access to take. A fetch from it faults.
+    if (AddressBits && Start >> AddressBits) {
+      return;
+    }
     brovmem_lock();
     const int Status = brovmem_mark_code(Start, Length);
     brovmem_unlock();
@@ -601,6 +605,13 @@ bool HandleSignal(int Signal, siginfo_t* Info, ucontext_t* Uc) {
   }
 
   Processor* P = FindRunning(Mc.regs[StateRegister]);
+  // An empty L1 or call-ret entry holds guest address 0 and host address 0, so a guest jump to 0 can land here.
+  // The count is not 0 while the dispatcher runs C++ code.
+  if (P && Signal == SIGSEGV && Mc.pc == 0 && P->Frame->State.DeferredSignalRefCount.Load() == 0) {
+    P->Frame->State.rip = 0;
+    Mc.pc = P->Frame->Pointers.DispatcherLoopTop;
+    return true;
+  }
   if (!P || !P->Ctx->Fex->IsAddressInCodeBuffer(P->Thread, Mc.pc)) {
     return false;
   }
