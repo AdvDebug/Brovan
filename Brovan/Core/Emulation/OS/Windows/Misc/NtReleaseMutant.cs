@@ -60,11 +60,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Status == NTSTATUS.STATUS_RETRY)
                 return Instance.WinHelper.TryRetrySyscallAfterSlice(0) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
 
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
+
             // NT ignores a fault on this write once the mutant has changed.
-            if (Status == NTSTATUS.STATUS_SUCCESS && PreviousCountPtr != 0)
+            if (PreviousCountPtr != 0)
                 Instance._emulator.WriteMemory(PreviousCountPtr, PreviousCount);
 
-            return Status;
+            if (Mutex.Signaled && Instance.WakeWaitersForObject(Mutex))
+                Instance.LimitSliceAfterWake();
+
+            return NTSTATUS.STATUS_SUCCESS;
         }
 
         internal static NTSTATUS Release(WinMutex Mutex, uint ThreadId, out int PreviousCount)

@@ -26,6 +26,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             WorkerFactoryHelper.EnsureWorkerThreads(Instance, Factory);
+            if (Instance.WakeWaitersForObject(Factory.Completion))
+                Instance.LimitSliceAfterWake();
+
             return NTSTATUS.STATUS_SUCCESS;
         }
     }
