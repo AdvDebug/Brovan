@@ -150,6 +150,9 @@ namespace Brovan.Core.Emulation
 
         // Core sends this vector down the syscall path, not the interrupt path.
         uint SyscallGateVector => uint.MaxValue;
+
+        // The guest kernel reads x86 arguments only where the WOW64 gate puts them.
+        bool PassesArgumentsToGuestKernel(BinaryEmulator Instance) => true;
         bool TryHandleSyscallGate(BinaryEmulator Instance, uint Vector) => false;
 
         // False when the thread's active wait is checked and completed from scheduler state alone, under SchedulerLock.

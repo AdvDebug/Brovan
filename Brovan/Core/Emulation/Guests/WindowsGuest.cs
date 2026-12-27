@@ -714,6 +714,8 @@ namespace Brovan.Core.Emulation.Guests
 
         public uint SyscallGateVector => 0x2E;
 
+        public bool PassesArgumentsToGuestKernel(BinaryEmulator Instance) => !Instance.IsX86Guest || !UsesDirectBlobStartup;
+
         public bool TryHandleSyscallGate(BinaryEmulator Instance, uint Vector)
         {
             if (Instance.IsX86Guest)
@@ -2853,8 +2855,7 @@ namespace Brovan.Core.Emulation.Guests
                 EnsureDirectBlobStandardHandles();
 
             WinSyscallTable = HelperFunctions.BuildWinSyscallTable(Instance._binary.Architecture);
-            // The guest kernel reads x86 arguments only where the WOW64 gate puts them.
-            WinHelper.KernelFiles = Instance.IsX86Guest && !WinHelper.X86GateArgs ? null : KernelFileTable.TryCreate(Instance);
+            WinHelper.KernelFiles = KernelFileTable.TryCreate(Instance);
             WinHelper.KernelFileReads = KernelFileReads.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileInformation = KernelFileInformation.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileVolumeInformation = KernelFileVolumeInformation.TryCreate(Instance, this, WinHelper.KernelFiles);

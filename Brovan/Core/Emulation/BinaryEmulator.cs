@@ -279,7 +279,7 @@ namespace Brovan.Core.Emulation
 
         private static readonly bool GuestKernelStats = Environment.GetEnvironmentVariable("BROVAN_GUEST_KERNEL_STATS") == "1";
 
-        internal IGuestKernel GuestKernel => Settings.GuestKernel && !_settingsObserveDispatch ? _emulator?.GuestKernel : null;
+        internal IGuestKernel GuestKernel => Settings.GuestKernel && !_settingsObserveDispatch && Guest.PassesArgumentsToGuestKernel(this) ? _emulator?.GuestKernel : null;
 
         // Dispatch is observed when host code sees each syscall or gets emulator messages. Such a run keeps the whole pass
         // under KernelLock.
