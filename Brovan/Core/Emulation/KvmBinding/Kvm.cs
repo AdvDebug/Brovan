@@ -2419,7 +2419,7 @@ namespace Brovan.Core.Emulation
             }
 
             _avxEnabled = _supportsXsave && _supportsXcrs && cpuidXsave
-                && (supportedXcr0 & KvmConstants.XcrAvxFeatures) == KvmConstants.XcrAvxFeatures;
+                && (supportedXcr0 & XsaveImage.Components) == XsaveImage.Components;
         }
 
         private void InitializeVirtualProcessorState(VirtualProcessor vp)
@@ -4213,7 +4213,7 @@ namespace Brovan.Core.Emulation
 
         private void SetXcr0(VirtualProcessor vp)
         {
-            LinuxKvmXcrs xcrs = new LinuxKvmXcrs { Count = 1, Value = KvmConstants.XcrAvxFeatures };
+            LinuxKvmXcrs xcrs = new LinuxKvmXcrs { Count = 1, Value = XsaveImage.Components };
             lock (vp.RegisterLock)
             {
                 if (KvmNative.ioctl(vp.Fd, KvmConstants.KvmIoSetXcrs, ref xcrs) < 0)
@@ -4233,24 +4233,20 @@ namespace Brovan.Core.Emulation
                 return false;
 
             VirtualProcessor vp = CurrentVp;
-            vp.XsaveImage ??= new byte[_xsaveSize];
-            int fd = vp.Fd;
-            uint getRequest = _supportsXsave2 ? KvmConstants.KvmIoGetXsave2 : KvmConstants.KvmIoGetXsave;
-
             lock (vp.RegisterLock)
             {
-                fixed (byte* image = vp.XsaveImage)
+                fixed (byte* image = vp.XsaveImage ??= new byte[_xsaveSize])
                 {
-                    if (KvmNative.ioctl(fd, getRequest, (IntPtr)image) < 0)
+                    if (!ReadXsaveImage(vp, image))
                         return false;
 
-                    ulong* xmm = (ulong*)(image + KvmConstants.XsaveXmmOffset);
+                    ulong* xmm = (ulong*)(image + XsaveImage.XmmOffset);
                     ulong* ymmHigh = (ulong*)(image + _ymmHighOffset);
-                    ulong* stateMask = (ulong*)(image + KvmConstants.XsaveHeaderOffset);
+                    ulong* stateMask = (ulong*)(image + XsaveImage.HeaderOffset);
 
                     if (!Write)
                     {
-                        bool avxLive = (*stateMask & KvmConstants.XcrAvx) != 0;
+                        bool avxLive = (*stateMask & XsaveImage.Avx) != 0;
                         for (int i = 0; i < XmmRegisterCount * 2; i++)
                         {
                             Xmm[i] = xmm[i];
@@ -4264,11 +4260,46 @@ namespace Brovan.Core.Emulation
                         xmm[i] = Xmm[i];
                         ymmHigh[i] = YmmHigh[i];
                     }
-                    *stateMask |= KvmConstants.XcrSse | KvmConstants.XcrAvx;
-                    stateMask[1] = 0;
-                    return KvmNative.ioctl(fd, KvmConstants.KvmIoSetXsave, (IntPtr)image) >= 0;
+                    return WriteXsaveImage(vp, image, XsaveImage.Sse | XsaveImage.Avx);
                 }
             }
+        }
+
+        public unsafe bool TransferX87State(ulong[] registers, ref ulong statusWord, ref ulong tagWord, bool Write)
+        {
+            if (!_supportsXsave || registers == null || registers.Length < XsaveImage.X87Values)
+                return false;
+
+            VirtualProcessor vp = CurrentVp;
+            lock (vp.RegisterLock)
+            {
+                fixed (byte* image = vp.XsaveImage ??= new byte[_xsaveSize])
+                {
+                    if (!ReadXsaveImage(vp, image))
+                        return false;
+
+                    if (!Write)
+                    {
+                        XsaveImage.ReadX87(image, registers, out statusWord, out tagWord);
+                        return true;
+                    }
+
+                    XsaveImage.WriteX87(image, registers, statusWord, tagWord);
+                    return WriteXsaveImage(vp, image, XsaveImage.X87);
+                }
+            }
+        }
+
+        // A component that the processor leaves out comes with its initial values.
+        private unsafe bool ReadXsaveImage(VirtualProcessor vp, byte* image)
+            => KvmNative.ioctl(vp.Fd, _supportsXsave2 ? KvmConstants.KvmIoGetXsave2 : KvmConstants.KvmIoGetXsave, (IntPtr)image) >= 0;
+
+        private static unsafe bool WriteXsaveImage(VirtualProcessor vp, byte* image, ulong components)
+        {
+            ulong* header = (ulong*)(image + XsaveImage.HeaderOffset);
+            header[0] |= components;
+            header[1] = 0;
+            return KvmNative.ioctl(vp.Fd, KvmConstants.KvmIoSetXsave, (IntPtr)image) >= 0;
         }
 
         /// <summary>

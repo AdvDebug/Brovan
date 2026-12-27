@@ -158,6 +158,11 @@ namespace Brovan.Core.Emulation
         public bool WriteVectorState(ulong[] xmm, ulong[] ymmHigh)
             => Inner.TransferVectorState(xmm, ymmHigh, true);
 
+        public bool ReadX87State(ulong[] registers, ref ulong statusWord, ref ulong tagWord)
+            => Inner.TransferX87State(registers, ref statusWord, ref tagWord, false);
+        public bool WriteX87State(ulong[] registers, ulong statusWord, ulong tagWord)
+            => Inner.TransferX87State(registers, ref statusWord, ref tagWord, true);
+
         public bool SupportsThreadResidency => Inner.SupportsThreadResidency;
         public int ProcessorLimit => Inner.ProcessorLimit;
         public bool TryBindThread(uint threadId) => Inner.TryBindThread(threadId);

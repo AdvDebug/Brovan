@@ -59,11 +59,6 @@ namespace Brovan.Core.Emulation
         private bool _avxEnabled;
         private ulong _cr4Protection;
         private const int XsaveImageSize = 4096;
-        private const int XsaveXmmOffset = 160;
-        private const int XsaveHeaderOffset = 512;
-        // Component 2 follows the header in both the standard and the compacted layout.
-        private const int XsaveYmmHighOffset = 576;
-        private const ulong XcrAvxFeatures = 0x7;
         private readonly GuestPaging _paging;
 
         private readonly Dictionary<ulong, InstalledMap> _activeMaps = new();
@@ -2504,7 +2499,7 @@ namespace Brovan.Core.Emulation
             if (_avxEnabled)
             {
                 names[count] = (uint)WhvRegisterName.XCr0;
-                values[count] = WhvRegisterValue.FromReg64(XcrAvxFeatures);
+                values[count] = WhvRegisterValue.FromReg64(XsaveImage.Components);
                 count++;
             }
 
@@ -4364,15 +4359,15 @@ namespace Brovan.Core.Emulation
                 {
                     uint size = 0;
                     int hr = WhpNative.WHvGetVirtualProcessorXsaveState(_partition, vp.Index, image, XsaveImageSize, &size);
-                    if (WhpNative.Failed(hr) || size < XsaveYmmHighOffset + XmmRegisterCount * 16)
+                    if (WhpNative.Failed(hr) || size < XsaveImage.Size)
                         return false;
 
-                    ulong* ymmHigh = (ulong*)(image + XsaveYmmHighOffset);
-                    ulong* stateMask = (ulong*)(image + XsaveHeaderOffset);
+                    ulong* ymmHigh = (ulong*)(image + XsaveImage.YmmHighOffset);
+                    ulong* stateMask = (ulong*)(image + XsaveImage.HeaderOffset);
 
                     if (!Write)
                     {
-                        bool avxLive = (*stateMask & 0x4) != 0;
+                        bool avxLive = (*stateMask & XsaveImage.Avx) != 0;
                         for (int i = 0; i < XmmRegisterCount * 2; i++)
                             YmmHigh[i] = avxLive ? ymmHigh[i] : 0;
                         return true;
@@ -4380,9 +4375,55 @@ namespace Brovan.Core.Emulation
 
                     for (int i = 0; i < XmmRegisterCount * 2; i++)
                         ymmHigh[i] = YmmHigh[i];
-                    *stateMask |= 0x4;
+                    *stateMask |= XsaveImage.Avx;
                     hr = WhpNative.WHvSetVirtualProcessorXsaveState(_partition, vp.Index, image, size);
                     return !WhpNative.Failed(hr);
+                }
+            }
+        }
+
+        // Follows the transfer of the vector state. An empty stack is all in the control register that goes with it.
+        public unsafe bool TransferX87State(ulong[] registers, ref ulong statusWord, ref ulong tagWord, bool Write)
+        {
+            VirtualProcessor vp = CurrentVp;
+            if (registers == null || registers.Length < XsaveImage.X87Values || vp.Running || (!vp.XmmValid && !LoadXmmRegisters(vp)))
+                return false;
+
+            ref ulong control = ref vp.Xmm[FpControlSlot].Low;
+            if (Write)
+            {
+                control = (control & ~0xFFFFFF0000UL) | (ulong)(ushort)statusWord << 16 | (ulong)XsaveImage.ShortTags(tagWord) << 32;
+                vp.XmmDirty = true;
+                if (XsaveImage.ShortTags(tagWord) == 0)
+                    return true;
+                StoreXmmRegisters(vp);
+            }
+            else if ((byte)(control >> 32) == 0)
+            {
+                Array.Clear(registers, 0, XsaveImage.X87Values);
+                statusWord = (ushort)(control >> 16);
+                tagWord = XsaveImage.FullTags(0);
+                return true;
+            }
+
+            vp.XsaveImage ??= new byte[XsaveImageSize];
+            lock (vp.RegisterLock)
+            {
+                fixed (byte* image = vp.XsaveImage)
+                {
+                    uint size = 0;
+                    int hr = WhpNative.WHvGetVirtualProcessorXsaveState(_partition, vp.Index, image, XsaveImageSize, &size);
+                    if (WhpNative.Failed(hr) || size < XsaveImage.Size)
+                        return false;
+
+                    if (!Write)
+                    {
+                        XsaveImage.ReadX87(image, registers, out statusWord, out tagWord);
+                        return true;
+                    }
+
+                    XsaveImage.WriteX87(image, registers, statusWord, tagWord);
+                    return !WhpNative.Failed(WhpNative.WHvSetVirtualProcessorXsaveState(_partition, vp.Index, image, size));
                 }
             }
         }

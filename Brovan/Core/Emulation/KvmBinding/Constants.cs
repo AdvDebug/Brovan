@@ -78,13 +78,6 @@ namespace Brovan.Core.Emulation
 
         public const ulong QuirkSlotZapAll = 1UL << 7;
 
-        public const ulong XcrX87 = 1UL << 0;
-        public const ulong XcrSse = 1UL << 1;
-        public const ulong XcrAvx = 1UL << 2;
-        public const ulong XcrAvxFeatures = XcrX87 | XcrSse | XcrAvx;
-        public const int XsaveXmmOffset = 160;
-        public const int XsaveHeaderOffset = 512;
-
         public const ulong SyncGeneralRegisters = 1UL << 0;
         public const ulong SyncSpecialRegisters = 1UL << 1;
 
