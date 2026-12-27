@@ -2857,8 +2857,11 @@ namespace Brovan.Core.Emulation.Guests
                 Direct3DRuntimeChoice.Begin(Instance, PackageIdentity != null);
             }
 
-            ulong PageSize = 0x2000;
-            PEB = Instance.MapUniqueAddress(PageSize, MemoryProtection.ReadWrite);
+            const ulong PebSpace = 0x2000;
+            bool Wow64 = Instance._binary.Architecture != BinaryArchitecture.x64;
+            PEB = Instance.MapUniqueAddress(PebSpace + (Wow64 ? NativeParametersBelow : 0), MemoryProtection.ReadWrite) + (Wow64 ? NativeParametersBelow : 0);
+            if (Wow64)
+                NativePEB = PEB - NativePebBelow;
             ProcessActivationContext = WinSxS.BuildProcessActivationContext(Instance, MainModule);
             byte[] ApiSetMapBlob = BinaryEmulator.GetApiSetMapBlob();
             if (ApiSetMapBlob.Length != 0)
@@ -3015,6 +3018,7 @@ namespace Brovan.Core.Emulation.Guests
                 {
                     ProcessParams = BuildProcessParameters32(Instance, MainModule);
                     Instance._emulator.WriteMemory(PEB + 0x10, (uint)ProcessParams);
+                    WriteNativeParameters(Instance);
 
                     Instance._emulator.WriteMemory(PEB + 0x78, (uint)HeapSegmentReserve);
                     Instance._emulator.WriteMemory(PEB + 0x7C, (uint)HeapSegmentCommit);
@@ -3066,14 +3070,15 @@ namespace Brovan.Core.Emulation.Guests
                 throw new InvalidOperationException("The startup of this process could not be published, so its creator cannot find it.");
         }
 
+        // NT: the PEB of a WOW64 process is the page after its 64-bit PEB. A creator writes fields into both PEBs and into both
+        // parameter blocks, so it gets all four addresses.
+        internal const ulong NativePebBelow = 0x1000;
+        internal const ulong NativeParametersBelow = 0x2000;
+
         private void InitializeNativePeb(BinaryEmulator Instance, WinModule MainModule)
         {
-            NativePEB = Instance.MapUniqueAddress(0x2000, MemoryProtection.ReadWrite);
-            if (NativePEB == 0)
-                return;
-
-            Instance._emulator.WriteMemoryByte(NativePEB, 0, 0x2000);
             Instance._emulator.WriteMemory(NativePEB + 0x10, MainModule.MappedBase, 8);
+            Instance._emulator.WriteMemory(NativePEB + 0x20, PEB - NativeParametersBelow, 8);
             Instance._emulator.WriteMemory(NativePEB + 0x68, ApiSetMap, 8);
             Instance._emulator.WriteMemory(NativePEB + 0xB8, WinSysHelper.HostProcessorCount(64), 4);
             Instance._emulator.WriteMemory(NativePEB + 0xC0, CriticalSectionTimeout, 8);
@@ -3084,6 +3089,60 @@ namespace Brovan.Core.Emulation.Guests
             Instance._emulator.WriteMemory(NativePEB + 0x124, WindowsVersionInfo.PlatformIdWin32Nt, 4);
             Instance._emulator.WriteMemory(NativePEB + 0x2C0, WinToken.InteractiveSessionId, 4);
             Instance._emulator.WriteMemory(NativePEB + WinSxS.PebActivationContextData64, ProcessActivationContext, 8);
+        }
+
+        // RTL_USER_PROCESS_PARAMETERS, the offsets of the 32-bit and the 64-bit layout.
+        private static readonly (int Narrow, int Wide)[] ParameterStrings =
+        {
+            (0x24, 0x38), (0x30, 0x50), (0x38, 0x60), (0x40, 0x70), (0x70, 0xB0), (0x78, 0xC0), (0x80, 0xD0), (0x88, 0xE0),
+        };
+
+        private static readonly (int Narrow, int Wide)[] ParameterHandles =
+        {
+            (0x10, 0x10), (0x18, 0x20), (0x1C, 0x28), (0x20, 0x30), (0x2C, 0x48),
+        };
+
+        // The flags, the console flags, the fields from StartingX to ShowWindowFlags, and the process group.
+        private static readonly (int Narrow, int Wide, int Count)[] ParameterWords =
+        {
+            (0x08, 0x08, 2), (0x14, 0x18, 1), (0x4C, 0x88, 9), (0x29C, 0x408, 1),
+        };
+
+        private void WriteNativeParameters(BinaryEmulator Instance)
+        {
+            const int WideSize = 0x410;
+            byte[] Narrow = new byte[Instance.ReadMemoryUInt(ProcessParams)];
+            if (Narrow.Length == 0 || !Instance._emulator.ReadMemory(ProcessParams, Narrow))
+                return;
+
+            // The 32-bit loader frees its block once it has a copy, so the 64-bit block has texts of its own.
+            ulong Texts = Instance.MapUniqueAddress((ulong)Narrow.Length, MemoryProtection.ReadWrite);
+            if (Texts == 0 || !Instance._emulator.WriteMemory(Texts, Narrow))
+                return;
+
+            uint Word(int Offset) => BinaryPrimitives.ReadUInt32LittleEndian(Narrow.AsSpan(Offset));
+            ulong Moved(int Offset) => Word(Offset) == 0 ? 0 : Texts + (Word(Offset) - ProcessParams);
+
+            byte[] Wide = new byte[WideSize];
+            BinaryPrimitives.WriteUInt32LittleEndian(Wide, (uint)NativePebBelow);
+            BinaryPrimitives.WriteUInt32LittleEndian(Wide.AsSpan(4), (uint)NativePebBelow);
+
+            foreach ((int From, int To) in ParameterStrings)
+            {
+                Narrow.AsSpan(From, 4).CopyTo(Wide.AsSpan(To));
+                BinaryPrimitives.WriteUInt64LittleEndian(Wide.AsSpan(To + 8), Moved(From + 4));
+            }
+
+            // WOW64 sign extends a handle, so a pseudo handle stays one.
+            foreach ((int From, int To) in ParameterHandles)
+                BinaryPrimitives.WriteInt64LittleEndian(Wide.AsSpan(To), (int)Word(From));
+
+            foreach ((int From, int To, int Count) in ParameterWords)
+                Narrow.AsSpan(From, Count * 4).CopyTo(Wide.AsSpan(To));
+
+            BinaryPrimitives.WriteUInt64LittleEndian(Wide.AsSpan(0x80), Moved(0x48));
+            BinaryPrimitives.WriteUInt64LittleEndian(Wide.AsSpan(0x3F0), Word(0x290));
+            Instance._emulator.WriteMemory(PEB - NativeParametersBelow, Wide);
         }
 
         // The string, its terminator and the padding.

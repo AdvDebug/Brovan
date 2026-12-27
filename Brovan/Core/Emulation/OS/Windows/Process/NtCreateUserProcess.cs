@@ -405,7 +405,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Instance.WinHelper.WritePointer(ThreadHandlePtr, ThreadHandle);
 
             ulong ImageFileHandle = OpenImageFileForCreator(Instance, CreateInfo, Is64, Process);
-            WriteCreateInfoSuccess(Instance, CreateInfo, Is64, ImageFileHandle, Process.Remote.PebAddress, Process.Remote.ProcessParameters);
+            WriteCreateInfoSuccess(Instance, CreateInfo, Is64, ImageFileHandle, Process);
             if (Outputs.ClientId != 0)
             {
                 Instance.WinHelper.WritePointer(Outputs.ClientId, Process.PID);
@@ -493,8 +493,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Handle;
         }
 
-        private static void WriteCreateInfoSuccess(BinaryEmulator Instance, ulong CreateInfo, bool Is64, ulong FileHandle, ulong PebAddress, ulong ProcessParameters)
+        private static void WriteCreateInfoSuccess(BinaryEmulator Instance, ulong CreateInfo, bool Is64, ulong FileHandle, WinProcess Process)
         {
+            bool Wow64 = Process.Arch == BinaryArchitecture.x86;
+            ulong Peb = Process.Remote.PebAddress;
+            ulong Parameters = Process.Remote.ProcessParameters;
             uint StructSize = Is64 ? 0x58u : 0x48u;
             uint StateOffset = Is64 ? 0x08u : 0x04u;
             int FileHandleOffset = (Is64 ? 0x18 : 0x0C) - (int)StateOffset;
@@ -515,13 +518,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             else
                 BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(FileHandleOffset, 4), (uint)FileHandle);
 
-            BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(ParametersOffset, 8), ProcessParameters);
-            BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(PebOffset, 8), PebAddress);
+            BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(ParametersOffset, 8), Wow64 ? Peb - Guests.WindowsGuest.NativeParametersBelow : Parameters);
+            BinaryPrimitives.WriteUInt64LittleEndian(Buffer.Slice(PebOffset, 8), Wow64 ? Peb - Guests.WindowsGuest.NativePebBelow : Peb);
 
-            if (!Is64)
+            if (Wow64)
             {
-                BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(ParametersWow64Offset, 4), (uint)ProcessParameters);
-                BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(PebWow64Offset, 4), (uint)PebAddress);
+                BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(ParametersWow64Offset, 4), (uint)Parameters);
+                BinaryPrimitives.WriteUInt32LittleEndian(Buffer.Slice(PebWow64Offset, 4), (uint)Peb);
             }
 
             Instance.WriteMemory(CreateInfo + StateOffset, Buffer);

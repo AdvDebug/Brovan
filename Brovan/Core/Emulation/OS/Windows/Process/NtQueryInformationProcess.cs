@@ -503,7 +503,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Own && Process.Remote != null)
             {
                 if (Process.Remote.PebAddress != 0)
-                    Peb = Process.Remote.PebAddress;
+                    Peb = Wide && Process.Arch == BinaryArchitecture.x86 ? Process.Remote.PebAddress - Guests.WindowsGuest.NativePebBelow : Process.Remote.PebAddress;
 
                 if (Process.Remote.HasExited)
                     ExitStatus = Process.Remote.ExitCode;
