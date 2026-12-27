@@ -47,14 +47,31 @@ namespace Brovan.Android
                     return false;
 
                 int count = width * height;
-                if (count > Pixels.Length || count < Pixels.Length / 2)
-                    Pixels = new int[count];
+                int[] pixels = count > Pixels.Length || count < Pixels.Length / 2 ? new int[count] : Pixels;
+                Keep(pixels, width, height, background);
 
+                Pixels = pixels;
                 Width = width;
                 Height = height;
-                Pixels.AsSpan(0, count).Fill(background);
                 Dirty = true;
                 return true;
+            }
+
+            // NT: a window keeps its pixels when its size changes, and only the new part is erased.
+            private void Keep(int[] pixels, int width, int height, int background)
+            {
+                int keptWidth = Math.Min(width, Width);
+                int keptHeight = Math.Min(height, Height);
+                bool lastRowFirst = width > Width;
+
+                for (int i = 0; i < keptHeight; i++)
+                {
+                    int row = lastRowFirst ? keptHeight - 1 - i : i;
+                    Array.Copy(Pixels, row * Width, pixels, row * width, keptWidth);
+                    pixels.AsSpan((row * width) + keptWidth, width - keptWidth).Fill(background);
+                }
+
+                pixels.AsSpan(keptHeight * width, (height - keptHeight) * width).Fill(background);
             }
         }
 
