@@ -9,6 +9,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Brovan.Core.Emulation.OS.Windows;
+using Brovan.Core.Emulation.OS.Windows.Session;
 using Brovan.Core.Emulation.OS.Windows.Win32k;
 using Brovan.Core.Helpers;
 using Brovan.Core.Helpers.WindowsImage;
@@ -551,6 +552,9 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper.ForeignFrames.IsDue)
                 WinHelper.ForeignFrames.Service();
 
+            if (Placement.DelayMs == HostWorkDelay.Due)
+                Placement.Service(Instance);
+
             if (RemoteWindowSend.IsDue)
                 RemoteWindowSend.Service(Instance);
 
@@ -582,6 +586,8 @@ namespace Brovan.Core.Emulation.Guests
             return Instance.RefreshWindowsTimersAndWakeWaiters() || ConnectsFinished || WorkersStarted;
         }
 
+        private readonly BackgroundPlacement Placement = new BackgroundPlacement();
+
         private enum HostWork
         {
             Doorbell,
@@ -605,6 +611,7 @@ namespace Brovan.Core.Emulation.Guests
             Composition,
             WindowsTimers,
             HostInput,
+            BackgroundPlacement,
         }
 
         private static readonly string[] _hostWorkNames = Enum.GetNames<HostWork>();
@@ -657,6 +664,8 @@ namespace Brovan.Core.Emulation.Guests
                     return Instance.WindowsTimerDelayMs;
                 case HostWork.HostInput:
                     return Win32kHelper.HostInputDelayMs(Instance);
+                case HostWork.BackgroundPlacement:
+                    return Placement.DelayMs;
                 default:
                     return HostWorkDelay.Due;
             }

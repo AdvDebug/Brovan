@@ -3916,7 +3916,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private UserHandles UserHandles => _userHandles ??= CreateUserHandles();
 
         // Null without a session.
-        private SessionWindows SessionWindows;
+        internal SessionWindows SessionWindows { get; private set; }
         private const ulong UserWindowObjectSize = 0x200;
         private const ulong UserClassObjectSize = 0x100;
         private const ulong UserDesktopInfoSize = 0x48;

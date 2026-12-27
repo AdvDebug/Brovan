@@ -394,6 +394,35 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool IsGone(ulong Hwnd) => Table.IsWindowGone((uint)Hwnd);
 
+        // Also a window of this process, which Foreground leaves out.
+        internal bool TryGetFront(out ulong Hwnd, out MemberIncarnation Owner)
+        {
+            Hwnd = (uint)Volatile.Read(ref Table.Word(SessionWord.Foreground));
+            Owner = default;
+            return Hwnd != 0 && Table.TryFindOwner((ushort)Hwnd / UserHandles.BlockIndexes, out _, out Owner, out _);
+        }
+
+        // The time and the window in one word, because the foreground can change between two frames.
+        internal void NoteFrontDrew(ulong Hwnd, long Tick)
+        {
+            ref ulong Word = ref Table.Word(SessionWord.FrontDrew);
+            for (; ; )
+            {
+                ulong Seen = Volatile.Read(ref Word);
+                if ((uint)Seen == (uint)Hwnd && (int)((uint)Tick - (uint)(Seen >> 32)) <= 0)
+                    return;
+
+                if (Interlocked.CompareExchange(ref Word, (ulong)(uint)Tick << 32 | (uint)Hwnd, Seen) == Seen)
+                    return;
+            }
+        }
+
+        internal bool FrontDrewWithin(ulong Hwnd, long Milliseconds)
+        {
+            ulong Word = Volatile.Read(ref Table.Word(SessionWord.FrontDrew));
+            return (uint)Word == (uint)Hwnd && (uint)Environment.TickCount64 - (uint)(Word >> 32) < (ulong)Milliseconds;
+        }
+
         /// <returns>The slot of the process that owns the window, or -1.</returns>
         internal int SlotOf(ulong Hwnd)
             => Table.TryFindOwner((ushort)Hwnd / UserHandles.BlockIndexes, out _, out MemberIncarnation Owner, out _) ? Owner.Slot : -1;

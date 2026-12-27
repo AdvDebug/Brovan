@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -196,7 +197,7 @@ namespace Brovan.Android
         /// <summary>Keeps the calling thread off the slowest CPU cluster for the rest of its life.</summary>
         public static unsafe void PinToPerformanceCores()
         {
-            ulong mask = PerformanceCoreMask();
+            ulong mask = CoreGroups.Masks.Fast;
             if (mask == 0)
                 return;
 
@@ -208,13 +209,66 @@ namespace Brovan.Android
                 AndroidLog.Write(AndroidNative.LogInfo, $"[brovan] Guest pinned to CPU mask 0x{mask:X}.");
         }
 
-        private static ulong PerformanceCoreMask()
+        // In a class of its own, because code of every host reads IsActive.
+        private static class CoreGroups
         {
-            ulong mask = TierMask("cpu_capacity");
-            return mask != 0 ? mask : TierMask("cpufreq/cpuinfo_max_freq");
+            internal static readonly (ulong Fast, ulong Small) Masks = FindCoreGroups();
         }
 
-        private static ulong TierMask(string attribute)
+        internal static bool HasTwoCoreGroups => CoreGroups.Masks.Fast != 0 && CoreGroups.Masks.Small != 0;
+
+        // Android can leave a process only some of the fast cores. It gets all that Android allows then, not just those few.
+        internal static unsafe void PlaceProcess(bool onSmallCores, ref bool placedOnSmallCores)
+        {
+            ulong mask = 0;
+            if (AndroidNative.SchedGetAffinity(0, sizeof(ulong), &mask) != 0)
+                return;
+
+            (ulong fast, ulong small) = CoreGroups.Masks;
+            if (onSmallCores)
+            {
+                if ((mask & ~small) != 0)
+                    PlaceThreads(small);
+            }
+            else if ((mask & fast) == fast)
+            {
+                if (mask != fast)
+                    PlaceThreads(fast);
+            }
+            else if (placedOnSmallCores || (mask & ~fast) == 0)
+            {
+                PlaceThreads(fast | small);
+            }
+
+            placedOnSmallCores = onSmallCores;
+        }
+
+        // A thread takes the mask of the one that starts it, so the list is read until it has nothing new.
+        private static unsafe void PlaceThreads(ulong mask)
+        {
+            HashSet<int> seen = new HashSet<int>();
+            bool found = true;
+            while (found)
+            {
+                found = false;
+                foreach (string path in Directory.EnumerateDirectories("/proc/self/task"))
+                {
+                    if (!int.TryParse(Path.GetFileName(path.AsSpan()), out int thread) || !seen.Add(thread))
+                        continue;
+
+                    found = true;
+                    AndroidNative.SchedSetAffinity(thread, sizeof(ulong), &mask);
+                }
+            }
+        }
+
+        private static (ulong Fast, ulong Small) FindCoreGroups()
+        {
+            (ulong Fast, ulong Small) groups = CoreGroupsBy("cpu_capacity");
+            return groups.Fast != 0 ? groups : CoreGroupsBy("cpufreq/cpuinfo_max_freq");
+        }
+
+        private static (ulong Fast, ulong Small) CoreGroupsBy(string attribute)
         {
             Span<long> ranks = stackalloc long[MaximumCores];
             long slowest = long.MaxValue;
@@ -235,16 +289,19 @@ namespace Brovan.Android
             }
 
             if (slowest >= fastest)
-                return 0;
+                return default;
 
-            ulong mask = 0;
+            ulong fast = 0;
+            ulong small = 0;
             for (int cpu = 0; cpu < MaximumCores; cpu++)
             {
                 if (ranks[cpu] > slowest)
-                    mask |= 1UL << cpu;
+                    fast |= 1UL << cpu;
+                else if (ranks[cpu] > 0)
+                    small |= 1UL << cpu;
             }
 
-            return mask;
+            return (fast, small);
         }
 
         private static long ReadRank(string path)

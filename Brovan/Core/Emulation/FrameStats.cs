@@ -43,6 +43,15 @@ namespace Brovan.Core.Emulation
             Hint?.NoteFrame();
         }
 
+        internal long MillisecondsSinceFrame
+        {
+            get
+            {
+                long Last = Volatile.Read(ref LastTicks);
+                return Last == 0 ? long.MaxValue : (long)Stopwatch.GetElapsedTime(Last).TotalMilliseconds;
+            }
+        }
+
         // A present that lands during the read can leave a slot from the previous lap.
         public int Snapshot(Span<uint> Destination, out FrameSummary Summary)
         {

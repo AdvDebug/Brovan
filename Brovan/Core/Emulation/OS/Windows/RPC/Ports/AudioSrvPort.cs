@@ -728,6 +728,17 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
             return true;
         }
 
+        internal static bool HasRunningStream(BinaryEmulator Instance)
+        {
+            foreach (AudioStream Stream in Streams.Values)
+            {
+                if (Stream.Owner == Instance && Stream.Running)
+                    return true;
+            }
+
+            return false;
+        }
+
         internal static void StopStreams(BinaryEmulator Instance)
         {
             List<uint> Stopped = new List<uint>();

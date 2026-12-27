@@ -10,6 +10,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         HighestRank,
         LowestRank,
         Foreground,
+        FrontDrew,
     }
 
     /// <summary>
