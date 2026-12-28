@@ -13144,11 +13144,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             return OpenObjectHandle(Mutex, Permissions, Flags);
         }
 
-        public WinMutex? GetMutexByHandle(ulong Handle, AccessMask Purpose)
-        {
-            return HandleManager.GetObjectByHandle<WinMutex>(Handle, HandleType.MutexHandle, Purpose);
-        }
-
         public void AbandonMutexesOwnedByThread(uint ThreadId)
         {
             if (ThreadId == 0)
