@@ -91,7 +91,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         if (AffinityMask == 0 || (AffinityMask & ~Instance.WinHelper.ProcessAffinityMask) != 0)
                             return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-                        Thread.AffinityMask = AffinityMask;
+                        Instance.SetThreadAffinity(Thread, AffinityMask);
                         return NTSTATUS.STATUS_SUCCESS;
                     }
 
@@ -112,7 +112,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                         if (Group != 0 || AffinityMask == 0 || (AffinityMask & ~Instance.WinHelper.ProcessAffinityMask) != 0)
                             return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-                        Thread.AffinityMask = AffinityMask;
+                        Instance.SetThreadAffinity(Thread, AffinityMask);
                         return NTSTATUS.STATUS_SUCCESS;
                     }
 

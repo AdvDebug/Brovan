@@ -169,6 +169,10 @@ namespace Brovan.Core.Emulation
         public void UnbindThread(uint threadId) => Inner.UnbindThread(threadId);
         public bool IsThreadResident(uint threadId) => Inner.IsThreadResident(threadId);
         public void SelectThread(uint threadId) => Inner.SelectThread(threadId);
+
+        public int? ProcessorIndex => Inner.ProcessorIndex;
+
+        public void SetProcessorNumber(int own, int number) => Inner.SetProcessorNumber(own, number);
         public bool TryLimitSlice(int microseconds) => Inner.TryLimitSlice(microseconds);
         public void UseHost(IBackendHost host) => Inner.UseHost(host);
         public void StopThread(uint threadId) => Inner.StopThread(threadId);

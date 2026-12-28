@@ -104,6 +104,7 @@ namespace Brovan.Core.Emulation
         public const uint MsrStar = 0xC0000081;
         public const uint MsrLstar = 0xC0000082;
         public const uint MsrCstar = 0xC0000083;
+        public const uint MsrTscAux = 0xC0000103;
         public const uint MsrSyscallMask = 0xC0000084;
         public const uint MsrEfer = 0xC0000080;
 

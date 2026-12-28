@@ -20,6 +20,23 @@ namespace Brovan.Core.Emulation
         public ulong SyscallStubGpa;
         public IntPtr SyscallSpill;
 
+        private readonly long[] _numbers = new long[2];
+
+        public int Number
+        {
+            get => (int)Volatile.Read(ref NumberCell(0));
+            set => Volatile.Write(ref NumberCell(0), value);
+        }
+
+        public int OwnNumber
+        {
+            get => (int)Volatile.Read(ref NumberCell(1));
+            set => Volatile.Write(ref NumberCell(1), value);
+        }
+
+        private unsafe ref long NumberCell(int which)
+            => ref SyscallSpill != IntPtr.Zero ? ref ((long*)SyscallSpill)[GuestSyscallStub.ProcessorNumberSlot + which] : ref _numbers[which];
+
         // Of GuestThreadSwitch. The park count that the host has seen, a stop inside a switch that has to go on, a start from a
         // save area, and registers that are still the ones of the pick.
         public long SeenParks;

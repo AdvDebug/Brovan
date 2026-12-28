@@ -2539,6 +2539,19 @@ namespace Brovan.Core.Emulation
             }
         }
 
+        public int ProcessorIndex => CurrentVp.PoolIndex;
+
+        public void SetProcessorNumber(int own, int number)
+        {
+            VirtualProcessor vp = CurrentVp;
+            vp.OwnNumber = own;
+            if (vp.Number == number)
+                return;
+
+            SetMsr(vp, KvmConstants.MsrTscAux, (ulong)number);
+            vp.Number = number;
+        }
+
         public bool SupportsThreadResidency => _residency.Limit > 1;
 
         public int ProcessorLimit => _residency.Limit;

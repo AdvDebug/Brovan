@@ -115,6 +115,7 @@ namespace Brovan.Core.Emulation
 
             _threads[place] = thread;
             _switch.OpenPlace(place, segmentBase);
+            _switch.SetAffinity(place, thread.AffinityMask);
             thread.Place = place;
             fixed (long* word = &_switch.Word(place))
                 thread.GuestWord = word;
@@ -195,6 +196,12 @@ namespace Brovan.Core.Emulation
             => thread.GuestWord != null && (Volatile.Read(ref *thread.GuestWord) & GuestThreadWord.HostOnly) == 0 && !IsForHost(thread);
 
         public void Detach(EmulatedThread thread) => _switch.Detach(thread.Place);
+
+        public void NoteAffinity(EmulatedThread thread)
+        {
+            if (thread.Place != 0)
+                _switch.SetAffinity(thread.Place, thread.AffinityMask);
+        }
 
         // A priority change reaches the ring that the next wake puts the thread into.
         public void NoteLevel(EmulatedThread thread)

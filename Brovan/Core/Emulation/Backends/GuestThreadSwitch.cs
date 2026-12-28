@@ -120,9 +120,12 @@ namespace Brovan.Core.Emulation
         private const int LongRunsAt = 0x860;
         private const int ParksSoonAt = 0x861;
         private const int WaitsAt = 0x864;
+        private const int AffinityAt = 0x868;
 
         // Processor record, in the spill page behind the counters of the calls.
         private const int RecordAt = 0x800;
+        private const int ProcessorNumberAt = GuestSyscallStub.ProcessorNumberSlot * 8 - RecordAt;
+        private const int OwnNumberAt = ProcessorNumberAt + 8;
         private const int ThreadAt = 0x00;
         private const int StopAtPickAt = 0x08;
         private const int HostTurnsAt = 0x0C;
@@ -163,6 +166,7 @@ namespace Brovan.Core.Emulation
         private const uint NoHostLevel = 0xFF;
         private const int TurnsBeforeHost = 8;
         private const uint GsBaseMsr = 0xC0000101;
+        private const uint TscAuxMsr = 0xC0000103;
 
         private const int RaxSlot = 0;
         private const int RcxSlot = 2;
@@ -239,6 +243,8 @@ namespace Brovan.Core.Emulation
         private ulong AreaAddress(int place) => place == 0 ? 0 : _areas + ((ulong)place << AreaShift);
 
         private int PlaceAt(ulong area) => area == 0 ? 0 : (int)((area - _areas) >> AreaShift);
+
+        public void SetAffinity(int place, ulong mask) => Volatile.Write(ref *(ulong*)(Area(place) + AffinityAt), mask);
 
         public void OpenPlace(int place, ulong segmentBase)
         {
@@ -1070,7 +1076,8 @@ namespace Brovan.Core.Emulation
         {
             Label level = a.CreateLabel(), nextLevel = a.CreateLabel(), position = a.CreateLabel(), attempt = a.CreateLabel(),
                 claim = a.CreateLabel(), forHost = a.CreateLabel(), halt = a.CreateLabel(), start = a.CreateLabel();
-            Label startingEnd = a.CreateLabel(), resume = a.CreateLabel(), end = a.CreateLabel();
+            Label startingEnd = a.CreateLabel(), resume = a.CreateLabel(), end = a.CreateLabel(), allowed = a.CreateLabel(),
+                numbered = a.CreateLabel();
 
             a.Label(ref pick);
             a.cmp(D(rbp, StopAtPickAt), 0);
@@ -1126,6 +1133,22 @@ namespace Brovan.Core.Emulation
             a.jne(halt);
             ReadCycles(a, rcx);
             a.mov(Q(r10, StartedAt), rcx);
+
+            // NT runs a thread only on the processors of its affinity, and the thread can read the number. A stop starts the thread
+            // again from above, so the record of the number comes after the register.
+            a.mov(rcx, Q(r10, AffinityAt));
+            a.mov(rax, Q(rbp, OwnNumberAt));
+            a.bt(rcx, rax);
+            a.jc(allowed);
+            a.bsf(rax, rcx);
+            a.Label(ref allowed);
+            a.cmp(rax, Q(rbp, ProcessorNumberAt));
+            a.je(numbered);
+            a.xor(edx, edx);
+            a.mov(ecx, unchecked((int)TscAuxMsr));
+            a.wrmsr();
+            a.mov(Q(rbp, ProcessorNumberAt), rax);
+            a.Label(ref numbered);
             a.mov(eax, (int)XsaveImage.Components);
             a.xor(edx, edx);
             if (_entry == GuestSyscallEntry.Syscall)

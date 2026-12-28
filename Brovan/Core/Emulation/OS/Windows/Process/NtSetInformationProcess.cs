@@ -245,7 +245,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             foreach (EmulatedThread Thread in Instance.Threads.Values)
             {
                 if (Thread != null)
-                    Thread.AffinityMask = Mask;
+                    Instance.SetThreadAffinity(Thread, Mask);
             }
 
             return NTSTATUS.STATUS_SUCCESS;

@@ -535,6 +535,8 @@ namespace Brovan.Core.Emulation.Guests
             WinEmulatedThread.GetState(Thread).KeepAlertIn(null);
         }
 
+        public int ReportedProcessors => (int)(WinHelper?.ProcessorCount ?? 1);
+
         public string DescribeGuestKernel() => WinHelper?.KernelObjects is KernelObjects Objects ? $"objects {Objects.Cells.Describe()}" : null;
 
         public void OnParkedThreadTaken(BinaryEmulator Instance, EmulatedThread Thread, GuestWaitClient Client, ulong Argument)
@@ -2334,6 +2336,9 @@ namespace Brovan.Core.Emulation.Guests
                 LastRunTick = 0,
                 StartAddress = StartAddress,
                 Parameter = Parameter,
+
+                // NT: a thread starts with the affinity of its process (KeStartThread).
+                AffinityMask = Instance.WinHelper?.ProcessAffinityMask ?? ulong.MaxValue,
                 StackSize = ThreadStackSize,
                 StackAddress = AllocateGuardedThreadStack(Instance, ThreadStackSize, 0, out ulong ThreadStackLimit),
                 StackLimit = ThreadStackLimit,
@@ -2417,6 +2422,9 @@ namespace Brovan.Core.Emulation.Guests
                 LastRunTick = 0,
                 StartAddress = StartAddress,
                 Parameter = Parameter,
+
+                // NT: a thread starts with the affinity of its process (KeStartThread).
+                AffinityMask = Instance.WinHelper?.ProcessAffinityMask ?? ulong.MaxValue,
                 StackSize = ThreadStackSize,
                 StackAddress = AllocateGuardedThreadStack(Instance, ThreadStackSize, StackCommitOverride, out ulong ThreadStackLimit),
                 StackLimit = ThreadStackLimit,
@@ -2905,6 +2913,7 @@ namespace Brovan.Core.Emulation.Guests
             WinHelper.KernelFileReads = KernelFileReads.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileInformation = KernelFileInformation.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileVolumeInformation = KernelFileVolumeInformation.TryCreate(Instance, this, WinHelper.KernelFiles);
+            KernelProcessorNumber.Register(Instance, this);
             Instance.CreateGuestThreads();
             WinHelper.KernelAlerts = KernelAlerts.TryCreate(Instance, this);
             WinHelper.KernelObjects = KernelObjects.TryCreate(Instance, this, Slots);

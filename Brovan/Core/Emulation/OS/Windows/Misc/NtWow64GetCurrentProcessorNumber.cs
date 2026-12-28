@@ -8,7 +8,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
-            Instance.SetRawSyscallReturn(0);
+            Instance.SetRawSyscallReturn((uint)Instance.CurrentProcessorNumber);
             return NTSTATUS.STATUS_SUCCESS;
         }
     }

@@ -2898,13 +2898,13 @@ namespace Brovan.Core.Emulation
             {
                 WriteRegister(Registers.UC_X86_REG_RAX, (uint)ticks);
                 WriteRegister(Registers.UC_X86_REG_RDX, (uint)(ticks >> 32));
-                WriteRegister(Registers.UC_X86_REG_RCX, (uint)CurrentThreadId);
+                WriteRegister(Registers.UC_X86_REG_RCX, (uint)CurrentProcessorNumber);
             }
             else
             {
                 WriteRegister32(Registers.UC_X86_REG_EAX, (uint)ticks);
                 WriteRegister32(Registers.UC_X86_REG_EDX, (uint)(ticks >> 32));
-                WriteRegister32(Registers.UC_X86_REG_ECX, (uint)CurrentThreadId);
+                WriteRegister32(Registers.UC_X86_REG_ECX, (uint)CurrentProcessorNumber);
             }
 
             if ((Settings.Flags & LogFlags.RDTSCP) != 0)
@@ -3259,12 +3259,42 @@ namespace Brovan.Core.Emulation
             bool FirstResidentLoad = BoundThisSwitch || (!Resident && BindThreadProcessor(next));
             if (!SmpEnabled || _emulator.SupportsThreadResidency)
                 _emulator.SelectThread(next.ThreadId);
+            MoveToAffinity(next);
             SchedulerWorker Self = Worker;
             Self.StartedFromSaveArea = FirstResidentLoad && TryStartFromSaveArea(next);
             if (!Self.StartedFromSaveArea)
                 LoadContext(next, FirstResidentLoad || !Resident);
             GuestThreads?.Attach(next);
         }
+
+        // NT: the number that a thread reads is always one that its affinity allows.
+        private static int AllowedProcessor(EmulatedThread? Thread, int Own)
+            => Thread == null || (Thread.AffinityMask >> Own & 1) != 0 ? Own : System.Numerics.BitOperations.TrailingZeroCount(Thread.AffinityMask);
+
+        private void MoveToAffinity(EmulatedThread Thread)
+        {
+            if (_emulator.ProcessorIndex is not int Index)
+                return;
+
+            int Own = Index % Guest.ReportedProcessors;
+            _emulator.SetProcessorNumber(Own, AllowedProcessor(Thread, Own));
+        }
+
+        internal void SetThreadAffinity(EmulatedThread Thread, ulong Mask)
+        {
+            using (SchedulerLock.EnterScope())
+            {
+                Thread.AffinityMask = Mask;
+                GuestThreads?.NoteAffinity(Thread);
+            }
+
+            if (ReferenceEquals(Thread, CurrentThread))
+                MoveToAffinity(Thread);
+            else
+                StopThreadRun(Thread);
+        }
+
+        internal int CurrentProcessorNumber => AllowedProcessor(CurrentThread, (_emulator.ProcessorIndex ?? WorkerIndex) % Guest.ReportedProcessors);
 
         private bool _threadProcessorsExhausted;
 

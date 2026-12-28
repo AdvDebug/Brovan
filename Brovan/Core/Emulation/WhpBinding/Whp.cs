@@ -2495,6 +2495,19 @@ namespace Brovan.Core.Emulation
             ProcessorPool.Select(_residency.TryGet(threadId, out GuestProcessor vp) ? vp : _pool[(int)SharedVpIndex]);
         }
 
+        public int ProcessorIndex => CurrentVp.PoolIndex;
+
+        public void SetProcessorNumber(int own, int number)
+        {
+            VirtualProcessor vp = CurrentVp;
+            vp.OwnNumber = own;
+            if (vp.Number == number)
+                return;
+
+            SetSingleRegister(WhvRegisterName.TscAux, WhvRegisterValue.FromReg64((ulong)number));
+            vp.Number = number;
+        }
+
         private unsafe void InitializeVirtualProcessorState(VirtualProcessor vp)
         {
             const int maxCount = 18;

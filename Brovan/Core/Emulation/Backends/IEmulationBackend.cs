@@ -924,6 +924,9 @@ namespace Brovan.Core.Emulation
         public const int SavedSlots = 6;
         private const int CounterSlot = SavedSlot + SavedSlots;
 
+        // Behind the counters and before the record of GuestThreadSwitch. GuestProcessor.Number and OwnNumber.
+        public const int ProcessorNumberSlot = 248;
+
         private const int FastReturnSlots = 1 << RaxSlot | 1 << RcxSlot | 1 << RdxSlot | 1 << RspSlot | 1 << R8Slot | 1 << R9Slot
             | 1 << R10Slot | 1 << R11Slot;
 
@@ -1853,6 +1856,13 @@ namespace Brovan.Core.Emulation
         bool IsThreadResident(uint threadId) => false;
 
         void SelectThread(uint threadId)
+        {
+        }
+
+        // The index of the calling thread's processor, when the backend can say what RDTSCP gives the guest there.
+        int? ProcessorIndex => null;
+
+        void SetProcessorNumber(int own, int number)
         {
         }
 

@@ -142,6 +142,8 @@ namespace Brovan.Core.Emulation
 
         string DescribeGuest(BinaryEmulator Instance) => null;
 
+        int ReportedProcessors => Math.Clamp(Environment.ProcessorCount, 1, 64);
+
         string DescribeGuestKernel() => null;
 
         // True when an ended guest cannot run again, so the debugger's run after the end is refused.

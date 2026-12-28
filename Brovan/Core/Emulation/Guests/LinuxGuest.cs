@@ -235,6 +235,8 @@ namespace Brovan.Core.Emulation.Guests
 
         public bool SupportsConcurrentSyscalls => false;
 
+        public int ReportedProcessors => Math.Min(Helper?.SystemIdentity.GetCpuCount() ?? 1, 64);
+
         private BlobData _blob;
         private ulong _initialStackBase;
         private ulong _initialStackSize;
