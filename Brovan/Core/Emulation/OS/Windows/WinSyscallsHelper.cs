@@ -3345,6 +3345,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal readonly WinObjectDirectory AppContainerNamedObjects;
         internal WinObjectDirectory AppContainerDirectory { get; private set; }
         internal readonly KnownDlls KnownDlls = new();
+
+        private RegistryLinks _registryLinks;
+        private RegistryLinks RegistryLinks => _registryLinks ??= RegistryLinks.Load();
         internal readonly DxgkProcess DxgkProcess = new();
         internal readonly DeviceNodes DeviceNodes = new();
         internal readonly GamepadNodes GamepadNodes;
@@ -13705,7 +13708,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool RegistryKeyExists(string NtPath, bool Wow64View, out Hive Hive, out RegistryHiveReader.HiveKey Key, out bool TempOnly, out string ResolvedPath)
         {
-            string Normalized = NormalizeNtRegistryPath(NtPath);
+            string Normalized = RegistryLinks.Follow(NormalizeNtRegistryPath(NtPath));
 
             if (Wow64View && TryApplyWow64RegistryRedirect(Normalized, out string Redirected, out bool Strict))
             {
@@ -13725,7 +13728,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly string[] Wow64ClassKeys = { "CLSID", "DirectShow", "Interface", "Media Type", "MediaFoundation" };
 
         // Strict is false where the key of the 64-bit view serves when the 32-bit view has none.
-        private static bool TryApplyWow64RegistryRedirect(string NtPath, out string Redirected, out bool Strict)
+        private bool TryApplyWow64RegistryRedirect(string NtPath, out string Redirected, out bool Strict)
         {
             Redirected = null;
             Strict = false;
@@ -13759,7 +13762,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Strict;
             }
 
-            Redirected = NtPath.Substring(0, SoftwareEnd) + "\\Wow6432Node\\" + Tail;
+            Redirected = RegistryLinks.Follow(NtPath.Substring(0, SoftwareEnd) + "\\Wow6432Node\\" + Tail);
             return true;
         }
 
@@ -13901,7 +13904,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Nothing in memory adds to what the hive holds or hides it, so a listing reads the hive in place and keeps no copy.
         private bool HiveHoldsValues(WinRegKey RegKey) => RegKey.HasParsedKey && VolatileRegistryKeys.Find(NormalizeNtRegistryPath(RegKey.FullPath)) == null;
 
-        private bool HiveHoldsSubKeys(WinRegKey RegKey) => RegKey.HasParsedKey && VolatileRegistryKeys.ChildrenOf(NormalizeNtRegistryPath(RegKey.FullPath)).Count == 0;
+        private bool HiveHoldsSubKeys(WinRegKey RegKey)
+        {
+            if (!RegKey.HasParsedKey)
+                return false;
+
+            string NtPath = NormalizeNtRegistryPath(RegKey.FullPath);
+            return VolatileRegistryKeys.ChildrenOf(NtPath).Count == 0 && RegistryLinks.ChildrenOf(NtPath).Count == 0;
+        }
 
         public bool TryCollectRegistrySubKeyNames(WinRegKey RegKey, out List<string> Names)
         {
@@ -13938,6 +13948,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Names.AddRange(VolatileRegistryKeys.ChildrenOf(NtPath));
+            Names.AddRange(RegistryLinks.ChildrenOf(NtPath));
 
             Names.Sort(StringComparer.OrdinalIgnoreCase);
 
@@ -14237,6 +14248,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (string.IsNullOrEmpty(NtPath))
                 return false;
 
+            NtPath = RegistryLinks.Follow(NtPath);
+
             // NT creates a key of the 32-bit view under Wow6432Node, even when the 64-bit view has it.
             if (Wow64View && TryApplyWow64RegistryRedirect(NtPath, out string Redirected, out _))
             {
@@ -14529,6 +14542,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             NtPath = NormalizeNtRegistryPath(NtPath);
             if (string.IsNullOrEmpty(NtPath))
                 return null;
+
+            NtPath = RegistryLinks.Follow(NtPath);
 
             if (Wow64View && TryApplyWow64RegistryRedirect(NtPath, out string Redirected, out bool Strict))
             {
