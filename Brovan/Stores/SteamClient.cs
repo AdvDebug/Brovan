@@ -120,13 +120,13 @@ namespace Brovan.Stores
 
         public IManifestReader Manifests => SteamManifests.Reader;
 
-        internal sealed record DepotChoice(uint Depot, ulong Manifest);
+        internal sealed record DepotChoice(uint Depot, ulong Manifest, uint Dlc = 0);
 
         internal sealed record SteamBuild(string Version, List<DepotChoice> Depots, string LaunchExe, string LaunchArguments,
-            string LaunchDirectory)
+            string LaunchDirectory, string InstallFolder)
         {
             public SteamContainer Container(List<SteamDepot> depots) =>
-                new(Version, LaunchExe, LaunchArguments, LaunchDirectory, depots);
+                new(Version, LaunchExe, LaunchArguments, LaunchDirectory, depots, InstallFolder);
 
             public string Key => SteamManifests.BuildKey(Container(Depots.ConvertAll(depot =>
                 new SteamDepot(depot.Depot, depot.Manifest, ReadOnlyMemory<byte>.Empty))));
@@ -170,7 +170,7 @@ namespace Brovan.Stores
                         byte[] payload = SteamManifests.ReadDepot(zipped, key, choice.Depot, choice.Manifest,
                             MemoryBudget.SteamManifestBytes / 2 - held);
                         held += payload.Length;
-                        depots.Add(new SteamDepot(choice.Depot, choice.Manifest, payload));
+                        depots.Add(new SteamDepot(choice.Depot, choice.Manifest, payload, choice.Dlc));
                     }
                     finally
                     {
@@ -277,7 +277,7 @@ namespace Brovan.Stores
         internal static SteamBuild SelectBuild(KeyValues info, HashSet<uint> ownedApps, HashSet<uint> ownedDepots)
         {
             KeyValues depots = info.Node("depots");
-            List<(uint Id, KeyValues Depot, string Arch, ulong? Manifest)> windows = new();
+            List<(uint Id, KeyValues Depot, string Arch, ulong? Manifest, uint Dlc)> windows = new();
             foreach ((string key, object value) in depots?.Entries ?? Array.Empty<(string, object)>())
             {
                 if (value is not KeyValues depot || !uint.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out uint id))
@@ -288,13 +288,14 @@ namespace Brovan.Stores
                     || config?.Text("lowviolence") == "1" || depot.Text("depotfromapp") == RedistributableApp)
                     continue;
                 string dlc = depot.Text("dlcappid");
+                uint dlcApp = 0;
                 if (!string.IsNullOrEmpty(dlc)
-                    && !(uint.TryParse(dlc, NumberStyles.None, CultureInfo.InvariantCulture, out uint dlcApp) && ownedApps.Contains(dlcApp)))
+                    && !(uint.TryParse(dlc, NumberStyles.None, CultureInfo.InvariantCulture, out dlcApp) && ownedApps.Contains(dlcApp)))
                     continue;
                 string gid = depot.Node("manifests")?.Node("public")?.Text("gid") ?? depot.Node("manifests")?.Text("public");
                 ulong? manifest = ownedDepots.Contains(id) && ulong.TryParse(gid, NumberStyles.None, CultureInfo.InvariantCulture,
                     out ulong published) ? published : null;
-                windows.Add((id, depot, config?.Text("osarch") ?? "", manifest));
+                windows.Add((id, depot, config?.Text("osarch") ?? "", manifest, dlcApp));
             }
 
             List<KeyValues> launches = new();
@@ -317,21 +318,22 @@ namespace Brovan.Stores
                 : HasContent("32") ? "32"
                 : launches.Exists(launch => launch.Node("config")?.Text("osarch") == "64") ? "64" : "32";
             List<DepotChoice> chosen = new();
-            foreach ((uint id, KeyValues depot, string depotArch, ulong? manifest) in windows)
+            foreach ((uint id, KeyValues depot, string depotArch, ulong? manifest, uint dlc) in windows)
             {
                 if (depotArch.Length != 0 && depotArch != arch)
                     continue;
                 if (!string.IsNullOrEmpty(depot.Text("depotfromapp")))
                     throw new StoreException(StoreFailure.Failed, "This game uses shared content Brovan cannot install yet.");
                 if (manifest is { } gid)
-                    chosen.Add(new DepotChoice(id, gid));
+                    chosen.Add(new DepotChoice(id, gid, dlc));
             }
             if (chosen.Count == 0)
                 throw new StoreException(StoreFailure.Failed, "Steam lists nothing Brovan can install for this game.");
 
             KeyValues entry = LaunchFor(arch) ?? throw new StoreException(StoreFailure.Failed, "Steam lists no program to start for this game.");
             string version = depots.Node("branches")?.Node("public")?.Text("buildid") ?? "";
-            return new SteamBuild(version, chosen, entry.Text("executable"), entry.Text("arguments") ?? "", entry.Text("workingdir") ?? "");
+            return new SteamBuild(version, chosen, entry.Text("executable"), entry.Text("arguments") ?? "", entry.Text("workingdir") ?? "",
+                info.Node("config")?.Text("installdir") ?? "");
         }
 
         private static byte[] DepotKey(SteamConnection connection, uint app, uint depot)

@@ -1313,6 +1313,9 @@ namespace Brovan.Stores
         public static PlanInventory SavedInventory(string root, string source, ManifestCache saved, IManifestReader reader) =>
             ReadInventory(reader, SavedManifest(root, source, saved));
 
+        public static void PurgeAll(string root, PlanInventory files) =>
+            AddPurge(Path.Combine(root, StateDirectory), files.Files.ConvertAll(file => file.Path));
+
         private static string ManifestPath(string state, string source) =>
             Path.Combine(state, source.ToUpperInvariant() + ".manifest");
 

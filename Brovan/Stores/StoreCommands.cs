@@ -59,6 +59,12 @@ namespace Brovan.Stores
                     return Local(request, (client, root) => CancelInstall(client, root, Text(request, "operation")));
                 if (op == "updates")
                     return Local(request, (client, root) => CheckUpdate(client, root, request));
+                if (op == "clientPrepare")
+                    return Local(request, (client, root) => PrepareClient(client, root, request));
+                if (op == "clientProgress")
+                    return Local(request, (_, steam) => ClientProgress(steam, request));
+                if (op == "clientFinish")
+                    return Local(request, (client, root) => FinishClient(client, root, request));
                 IStoreClient store;
                 try
                 {
@@ -629,6 +635,81 @@ namespace Brovan.Stores
             {
                 return Failure(StoreFailure.Failed, failure.GetType().Name);
             }
+        }
+
+        private static (SteamContainer Container, string Source) PublishedSteamBuild(IStoreClient client, string root, JsonElement request)
+        {
+            FolderState state = StoreInstaller.Inspect(root, out bool busy);
+            if (client is not SteamClient || busy || state is not { Published: true })
+                throw new StoreException(StoreFailure.Failed, "This game is not installed completely.");
+            byte[] saved = StoreInstaller.SavedManifest(root, state.Generation.Source, SavedManifests(client, request))
+                ?? throw new StoreException(StoreFailure.Failed, "The game's file list is missing. Repair the game.");
+            return (SteamManifests.Read(saved), state.Generation.Source);
+        }
+
+        private static uint AppOf(JsonElement request) =>
+            uint.TryParse(Text(request, "app"), NumberStyles.None, CultureInfo.InvariantCulture, out uint app)
+                ? app : throw new StoreException(StoreFailure.Failed, "This is not a Steam game.");
+
+        private static string ClientFolder(JsonElement request) =>
+            Text(request, "client") is { } folder && IsFolder(folder) ? folder : throw new StoreException(StoreFailure.Failed, "No Steam folder.");
+
+        private static string PrepareClient(IStoreClient client, string root, JsonElement request)
+        {
+            string steam = ClientFolder(request);
+            _ = ulong.TryParse(Text(request, "account"), NumberStyles.None, CultureInfo.InvariantCulture, out ulong owner);
+            (SteamContainer container, _) = PublishedSteamBuild(client, root, request);
+            SteamHandoff handoff = SteamHandover.Prepare(steam, AppOf(request), Text(request, "title") ?? "", owner, Text(request, "arguments"), container);
+            SteamMarks marks = SteamProgress.Mark(steam);
+            return Reply(writer =>
+            {
+                writer.WriteString("image", handoff.Image);
+                writer.WriteString("arguments", handoff.Arguments);
+                writer.WriteString("close", SteamHandover.CloseArguments);
+                writer.WriteString("directory", SteamHandover.GuestDirectory);
+                writer.WriteString("guestRoot", handoff.GuestRoot);
+                writer.WriteStartArray("marks");
+                foreach (long mark in new[] { marks.Bootstrap, marks.Connection, marks.Console, marks.Process, marks.Cloud })
+                    writer.WriteNumberValue(mark);
+                writer.WriteEndArray();
+            });
+        }
+
+        private static string ClientProgress(string steam, JsonElement request)
+        {
+            long[] marks = new long[5];
+            int count = 0;
+            foreach (JsonElement mark in request.GetProperty("marks").EnumerateArray())
+            {
+                if (count < marks.Length)
+                    marks[count++] = mark.GetInt64();
+            }
+            SteamAnswer answer = SteamProgress.Read(steam, AppOf(request), new SteamMarks(marks[0], marks[1], marks[2], marks[3], marks[4]),
+                request.TryGetProperty("same", out JsonElement same) ? same.GetInt64() : 0);
+            return Reply(writer =>
+            {
+                writer.WriteString("step", Name(answer.Step));
+                writer.WriteString("notice", Name(answer.Notice));
+                writer.WriteString("cloud", Name(answer.Cloud));
+                writer.WriteBoolean("close", answer.Close);
+                if (answer.ExitCode is { } code)
+                    writer.WriteNumber("exitCode", code);
+                writer.WriteNumber("doneKb", answer.DoneKb);
+                writer.WriteNumber("totalKb", answer.TotalKb);
+                writer.WriteNumber("stamp", answer.Stamp);
+                writer.WriteNumber("again", answer.AgainMs);
+            });
+        }
+
+        private static string Name<T>(T value) where T : struct, Enum => JsonNamingPolicy.CamelCase.ConvertName(value.ToString());
+
+        private static string FinishClient(IStoreClient client, string root, JsonElement request)
+        {
+            (SteamContainer container, string source) = PublishedSteamBuild(client, root, request);
+            bool changed = SteamHandover.Finish(ClientFolder(request), AppOf(request), container.Version);
+            if (changed)
+                StoreInstaller.PurgeAll(root, StoreInstaller.SavedInventory(root, source, SavedManifests(client, request), client.Manifests));
+            return Reply(writer => writer.WriteBoolean("changed", changed));
         }
 
         private static bool IsOperationFailure(Exception failure) =>

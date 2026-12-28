@@ -10,10 +10,11 @@ using System.Text;
 
 namespace Brovan.Stores
 {
-    internal sealed record SteamDepot(uint Depot, ulong Manifest, ReadOnlyMemory<byte> Payload);
+    // Dlc is the app that a depot belongs to when it is not the game itself, else 0.
+    internal sealed record SteamDepot(uint Depot, ulong Manifest, ReadOnlyMemory<byte> Payload, uint Dlc = 0);
 
     internal sealed record SteamContainer(string Version, string LaunchExe, string LaunchArguments, string LaunchDirectory,
-        List<SteamDepot> Depots);
+        List<SteamDepot> Depots, string InstallFolder = "");
 
     internal static class SteamManifests
     {
@@ -255,7 +256,12 @@ namespace Brovan.Stores
         public static byte[] Write(SteamContainer container)
         {
             ProtoWriter header = new ProtoWriter().String(1, container.Version).String(2, container.LaunchExe)
-                .String(3, container.LaunchArguments).String(4, container.LaunchDirectory);
+                .String(3, container.LaunchArguments).String(4, container.LaunchDirectory).String(5, container.InstallFolder);
+            foreach (SteamDepot depot in container.Depots)
+            {
+                if (depot.Dlc != 0)
+                    header.Message(6, new ProtoWriter().UInt(1, depot.Depot).UInt(2, depot.Dlc));
+            }
             long size = ContainerMagic.Length + 4L + header.Written.Length + 4;
             foreach (SteamDepot depot in container.Depots)
                 size += DepotHeaderSize + depot.Payload.Length;
@@ -297,6 +303,9 @@ namespace Brovan.Stores
                 int count = Int32At(bytes, ref p);
                 if (count > (bytes.Length - p) / DepotHeaderSize)
                     throw Bad("depot count");
+                Dictionary<uint, uint> dlc = new();
+                foreach (ProtoMessage owner in header.Messages(6))
+                    dlc[(uint)owner.UInt(1)] = (uint)owner.UInt(2);
                 List<SteamDepot> depots = new(count);
                 for (int d = 0; d < count; d++)
                 {
@@ -308,13 +317,13 @@ namespace Brovan.Stores
                     int length = Int32At(bytes, ref p);
                     if (length > bytes.Length - p)
                         throw Bad("depot length");
-                    depots.Add(new SteamDepot(id, manifest, bytes.AsMemory(p, length)));
+                    depots.Add(new SteamDepot(id, manifest, bytes.AsMemory(p, length), dlc.GetValueOrDefault(id)));
                     p += length;
                 }
                 if (p != bytes.Length)
                     throw Bad("trailing data");
                 return new SteamContainer(header.String(1) ?? "", header.String(2) ?? "", header.String(3) ?? "",
-                    header.String(4) ?? "", depots);
+                    header.String(4) ?? "", depots, header.String(5) ?? "");
             }
             catch (InvalidDataException failure)
             {
@@ -331,6 +340,14 @@ namespace Brovan.Stores
                 throw Bad("size");
             p += 4;
             return value;
+        }
+
+        public static ulong Bytes(SteamDepot depot)
+        {
+            ulong bytes = 0;
+            foreach (ReadOnlyMemory<byte> file in ProtoMessage.Blobs(depot.Payload, 1))
+                bytes += ProtoMessage.Parse(file, 6).UInt(2);
+            return bytes;
         }
 
         public static string BuildKey(SteamContainer container)
