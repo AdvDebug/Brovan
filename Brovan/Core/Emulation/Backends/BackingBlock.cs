@@ -22,6 +22,8 @@ namespace Brovan.Core.Emulation
         public IDisposable Owner;
         // True when the adopted file is registered with the window.
         public bool HasSource;
+        // At the same offsets as this block, which keeps its hold.
+        public IntPtr PrivateBase;
 
         public bool IsHeldOrPinned => Held || Pins > 0;
 
@@ -239,6 +241,9 @@ namespace Brovan.Core.Emulation
                 Defer(new Entry { Base = Base, Block = Block }, Block.Size);
             else
                 _site.FreeBlock(Base, Block);
+
+            if (Block.PrivateBase != IntPtr.Zero && _table.TakeHold(Block.PrivateBase) is T Copies)
+                FreeIfUnreferenced(Block.PrivateBase, Copies);
         }
 
         // Runs after the rebuild has unmapped the released pages, because other processors reach the backing until then.

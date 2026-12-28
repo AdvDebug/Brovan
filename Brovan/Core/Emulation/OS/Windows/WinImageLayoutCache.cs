@@ -85,15 +85,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             public IntPtr Pointer { get; private set; }
 
+            public SafeFileHandle File { get; private init; }
+
             // An owned Mapping is disposed with the view, also if the view cannot be made.
-            public static View Create(MemoryMappedFile Mapping, long Length, MemoryMappedFileAccess Access, long Offset = 0, bool OwnsMapping = true)
+            public static View Create(MemoryMappedFile Mapping, long Length, MemoryMappedFileAccess Access, long Offset = 0, bool OwnsMapping = true,
+                SafeFileHandle File = null)
             {
                 MemoryMappedFile Owned = OwnsMapping ? Mapping : null;
                 MemoryMappedViewAccessor Accessor = null;
                 try
                 {
                     Accessor = Mapping.CreateViewAccessor(Offset, Length, Access);
-                    return new View(Owned, Accessor);
+                    return new View(Owned, Accessor) { File = File };
                 }
                 catch
                 {
@@ -447,7 +450,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 throw;
             }
 
-            return View.Create(Mapping, (long)ImageSize, MemoryMappedFileAccess.CopyOnWrite);
+            return View.Create(Mapping, (long)ImageSize, MemoryMappedFileAccess.CopyOnWrite, File: Stream.SafeFileHandle);
         }
 
         private static void TrimDirectory(string Directory)

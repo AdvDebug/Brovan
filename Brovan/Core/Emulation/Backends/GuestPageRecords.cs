@@ -16,6 +16,7 @@ namespace Brovan.Core.Emulation
         protected RankedLock? _checkedLock;
         protected IBackendHost? _host;
         private PageMirror? _mirror;
+        private CopyOnWritePages? _copies;
 
         public GuestPageRecords(GuestPageMap pages, ulong guestLimit, WriteWatch watch)
         {
@@ -36,6 +37,8 @@ namespace Brovan.Core.Emulation
 
         // Host copies of mirrored pages hold the mapping lock.
         public void UseMirror(PageMirror mirror) => _mirror = mirror;
+
+        public void UseCopies(CopyOnWritePages copies) => _copies = copies;
 
         public void UseHost(IBackendHost host) => UseHost(host, host.MappingLock);
 
@@ -122,6 +125,17 @@ namespace Brovan.Core.Emulation
                     if (!TryLookupForCopy(pageBase, true, ref copyHold, ref locked, out GuestPage page))
                         return false;
 
+                    if (page.CopyOnWrite)
+                    {
+                        if (!locked)
+                        {
+                            copyHold = LockMappings();
+                            locked = true;
+                        }
+                        if (!_copies!.TakePrivate(current, (ulong)remaining) || !TryLookupPage(pageBase, out page))
+                            return false;
+                    }
+
                     ulong pageOffset = current - pageBase;
                     int chunk = (int)Math.Min((ulong)remaining, PageSize - pageOffset);
                     Unsafe.CopyBlockUnaligned(
@@ -153,7 +167,7 @@ namespace Brovan.Core.Emulation
             if (accessSize <= 0 || !InternalPages.IsGuestRange(address, (ulong)accessSize, _guestLimit)) return false;
 
             ulong pageBase = address & ~PageMask;
-            if (NeedsLockToRead || !TryLookupPage(pageBase, out GuestPage page) || !MayCopyPage(page, write)
+            if (NeedsLockToRead || !TryLookupPage(pageBase, out GuestPage page) || page.CopyOnWrite || !MayCopyPage(page, write)
                 || (_mirror != null && _mirror.Covers(address, (ulong)accessSize)))
                 return false;
 

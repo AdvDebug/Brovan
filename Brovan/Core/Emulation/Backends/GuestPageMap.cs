@@ -22,6 +22,7 @@ namespace Brovan.Core.Emulation
         public IntPtr HostPage { get; init; }
         public IntPtr OwnedBacking { get; init; }
         public bool IsAlias { get; init; }
+        public bool CopyOnWrite { get; init; }
         private readonly byte _permissions;
 
         public GuestPagePermission Permissions
@@ -45,6 +46,7 @@ namespace Brovan.Core.Emulation
             HostPage = HostPage,
             OwnedBacking = OwnedBacking,
             IsAlias = IsAlias,
+            CopyOnWrite = CopyOnWrite,
             Permissions = Permissions,
             WriteRetained = WriteRetained,
             Watch = Watch,

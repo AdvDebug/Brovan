@@ -67,6 +67,10 @@ namespace Brovan.Core.Emulation
         // These calls take the window lock. A failed map leaves the range inaccessible unless it returns Stuck.
         public static int MapView(ulong guest, ulong size, IntPtr host, int prot) => brovmem_lock_map_view(guest, size, host, prot);
 
+        // The memory must hold the same bytes, and the protection must have no write. Only Ok and OverBudget changed the view.
+        public static int ReplaceView(ulong guest, ulong size, IntPtr host, int prot, out bool heldCode)
+            => brovmem_lock_replace_view(guest, size, host, prot, out heldCode);
+
         public static int UnmapView(ulong guest, ulong size) => brovmem_lock_unmap_view(guest, size);
 
         public static int Protect(ulong guest, ulong size, int prot) => brovmem_lock_protect(guest, size, prot);
@@ -111,6 +115,9 @@ namespace Brovan.Core.Emulation
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         private static extern int brovmem_lock_map_view(ulong guest, ulong size, IntPtr host, int prot);
+
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int brovmem_lock_replace_view(ulong guest, ulong size, IntPtr host, int prot, [MarshalAs(UnmanagedType.I1)] out bool heldCode);
 
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         private static extern int brovmem_lock_unmap_view(ulong guest, ulong size);

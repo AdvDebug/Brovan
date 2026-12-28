@@ -31,7 +31,7 @@ namespace Brovan.Core.Emulation
     }
 
     // Core's hooks run after FEX exits, as on WHP and KVM.
-    public sealed unsafe class Fex : IGuestEntryBackend, IPageProtectionBinding, IDisposable
+    public sealed unsafe class Fex : IGuestEntryBackend, IPageProtectionBinding, ICopyOnWriteBackend, IDisposable
     {
         private const ulong PageSize = 0x1000;
         private const ulong PageMask = PageSize - 1;
@@ -57,6 +57,7 @@ namespace Brovan.Core.Emulation
         private readonly BackingTable<BackingBlock> _backings = new();
         private readonly BackingFrees<BackingBlock> _frees;
         private readonly PageBackings<BackingBlock> _pageBackings;
+        private readonly CopyOnWritePages _copies;
         private readonly FexProcessor? _only;
         private readonly ulong[] _gates = new ulong[4];
         // libbrovanmem's code map, which stays mapped for the life of the process.
@@ -137,6 +138,8 @@ namespace Brovan.Core.Emulation
                 FreeSite site = new FreeSite();
                 _frees = new BackingFrees<BackingBlock>(_backings, site);
                 _pageBackings = new PageBackings<BackingBlock>(_backings, _frees, site);
+                _copies = new CopyOnWritePages(_pageMap, _backings, _pageBackings, _frees, this);
+                _pages.UseCopies(_copies);
                 _deadlines = new SliceDeadlines(_pool, processor => StopProcessor((FexProcessor)processor), "FEX slice deadlines");
 
                 int count = Math.Clamp(processors, 1, MemoryBudget.FexProcessors);
@@ -365,8 +368,24 @@ namespace Brovan.Core.Emulation
         private static bool IsExecutable(MemoryProtection protection)
             => (protection & MemoryProtection.Execute) != 0;
 
-        // Drop translated code before revoking execute. Allow fetch only after the window is readable.
         private bool ApplyView(ulong address, ulong size, MemoryProtection protection)
+        {
+            if ((protection & MemoryProtection.Write) == 0)
+                return ApplyRun(address, size, protection);
+
+            ulong end = address + size;
+            for (ulong start = address; start < end;)
+            {
+                ulong runEnd = _copies.RunEnd(start, end, out bool shared);
+                if (!ApplyRun(start, runEnd - start, shared ? protection & ~MemoryProtection.Write : protection))
+                    return false;
+                start = runEnd;
+            }
+            return true;
+        }
+
+        // Drop translated code before revoking execute. Allow fetch only after the window is readable.
+        private bool ApplyRun(ulong address, ulong size, MemoryProtection protection)
         {
             bool executable = IsExecutable(protection);
             if (!executable && FexNative.brov_fex_set_executable(_context, address, size, 0) != FexNative.Ok)
@@ -471,9 +490,12 @@ namespace Brovan.Core.Emulation
             if (owner == IntPtr.Zero || (block.Owner != null && !block.HasSource))
                 return Fail(BackendError.InvalidArgument);
 
+            bool copyOnWrite = block.PrivateBase != IntPtr.Zero;
+            if (copyOnWrite && !CopyOnWritePages.TryPlace(block, address, (ulong)(hostPointer - owner)))
+                return Fail(BackendError.InvalidArgument);
             // Hold the replacement before releasing any references to the same backing.
             block.AliasPages += (int)(size / PageSize);
-            bool mapped = MapView(address, size, hostPointer, protection, out bool viewChanged);
+            bool mapped = MapView(address, size, hostPointer, copyOnWrite ? protection & ~MemoryProtection.Write : protection, out bool viewChanged);
             if (_windowLost)
                 return false;
             if (viewChanged)
@@ -494,6 +516,7 @@ namespace Brovan.Core.Emulation
                     HostPage = hostPointer + (nint)offset,
                     OwnedBacking = owner,
                     IsAlias = true,
+                    CopyOnWrite = copyOnWrite,
                     Permissions = permission,
                 });
             }
@@ -533,6 +556,26 @@ namespace Brovan.Core.Emulation
         public IntPtr AdoptViewableStorage(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle file)
             => Adopt(hostPointer, size, owner, file, 0, requireView: true);
 
+        public IntPtr AdoptCopyOnWriteStorage(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle file, ulong fileOffset)
+        {
+            using RankedLock.Scope hold = _pages.LockMappings();
+            // Takes no memory until a page is copied into it.
+            IntPtr copies = AllocateSharedStorage(size);
+            if (copies == IntPtr.Zero)
+                return IntPtr.Zero;
+
+            IntPtr storage = Adopt(hostPointer, size, owner, file, fileOffset, requireView: true);
+            if (storage != IntPtr.Zero && _backings.TryGet(storage, out BackingBlock block))
+            {
+                block.PrivateBase = copies;
+                return storage;
+            }
+
+            Utils.LogError($"[FEX] The window cannot share a file of 0x{size:X} bytes, so this process copies it.");
+            _frees.ReleaseHold(copies);
+            return IntPtr.Zero;
+        }
+
         private IntPtr Adopt(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle? file, ulong fileOffset, bool requireView = false)
         {
             t_error = BackendError.None;
@@ -557,8 +600,6 @@ namespace Brovan.Core.Emulation
             _backings.Add(hostPointer, new BackingBlock { Size = size, Held = true, Owner = owner, HasSource = viewable });
             return hostPointer;
         }
-
-        public bool AdoptedStorageMissesFastPath => true;
 
         public bool ViewsAdoptedFiles => true;
 
@@ -720,6 +761,30 @@ namespace Brovan.Core.Emulation
 
         IntPtr IPageProtectionBinding.HostPage(ulong pageBase)
             => _pages.TryLookupPage(pageBase, out GuestPage page) ? page.HostPage : IntPtr.Zero;
+
+        ViewSwap ICopyOnWriteBackend.ShowPrivate(ulong address, ulong size, IntPtr host, GuestPagePermission permission)
+        {
+            int status = GuestMemory.ReplaceView(address, size, host, HostProtection(permission & ~GuestPagePermission.Write), out bool heldCode);
+            if (status is GuestMemory.Failed or GuestMemory.Full)
+            {
+                Utils.LogError($"[FEX] The window cannot take a private copy of 0x{address:X}, size 0x{size:X} (status {status}). The write there fails.");
+                return ViewSwap.Refused;
+            }
+
+            // Later code marks the new page. Code from before does not, so a write would not find it.
+            if (status == GuestMemory.Stuck
+                || (heldCode && FexNative.brov_fex_invalidate(_context, address, size) != FexNative.Ok)
+                || (WantsOrderedPlaces && (permission & GuestPagePermission.Execute) != 0
+                    && FexNative.brov_fex_drop_ordered_places(_context, address, size) != FexNative.Ok))
+            {
+                LoseWindow(address, size);
+                return ViewSwap.Lost;
+            }
+            return status == GuestMemory.OverBudget ? ViewSwap.OverBudget : ViewSwap.Done;
+        }
+
+        bool ICopyOnWriteBackend.GiveWrite(ulong address, ulong size, GuestPagePermission permission)
+            => _protection.Protect(address, size, GuestPagePermissions.ToProtection(permission)) || LoseWindow(address, size);
 
         public bool MirrorHostMemory(ulong address, ulong size, IntPtr hostPointer, MemoryProtection protection, out ulong token)
         {
@@ -1529,7 +1594,7 @@ namespace Brovan.Core.Emulation
             }
 
             bool write = exit.Access == FexNative.AccessWrite;
-            if (write && exit.Address < GuestLimit && SmcWrite(processor, in exit))
+            if (write && exit.Address < GuestLimit && RetryWrite(processor, in exit))
                 return true;
             if (_windowLost)
                 return Fail(BackendError.InternalError);
@@ -1542,11 +1607,17 @@ namespace Brovan.Core.Emulation
 
         // SmcAlready says that the guest may write the page and that no code mark is on it any more, so the store runs again.
         // Another processor can mark the page and clear it again between any two tries.
-        private bool SmcWrite(FexProcessor processor, in FexNative.Exit exit)
+        private bool RetryWrite(FexProcessor processor, in FexNative.Exit exit)
         {
             int code;
+            bool copied = false;
             using (_pages.LockMappings())
+            {
                 code = FexNative.brov_fex_smc(_context, exit.Address);
+                // Another processor can copy the page as soon as the lock is free, and this write then looks like a guest error.
+                if (code == FexNative.SmcNone)
+                    copied = _copies.TryCompleteWrite(exit.Address);
+            }
 
             if (code == FexNative.SmcFailed)
             {
@@ -1556,7 +1627,7 @@ namespace Brovan.Core.Emulation
             if (code == FexNative.SmcNone)
             {
                 processor.SmcRetries = 0;
-                return false;
+                return copied;
             }
 
             if (code == FexNative.SmcAlready)

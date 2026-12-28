@@ -1702,6 +1702,10 @@ namespace Brovan.Core.Emulation
         /// </summary>
         IntPtr AdoptViewableStorage(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle file) => IntPtr.Zero;
 
+        // The storage can have one guest address only.
+        IntPtr AdoptCopyOnWriteStorage(IntPtr hostPointer, ulong size, IDisposable owner, SafeFileHandle file, ulong fileOffset)
+            => AdoptSharedStorage(hostPointer, size, owner);
+
         void ReleaseSharedStorage(IntPtr storage);
 
         bool UnmapMemory(ulong address, ulong size);

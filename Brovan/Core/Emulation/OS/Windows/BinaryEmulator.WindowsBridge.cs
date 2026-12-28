@@ -2321,7 +2321,7 @@ namespace Brovan.Core.Emulation
         // The mapping adopts View, or View is disposed.
         private bool MapPeImageFromLayoutCache(WinImageLayoutCache.View View, ulong BaseAddress, ulong ImageSize, WinModule Module, List<PeImageExtent> Extents)
         {
-            IntPtr Storage = _emulator.AdoptSharedStorage(View.Pointer, ImageSize, View);
+            IntPtr Storage = _emulator.AdoptCopyOnWriteStorage(View.Pointer, ImageSize, View, View.File, 0);
             if (Storage == IntPtr.Zero)
             {
                 View.Dispose();

@@ -48,6 +48,8 @@ static struct {
     uint32_t host_limit;
     uint32_t since_recount;
     uint32_t recount_at;
+    /* As of the last recount, whichever call made it. */
+    bool over_budget;
 } g_window;
 
 #define BROVMEM_WINDOW_PAGES (BROVMEM_WINDOW_SIZE / BROVMEM_PAGE)
@@ -453,7 +455,8 @@ static int brovmem_count(void)
     g_window.since_recount = 0;
     g_window.recount_at = BROVMEM_RECOUNT;
     mappings = brovmem_read_count("/proc/self/maps", true);
-    if (mappings == 0 || mappings > g_window.mapping_budget) {
+    g_window.over_budget = mappings == 0 || mappings > g_window.mapping_budget;
+    if (g_window.over_budget) {
         return BROVMEM_OVER_BUDGET;
     }
     if (g_window.mapping_budget - mappings > BROVMEM_RECOUNT) {
@@ -942,6 +945,65 @@ BROVMEM_EXPORT int brovmem_lock_map_view(uint64_t guest, uint64_t size, const vo
     if (status != BROVMEM_OK && brovmem_unmap_view(guest, size) != BROVMEM_OK) {
         status = BROVMEM_STUCK;
     }
+    brovmem_unlock();
+    return status;
+}
+
+/* mmap with MAP_FIXED can fail after the old mapping is gone. */
+static bool brovmem_restore_views(uint64_t guest, uint64_t size, int prot)
+{
+    uint64_t page = guest;
+
+    while (page < guest + size) {
+        brovmem_view *v = brovmem_view_at(page);
+        uint64_t stop;
+
+        if (!v) {
+            page += BROVMEM_PAGE;
+            continue;
+        }
+        stop = v->guest + v->size < guest + size ? v->guest + v->size : guest + size;
+        if (mmap(g_window.base + page, (size_t)(stop - page), prot, MAP_SHARED | MAP_FIXED, g_views.sources[v->source].fd,
+                 (off_t)(v->offset + (page - v->guest))) == MAP_FAILED) {
+            return false;
+        }
+        page = stop;
+    }
+    return true;
+}
+
+static int brovmem_replace_view(uint64_t guest, uint64_t size, const void *host, int prot, bool *held_code)
+{
+    uint32_t source;
+    uint64_t offset;
+
+    if (!g_views.on || (prot & PROT_WRITE) || !brovmem_in_window(guest, size) || !brovmem_backing(host, size, &source, &offset)) {
+        return BROVMEM_FAILED;
+    }
+    if (g_views.capacity - g_views.count < 2) {
+        return BROVMEM_FULL;
+    }
+    /* A compile marks its page before it reads the bytes, so a mark made after this lock lands on the new memory. */
+    *held_code = brovmem_range_code(guest, size);
+    brovmem_charge();
+    if (mmap(g_window.base + guest, (size_t)size, prot, MAP_SHARED | MAP_FIXED, g_views.sources[source].fd, (off_t)offset) == MAP_FAILED) {
+        return brovmem_restore_views(guest, size, prot) ? BROVMEM_FAILED : BROVMEM_STUCK;
+    }
+    brovmem_views_cut(guest, size);
+    brovmem_views_add(guest, size, source, offset);
+    brovmem_code_map_follow(guest, size, source, offset);
+    brovmem_set_bits(g_views.asks_write, guest / BROVMEM_PAGE, size / BROVMEM_PAGE, false);
+    brovmem_count();
+    return g_window.over_budget ? BROVMEM_OVER_BUDGET : BROVMEM_OK;
+}
+
+BROVMEM_EXPORT int brovmem_lock_replace_view(uint64_t guest, uint64_t size, const void *host, int prot, bool *held_code)
+{
+    int status;
+
+    *held_code = false;
+    brovmem_lock();
+    status = brovmem_replace_view(guest, size, host, prot, held_code);
     brovmem_unlock();
     return status;
 }

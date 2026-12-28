@@ -63,6 +63,10 @@ void brovmem_close_window(const char *why);
 
 /* These take the window lock. A failed or over-budget map revokes access or returns BROVMEM_STUCK. */
 int brovmem_lock_map_view(uint64_t guest, uint64_t size, const void *host, int prot);
+/* Shows other memory with the same bytes in place of views that have the protection prot, which has no write access. Every
+   processor sees the old or the new memory. OK and OVER_BUDGET show the new memory, FAILED and FULL keep the old. Here
+   OVER_BUDGET stays until a recount finds the mappings below the budget. */
+int brovmem_lock_replace_view(uint64_t guest, uint64_t size, const void *host, int prot, bool *held_code);
 int brovmem_lock_unmap_view(uint64_t guest, uint64_t size);
 int brovmem_lock_protect(uint64_t guest, uint64_t size, int prot);
 
