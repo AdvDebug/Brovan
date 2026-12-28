@@ -62,18 +62,19 @@ namespace Brovan.Core.Emulation
 
         public EmulatedThread? ThreadAt(int place) => _threads[place];
 
-        public void Begin(bool on, int workers)
+        public void Begin(bool on, bool locksToGoOn, int workers)
         {
             _switch.NoteIdle(0, workers);
             _switch.NoteHostLevel(-1);
-            _switch.On = on && workers <= GuestThreadSwitch.RingRoom;
+            if (on && workers <= GuestThreadSwitch.RingRoom)
+                _switch.TurnOn(locksToGoOn);
         }
 
         // After the workers are joined, so no processor runs.
         public void End()
         {
             using RankedLock.Scope schedulerHold = _emulator.SchedulerLock.EnterScope();
-            _switch.On = false;
+            _switch.TurnOff();
             _switch.ClearProcessors();
             for (int place = 1; place <= _used; place++)
             {
@@ -250,6 +251,7 @@ namespace Brovan.Core.Emulation
                         if (!_switch.TryGiveToHost(thread.Place, GuestThreadWord.Parked))
                             continue;
                         Give(thread);
+                        _switch.RestoreCall(thread.Place, thread.Context);
                         if (thread.State != EmulatedThreadState.Suspended)
                             thread.State = EmulatedThreadState.Waiting;
                         _emulator.Guest.OnParkedThreadTaken(_emulator, thread, (GuestWaitClient)GuestThreadWord.ClientOf(seen), _switch.Argument(thread.Place));

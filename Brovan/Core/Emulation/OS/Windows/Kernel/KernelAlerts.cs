@@ -11,14 +11,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         // An alert for a thread with a higher ID goes to the host.
         private const int ThreadIds = 0x10000;
 
-        private readonly BinaryEmulator Emulator;
         private readonly GuestThreadSwitch Threads;
         private readonly ulong PlacesAddress;
         private readonly ushort* Places;
 
-        private KernelAlerts(BinaryEmulator Emulator, GuestThreadSwitch Threads, ulong PlacesAddress, IntPtr Places)
+        private KernelAlerts(GuestThreadSwitch Threads, ulong PlacesAddress, IntPtr Places)
         {
-            this.Emulator = Emulator;
             this.Threads = Threads;
             this.PlacesAddress = PlacesAddress;
             this.Places = (ushort*)Places;
@@ -34,7 +32,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 || !Kernel.TryAllocateMemory(ThreadIds * sizeof(ushort), out ulong Address, out IntPtr Host))
                 return null;
 
-            KernelAlerts Alerts = new KernelAlerts(Instance, Table.Switch, Address, Host);
+            KernelAlerts Alerts = new KernelAlerts(Table.Switch, Address, Host);
             if (!Instance.RegisterGuestKernelSyscall(Kernel, Wait, nameof(NtWaitForAlertByThreadId), Alerts.EmitWait, static _ => { })
                 || !Instance.RegisterGuestKernelSyscall(Kernel, Alert, nameof(NtAlertThreadByThreadId), Alerts.EmitAlert, static _ => { })
                 || !Instance.RegisterGuestKernelSyscall(Kernel, AlertEx, nameof(NtAlertThreadByThreadIdEx), Alerts.EmitAlert, static _ => { }))
@@ -103,8 +101,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             State.AlertByThreadIdAddress = Address;
             WinSysHelper.BeginWait(Thread, State, -1, false, WindowsWaitKind.Alert, false, Context.RIP - WinSysHelper.SyscallLength);
             Context.RAX = (uint)NTSTATUS.STATUS_PENDING;
-            if (Emulator.IsX64Guest)
-                Context.RCX = Context.R10 = Address;
         }
     }
 }

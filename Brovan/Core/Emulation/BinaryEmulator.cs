@@ -4400,7 +4400,7 @@ namespace Brovan.Core.Emulation
             SchedulerWorker[] Workers = new SchedulerWorker[WorkerCount];
             Workers[0] = _mainWorker;
             _mainWorker.Quiescence |= 1;
-            GuestThreads?.Begin(on: !_dispatchObserved, WorkerCount);
+            GuestThreads?.Begin(on: !_dispatchObserved, locksToGoOn: !_passWithoutBig, WorkerCount);
             for (int i = 1; i < WorkerCount; i++)
                 Workers[i] = new SchedulerWorker(this, i);
             Volatile.Write(ref _runWorkers, Workers);

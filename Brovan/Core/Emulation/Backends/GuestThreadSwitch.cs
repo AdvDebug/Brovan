@@ -104,6 +104,8 @@ namespace Brovan.Core.Emulation
         private const int FrameAt = 0x80;
         private const int SegmentBaseAt = 0xA8;
         private const int ArgumentAt = 0xB0;
+        private const int LinkAt = 0xB8;
+        private const int CallArgumentsAt = 0xC0;
         private const int VectorsAt = 0x100;
         private const int WordAt = 0x800;
         private const int StartedAt = 0x840;
@@ -146,6 +148,8 @@ namespace Brovan.Core.Emulation
         // A wake looks for room before its exchange, and every processor can be between the two.
         public const int RingRoom = 256;
 
+        public const int MostWakes = 64;
+
         private const uint NoHostLevel = 0xFF;
         private const int TurnsBeforeHost = 8;
         private const uint GsBaseMsr = 0xC0000101;
@@ -175,6 +179,7 @@ namespace Brovan.Core.Emulation
         private readonly bool _compacted = (X86Base.CpuId(0xD, 1).Eax & 2) != 0;
         private readonly uint _longRunCycles;
         private int _clients;
+        private int _hostWaits;
         private readonly uint _soonCycles;
 
         public int Places { get; }
@@ -240,6 +245,21 @@ namespace Brovan.Core.Emulation
         private static long NextPark(long word) => (long)((ulong)(word >> GuestThreadWord.ParkShift) + 1 << GuestThreadWord.ParkShift);
 
         public ulong Argument(int place) => *(ulong*)(Area(place) + ArgumentAt);
+
+        public ref int Link(int place) => ref *(int*)(Area(place) + LinkAt);
+
+        // A WOW64 call has its arguments on the stack.
+        public void RestoreCall(int place, CpuContext context)
+        {
+            if (_entry != GuestSyscallEntry.Syscall)
+                return;
+
+            ulong* arguments = (ulong*)(Area(place) + CallArgumentsAt);
+            context.RCX = context.R10 = arguments[0];
+            context.RDX = arguments[1];
+            context.R8 = arguments[2];
+            context.R9 = arguments[3];
+        }
 
         public long TakeRunCycles(int place) => Interlocked.Exchange(ref *(long*)(Area(place) + RunCyclesAt), 0);
 
@@ -487,14 +507,22 @@ namespace Brovan.Core.Emulation
         }
 
         // Ring 0 reads it as one bit for each client.
-        public bool On
+        public bool On => Volatile.Read(ref *(int*)(_sharedHost + OnAt)) != 0;
+
+        public void TurnOn(bool locksToGoOn) => Volatile.Write(ref *(int*)(_sharedHost + OnAt), locksToGoOn ? _clients & ~_hostWaits : _clients);
+
+        public void TurnOff() => Volatile.Write(ref *(int*)(_sharedHost + OnAt), 0);
+
+        // Once every call of the client registered, and before the first run. A client that the host can wait for inside a switch
+        // works only where a processor needs no lock to go on.
+        public void Enable(GuestWaitClient client, bool hostWaits = false)
         {
-            get => Volatile.Read(ref *(int*)(_sharedHost + OnAt)) != 0;
-            set => Volatile.Write(ref *(int*)(_sharedHost + OnAt), value ? _clients : 0);
+            _clients |= 1 << (int)client;
+            if (hostWaits)
+                _hostWaits |= 1 << (int)client;
         }
 
-        // Once every call of the client registered, and before the first run.
-        public void Enable(GuestWaitClient client) => _clients |= 1 << (int)client;
+        public bool IsOn(GuestWaitClient client) => (Volatile.Read(ref *(int*)(_sharedHost + OnAt)) & 1 << (int)client) != 0;
 
         // Under the scheduler lock.
         public void NoteIdle(int idle, int workers)
@@ -594,9 +622,9 @@ namespace Brovan.Core.Emulation
             a.mov(into, rax);
         }
 
-        // The thread goes on with status when it is woken. A bit of stops in its word sends the call to the host. argument is what
-        // the client needs when the host takes the thread back.
-        public void EmitPark(GuestKernelCallBuilder b, GuestWaitClient client, long stops, uint status, AssemblerRegister64 argument)
+        // R8 to R11 stay as the client set them. Its steps can change RAX, RCX, RDX and RSI.
+        public void EmitPark(GuestKernelCallBuilder b, GuestWaitClient client, long stops, uint status, AssemblerRegister64 argument,
+            GuestParkSteps steps = default)
         {
             Assembler a = b.Asm;
             Label retry = a.CreateLabel(), brief = a.CreateLabel(), few = a.CreateLabel(), noWake = a.CreateLabel(), undo = a.CreateLabel();
@@ -635,8 +663,10 @@ namespace Brovan.Core.Emulation
             a.or(r14d, (int)GuestThreadWord.RunsLong);
             a.Label(ref few);
 
-            // Written before the exchange, because another processor can start the thread right after it.
             b.BeginSwitch();
+            steps.Decide?.Invoke();
+
+            // Written before the exchange, because another processor can start the thread right after it.
             a.add(Q(rbx, RunCyclesAt), r13);
             a.mov(Q(rbx, StartedAt), r12);
             a.mov(__byte_ptr[rbx + LongRunsAt], r15b);
@@ -668,6 +698,7 @@ namespace Brovan.Core.Emulation
             a.@lock.cmpxchg(Q(rbx, WordAt), rcx);
             a.jnz(retry);
             b.CommitReadOnly();
+            steps.Parked?.Invoke();
             a.xor(ecx, ecx);
             a.mov(Q(rbp, ThreadAt), rcx);
             a.mov(D(rbp, UntakenWakeAt), ecx);
@@ -679,6 +710,7 @@ namespace Brovan.Core.Emulation
             a.sub(Q(rbx, RunCyclesAt), r13);
             a.sub(Q(rbx, StartedAt), r13);
             a.dec(D(rbx, WaitsAt));
+            steps.Undone?.Invoke();
             a.jmp(b.Abort);
             b.EndSwitchWithoutReturn();
         }
@@ -707,6 +739,13 @@ namespace Brovan.Core.Emulation
             {
                 foreach (int slot in new[] { 1, 4, 5, 7, 12, 13, 14, 15 })
                     Copy(slot);
+
+                int[] arguments = { R10Slot, RdxSlot, R8Slot, R9Slot };
+                for (int i = 0; i < arguments.Length; i++)
+                {
+                    a.mov(rcx, Q(rsi, arguments[i] * 8));
+                    a.mov(Q(rbx, CallArgumentsAt + i * 8), rcx);
+                }
 
                 // NT: a system call returns with RCX = RIP, R11 = RFLAGS, R8 = RSP and RDX, R9 and R10 zero.
                 Copy(RcxSlot);
@@ -769,35 +808,72 @@ namespace Brovan.Core.Emulation
 
         public static AssemblerMemoryOperand WordOf(AssemblerRegister64 area) => Q(area, WordAt);
 
+        public static AssemblerMemoryOperand LinkOf(AssemblerRegister64 area) => D(area, LinkAt);
+
+        public void LoadPlace(GuestKernelCallBuilder b, AssemblerRegister64 place)
+        {
+            b.LoadAddress(place, _areas);
+            b.Asm.neg(place);
+            b.Asm.add(place, rbx);
+            b.Asm.shr(place, AreaShift);
+        }
+
+        // RBX = the area of the thread that makes the call. A thread that has none, or that the host wants, goes to the host.
+        public static void EmitCaller(GuestKernelCallBuilder b)
+        {
+            Assembler a = b.Asm;
+            a.mov(rbx, Q(rbp, ThreadAt));
+            a.test(rbx, rbx);
+            a.jz(b.Abort);
+            a.test(D(rbx, WordAt), (int)GuestThreadWord.HostOnly);
+            a.jnz(b.Abort);
+        }
+
         // RAX is the word of the thread and R11 its area, inside a switch. look reads the word again, and other takes a thread that
         // is not parked for this client.
         public void EmitWake(GuestKernelCallBuilder b, GuestWaitClient client, Label look, Label other)
         {
             Assembler a = b.Asm;
-            Label shortRun = a.CreateLabel(), go = a.CreateLabel(), leave = a.CreateLabel(), position = a.CreateLabel(), attempt = a.CreateLabel(),
-                noWaker = a.CreateLabel(), counted = a.CreateLabel();
-
             a.test(eax, (int)GuestThreadWord.HostOnly);
             a.jnz(b.Decline);
             a.test(eax, (int)GuestThreadWord.OwnerMask);
             a.jz(b.Decline);
-            a.mov(ecx, eax);
-            a.and(ecx, (int)(GuestThreadWord.OwnerMask | GuestThreadWord.ClientMask));
-            a.cmp(ecx, (int)(GuestThreadWord.Parked | (long)client << GuestThreadWord.ClientShift));
-            a.jne(other);
+            EmitCheckParked(b, client, other);
+            EmitWakeRule(b, b.Decline);
+            EmitMakeReady(b, look);
+            b.CommitReadOnly();
+            a.nop();
+            EmitNoteWake(b);
+        }
+
+        // RAX is the word of the thread. Changes RCX.
+        public static void EmitCheckParked(GuestKernelCallBuilder b, GuestWaitClient client, Label other)
+        {
+            b.Asm.mov(ecx, eax);
+            b.Asm.and(ecx, (int)(GuestThreadWord.OwnerMask | GuestThreadWord.ClientMask));
+            b.Asm.cmp(ecx, (int)(GuestThreadWord.Parked | (long)client << GuestThreadWord.ClientShift));
+            b.Asm.jne(other);
+        }
+
+        // Whether one wake can stay in the guest. RAX is the word of the thread. Nothing changed yet when it goes to leave.
+        // Changes RBX, RCX, R12 and R13.
+        public void EmitWakeRule(GuestKernelCallBuilder b, Label leave)
+        {
+            Assembler a = b.Asm;
+            Label shortRun = a.CreateLabel(), go = a.CreateLabel(), left = a.CreateLabel();
 
             // The rule of EnqueueMlfqThread for one more awake worker, which only the host can wake. A waker that parks soon after
             // its wakes takes the thread itself.
             a.test(eax, (int)GuestThreadWord.RunsLong);
             a.jz(shortRun);
             a.cmp(D(rdi, IdleWorkersAt), 0);
-            a.jne(leave);
+            a.jne(left);
             a.Label(ref shortRun);
             a.cmp(D(rdi, OneAwakeAt), 0);
             a.je(go);
             a.mov(rbx, Q(rbp, ThreadAt));
             a.test(rbx, rbx);
-            a.jz(leave);
+            a.jz(left);
             a.cmp(__byte_ptr[rbx + ParksSoonAt], 0);
             a.jne(go);
             for (int level = 0; level < Levels; level++)
@@ -808,9 +884,9 @@ namespace Brovan.Core.Emulation
                 a.jne(go);
             }
 
-            a.Label(ref leave);
+            a.Label(ref left);
             a.inc(Q(rbp, WakesLeftAt));
-            a.jmp(b.Decline);
+            a.jmp(leave);
 
             a.Label(ref go);
             a.movzx(ebx, ah);
@@ -818,14 +894,46 @@ namespace Brovan.Core.Emulation
             a.mov(rcx, Q(r12, TailAt));
             a.sub(rcx, Q(r12, HeadAt));
             a.cmp(rcx, RingEntries - RingRoom);
-            a.jge(leave);
+            a.jge(left);
+        }
+
+        // Whether several wakes can stay in the guest. Only the host can wake a worker. Changes RCX.
+        public void EmitSeveralWakesRule(GuestKernelCallBuilder b, Label leave)
+        {
+            Assembler a = b.Asm;
+            Label left = a.CreateLabel(), done = a.CreateLabel();
+            a.cmp(D(rdi, IdleWorkersAt), 0);
+            a.jne(left);
+            for (int level = 0; level < Levels; level++)
+            {
+                int ring = RingsAt + (level << RingStrideShift);
+                a.mov(rcx, Q(rdi, ring + TailAt));
+                a.sub(rcx, Q(rdi, ring + HeadAt));
+                a.cmp(rcx, RingEntries - RingRoom - MostWakes);
+                a.jge(left);
+            }
+
+            a.jmp(done);
+            a.Label(ref left);
+            a.inc(Q(rbp, WakesLeftAt));
+            a.jmp(leave);
+            a.Label(ref done);
+            a.nop();
+        }
+
+        // RAX is the word of the parked thread and R11 its area. look reads the word again. Changes RAX, RBX, RCX, R8, R9, R12 and
+        // R13.
+        public void EmitMakeReady(GuestKernelCallBuilder b, Label look)
+        {
+            Assembler a = b.Asm;
+            Label position = a.CreateLabel(), attempt = a.CreateLabel();
+            a.movzx(ebx, ah);
+            LoadRing(b);
             a.mov(rcx, rax);
             a.and(rcx, unchecked((int)~GuestThreadWord.ClientMask));
             a.or(rcx, (int)GuestThreadWord.Ready);
             a.@lock.cmpxchg(Q(r11, WordAt), rcx);
             a.jnz(look);
-            b.CommitReadOnly();
-            a.nop();
 
             a.Label(ref position);
             a.mov(rax, Q(r12, TailAt));
@@ -839,8 +947,14 @@ namespace Brovan.Core.Emulation
             a.mov(Q(rcx, 8), r11);
             a.inc(r8);
             a.mov(Q(rcx), r8);
-
             a.inc(Q(rbp, WakesAt));
+        }
+
+        // Changes RAX, RBX, RCX and RDX.
+        public static void EmitNoteWake(GuestKernelCallBuilder b)
+        {
+            Assembler a = b.Asm;
+            Label noWaker = a.CreateLabel(), counted = a.CreateLabel();
             a.mov(rbx, Q(rbp, ThreadAt));
             a.test(rbx, rbx);
             a.jz(noWaker);
@@ -1009,6 +1123,9 @@ namespace Brovan.Core.Emulation
             return new GuestPickLabels(start, startingEnd, resume, end);
         }
     }
+
+    // Decide can still end the call another way. Undone runs when the call goes to the host instead.
+    internal readonly record struct GuestParkSteps(Action? Decide, Action? Parked, Action? Undone);
 
     internal readonly record struct GuestPickLabels(Label Starting, Label StartingEnd, Label Resume, Label End);
 
