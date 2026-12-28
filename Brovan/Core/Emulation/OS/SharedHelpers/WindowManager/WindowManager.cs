@@ -1678,12 +1678,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         void UpdateLayered(LayeredUpdate update);
 
+        // A swapchain can take NativeHandle from now on. The pixels of the window stay visible until its first picture.
+        void ReservePresentation();
+
         // The window keeps its own pixels off NativeHandle until EndPresentation.
         void BeginPresentation();
 
         void EndPresentation();
 
-        // A child of this window at a rectangle of its client area, owned by the caller.
         bool TryCreateClientSurface(int x, int y, int width, int height, out IPresentationSurface surface);
 
         // Premultiplied BGRA at x and y of the content rect, above any presentation surface.

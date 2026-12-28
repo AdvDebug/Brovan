@@ -139,6 +139,8 @@ internal sealed unsafe class FuzzGuest : IGuestMemory, IDisposable
         return IntPtr.Zero;
     }
 
+    public void BeginHostPresentation(object Hold) { }
+
     public void ReleaseHostWindowHold(object Hold)
     {
     }

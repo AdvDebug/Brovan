@@ -555,7 +555,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return IntPtr.Zero;
 
             HostDisplayMetrics.EnterWindowDpiContext(awareness);
-            return CreateWindowExW(unchecked((int)WS_EX_NOPARENTNOTIFY), _surfaceClassName, null, WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
+            return CreateWindowExW(unchecked((int)WS_EX_NOPARENTNOTIFY), _surfaceClassName, null, WS_CHILD | WS_CLIPSIBLINGS,
                 x, y, Math.Max(width, 0), Math.Max(height, 0), parent, IntPtr.Zero, _instanceHandle, IntPtr.Zero);
         }
 
@@ -2726,6 +2726,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
 
             public IntPtr NativeHandle => _hwnd;
+
+            public void ReservePresentation()
+            {
+            }
 
             public void BeginPresentation()
             {

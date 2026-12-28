@@ -2810,7 +2810,7 @@ namespace Brovan.Generators
                     post.Add("                if (rr >= 0 && p2pr != 0) st.SetSwapchainImages(p1, p2a, p2c);");
                     return true;
                 case "vkQueuePresentKHR":
-                    line = "st.CheckPresentIndices(p1);";
+                    line = "st.CheckPresentIndices(p1); st.BeginPresentation(p1);";
                     post.Add("                if (rr >= 0) inst.Frames.NotePresent();");
                     break;
                 case "vkCreateRayTracingPipelinesNV":

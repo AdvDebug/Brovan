@@ -89,6 +89,8 @@ public sealed class PresenterRepaintTests
         Gui.EnqueueTopLevel(new TopLevelFrame { Window = Window, Visible = true, ClientWidth = 64, ClientHeight = 64 });
         Gui.EnsurePresentationHandle(Window, Window, out object Hold);
         Assert.NotNull(Hold);
+        Assert.False(Display.Shown.HasUnstoredPixels);
+        Gui.BeginPresentation(Hold);
         Assert.True(Display.Shown.HasUnstoredPixels);
         Gui.ReleaseTopLevelHold(Hold);
     }

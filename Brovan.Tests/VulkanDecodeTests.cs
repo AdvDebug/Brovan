@@ -531,6 +531,7 @@ namespace Brovan.Tests
             public void TriggerEventMessage(string Message, LogFlags Flags) { }
             public FrameStats Frames => null!;
             public IntPtr EnsureHostWindowHandle(ulong GuestHwnd, out object Hold) { Hold = null!; return IntPtr.Zero; }
+            public void BeginHostPresentation(object Hold) { }
             public void ReleaseHostWindowHold(object Hold) { }
             public DpiAwareness GetHostWindowAwareness(object Hold) => default;
             public IntPtr HostXcbConnection() => IntPtr.Zero;

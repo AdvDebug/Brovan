@@ -190,6 +190,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         [LibraryImport("libX11.so.6")]
         public static partial int XFlush(IntPtr display);
 
+        [LibraryImport("libX11.so.6")]
+        public static partial int XSync(IntPtr display, int discard);
+
         public const int GenericEvent = 35;
         public const int XIAllMasterDevices = 1;
         public const int XI_RawButtonPress = 15;
@@ -2218,7 +2221,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private static uint SurfaceSize(int value) => (uint)Math.Clamp(value, 1, short.MaxValue);
 
         // Created with no input selected, so its events go to the parent.
-        private IntPtr CreateSurfaceWindow(IntPtr parent, int x, int y, int width, int height)
+        private IntPtr CreateSurfaceWindow(IntPtr parent, int x, int y, int width, int height, bool shown)
         {
             if (_xDisplay == IntPtr.Zero || parent == IntPtr.Zero)
                 return IntPtr.Zero;
@@ -2229,7 +2232,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return IntPtr.Zero;
 
             X11.XSetWindowBackgroundPixmap(_xDisplay, window, IntPtr.Zero);
-            X11.XMapWindow(_xDisplay, window);
+            if (shown)
+                X11.XMapWindow(_xDisplay, window);
 
             // The swapchain names the window on another connection.
             X11.XFlush(_xDisplay);
@@ -3226,6 +3230,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public IntPtr NativeHandle => _window;
 
+            public void ReservePresentation()
+            {
+            }
+
             public void BeginPresentation()
             {
             }
@@ -3240,7 +3248,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (_window == IntPtr.Zero)
                     return false;
 
-                IntPtr child = _manager.CreateSurfaceWindow(_window, x, y, width, height);
+                IntPtr child = _manager.CreateSurfaceWindow(_window, x, y, width, height, false);
                 if (child == IntPtr.Zero)
                     return false;
 
@@ -3255,7 +3263,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 if (_overlay == IntPtr.Zero)
                 {
-                    _overlay = _manager.CreateSurfaceWindow(_window, x, y, width, height);
+                    _overlay = _manager.CreateSurfaceWindow(_window, x, y, width, height, true);
                     if (_overlay == IntPtr.Zero)
                         return;
                 }
@@ -3310,7 +3318,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         X11.XMapWindow(_parent._display, _window);
                     }
 
-                    X11.XFlush(_parent._display);
+                    // The driver presents on a connection of its own, and X gives no order between two connections.
+                    X11.XSync(_parent._display, 0);
                 }
 
                 public void Raise()

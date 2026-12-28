@@ -59,6 +59,8 @@ namespace Brovan.Core.Emulation
 
         IntPtr IGuestMemory.EnsureHostWindowHandle(ulong GuestHwnd, out object Hold) => WinHelper.EnsureHostWindowHandle(GuestHwnd, out Hold);
 
+        void IGuestMemory.BeginHostPresentation(object Hold) => WinHelper.BeginHostPresentation(Hold);
+
         void IGuestMemory.ReleaseHostWindowHold(object Hold) => WinHelper.ReleaseHostWindowHold(Hold);
 
         OS.SharedHelpers.DpiAwareness IGuestMemory.GetHostWindowAwareness(object Hold)

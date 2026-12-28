@@ -715,6 +715,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public IGuestMemory Owner;
             public object Hold;
             public int Users;
+            public bool Presented;
             public DpiAwareness Awareness;
         }
 
@@ -1746,6 +1747,24 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             for (uint k = 0; k < count; k++)
                 CheckImageIndex(((IntPtr*)swapchains)[k], ((uint*)indices)[k]);
+        }
+
+        // Comes after CheckPresentIndices.
+        public unsafe void BeginPresentation(IntPtr info)
+        {
+            if (info == IntPtr.Zero)
+                return;
+
+            uint count = *(uint*)(info + PresentInfoSwapchainCount);
+            IntPtr swapchains = *(IntPtr*)(info + PresentInfoSwapchains);
+            for (uint k = 0; k < count; k++)
+            {
+                if (!_swapchainHolds.TryGetValue(((IntPtr*)swapchains)[k], out SurfaceHold hold) || hold.Presented)
+                    continue;
+
+                hold.Presented = true;
+                hold.Owner.BeginHostPresentation(hold.Hold);
+            }
         }
 
         public unsafe void CheckReleasedIndices(IntPtr info)

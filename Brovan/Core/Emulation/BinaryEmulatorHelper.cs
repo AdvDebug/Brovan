@@ -274,6 +274,9 @@ namespace Brovan.Core.Emulation
         // The hold keeps the host window for a guest surface until ReleaseHostWindowHold.
         IntPtr EnsureHostWindowHandle(ulong GuestHwnd, out object Hold);
 
+        // Comes before the first present, which covers what the guest drew into the window.
+        void BeginHostPresentation(object Hold);
+
         void ReleaseHostWindowHold(object Hold);
 
         OS.SharedHelpers.DpiAwareness GetHostWindowAwareness(object Hold);

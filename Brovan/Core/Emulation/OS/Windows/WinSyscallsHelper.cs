@@ -12304,6 +12304,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             return DesktopWindow?.NativeHandle ?? IntPtr.Zero;
         }
 
+        public void BeginHostPresentation(object Hold)
+        {
+            if (Hold != null && DesktopDisplay is GuiThreadManager GuiManager)
+                GuiManager.BeginPresentation(Hold);
+        }
+
         public void ReleaseHostWindowHold(object Hold)
         {
             if (Hold != null && DesktopDisplay is GuiThreadManager GuiManager)

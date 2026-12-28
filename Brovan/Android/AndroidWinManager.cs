@@ -374,10 +374,19 @@ namespace Brovan.Android
         {
             private readonly AndroidWinManager _manager;
             private readonly ulong _guest;
-            private int _layer;
-            private IntPtr _native;
+            private sealed class HostLayer
+            {
+                public IntPtr Native;
+                public int Id;
+                public bool PixelsPosted;
+                public LayerState? Applied;
+            }
+
+            // An Android buffer queue takes one producer, and a layer stays connected once it has posted pixels. So a
+            // presenter and the pixels of the window have a layer each until the first picture comes.
+            private HostLayer _presenter;
+            private HostLayer _pixels;
             private bool _presenting;
-            private bool _pixelsPosted;
 
             private AndroidTopLevel _owner;
             private uint _style;
@@ -411,15 +420,13 @@ namespace Brovan.Android
             private int _layeredHeight;
 
             private readonly record struct LayerState(int X, int Y, int Width, int Height, int Z, bool Shown, float Alpha);
-            private LayerState? _applied;
 
             internal readonly AndroidGdiSurface.WindowBuffer Buffer = new();
 
             internal AndroidTopLevel(AndroidWinManager manager, int layer, IntPtr native, in TopLevelFrame frame, AndroidTopLevel owner)
             {
                 _manager = manager;
-                _layer = layer;
-                _native = native;
+                _pixels = new HostLayer { Native = native, Id = layer };
                 _guest = frame.Window;
                 _owner = owner;
                 _style = frame.GuestStyle;
@@ -506,58 +513,100 @@ namespace Brovan.Android
 
             private void Apply()
             {
-                if (_native == IntPtr.Zero)
-                    return;
-
-                LayerState state = new(_x, _y, _width, _height, _order, _shown && _state != WindowState.Minimized, _alpha);
-                if (state == _applied)
-                    return;
-
-                _applied = state;
-                AndroidHost.ApplyLayer(_layer, state.X, state.Y, state.Width, state.Height, state.Z, state.Shown, state.Alpha);
-
-                if (state.Shown)
+                bool changed = Apply(_pixels, 2 * _order);
+                changed |= Apply(_presenter, 2 * _order + 1);
+                if (changed && _shown && _state != WindowState.Minimized)
                     _manager.NoteWindowShown();
+            }
+
+            private bool Apply(HostLayer layer, int z)
+            {
+                if (layer == null)
+                    return false;
+
+                LayerState state = new(_x, _y, _width, _height, z, _shown && _state != WindowState.Minimized, _alpha);
+                if (state == layer.Applied)
+                    return false;
+
+                layer.Applied = state;
+                AndroidHost.ApplyLayer(layer.Id, state.X, state.Y, state.Width, state.Height, state.Z, state.Shown, state.Alpha);
+                return true;
             }
 
             internal void Flush()
             {
-                if (!_shown || _native == IntPtr.Zero || _presenting)
+                if (!_shown || _presenting || NativeHandle == IntPtr.Zero)
                     return;
 
-                if (_layered != null)
+                AndroidGdiSurface.WindowBuffer buffer = _layered ?? Buffer;
+                if (buffer.Dirty && buffer.Width != 0 && TryEnsurePixelLayer())
                 {
-                    if (_layered.Dirty && _layered.Width != 0)
-                    {
-                        AndroidGdiSurface.Post(_native, _layered.Pixels, _layered.Width, _layered.Height, false, 0, true);
-                        _pixelsPosted = true;
-                    }
-
-                    _layered.Dirty = false;
-                    return;
+                    bool layered = _layered != null;
+                    AndroidGdiSurface.Post(_pixels.Native, buffer.Pixels, buffer.Width, buffer.Height, !layered && _keyed, layered ? 0 : _key, layered);
+                    _pixels.PixelsPosted = true;
                 }
 
-                if (Buffer.Dirty && Buffer.Width != 0)
-                {
-                    AndroidGdiSurface.Post(_native, Buffer.Pixels, Buffer.Width, Buffer.Height, _keyed, _key, false);
-                    _pixelsPosted = true;
-                }
-
-                Buffer.Dirty = false;
+                buffer.Dirty = false;
             }
 
-            // An Android buffer queue takes one producer, and the window stays connected once it has posted pixels.
+            private bool TryEnsurePixelLayer()
+            {
+                if (_pixels != null)
+                    return true;
+
+                _pixels = CreateHostLayer();
+                Apply();
+                return _pixels != null;
+            }
+
+            private static HostLayer CreateHostLayer()
+            {
+                IntPtr native = AndroidHost.CreateLayer(out int id);
+                return native == IntPtr.Zero ? null : new HostLayer { Native = native, Id = id };
+            }
+
+            public void ReservePresentation()
+            {
+                if (_presenter != null || _pixels == null)
+                    return;
+
+                if (!_pixels.PixelsPosted)
+                {
+                    (_presenter, _pixels) = (_pixels, null);
+                    Apply();
+                    return;
+                }
+
+                _presenter = CreateHostLayer();
+                if (_presenter == null)
+                    return;
+
+                _manager._topLevels.Remove(_pixels.Native);
+                _manager._topLevels[_presenter.Native] = this;
+                Apply();
+            }
+
             public void BeginPresentation()
             {
-                if (_pixelsPosted)
-                    RenewLayer();
-
                 _presenting = true;
+                if (_presenter != null)
+                    Release(ref _pixels);
             }
 
             public void EndPresentation()
             {
                 _presenting = false;
+                if (_presenter != null)
+                {
+                    _manager._topLevels.Remove(_presenter.Native);
+                    if (_pixels == null)
+                        (_pixels, _presenter) = (_presenter, null);
+                    else
+                        Release(ref _presenter);
+                    _manager._topLevels[_pixels.Native] = this;
+                    Apply();
+                }
+
                 Buffer.Dirty = true;
                 if (_layered != null)
                     _layered.Dirty = true;
@@ -575,24 +624,6 @@ namespace Brovan.Android
 
             public void HideOverlay()
             {
-            }
-
-            private void RenewLayer()
-            {
-                if (_native == IntPtr.Zero)
-                    return;
-
-                IntPtr native = AndroidHost.CreateLayer(out int layer);
-                if (native == IntPtr.Zero)
-                    return;
-
-                ReleaseNative();
-                _native = native;
-                _layer = layer;
-                _manager._topLevels[native] = this;
-                _pixelsPosted = false;
-                _applied = null;
-                Apply();
             }
 
             public string Title
@@ -645,7 +676,7 @@ namespace Brovan.Android
                 set { }
             }
 
-            public IntPtr NativeHandle => _native;
+            public IntPtr NativeHandle => (_presenter ?? _pixels)?.Native ?? IntPtr.Zero;
 
             public void SetFrame(uint style, uint guestStyle, uint exStyle)
             {
@@ -779,18 +810,19 @@ namespace Brovan.Android
 
             public void Dispose()
             {
-                if (_native == IntPtr.Zero)
-                    return;
-
-                ReleaseNative();
-                _native = IntPtr.Zero;
+                _manager._topLevels.Remove(NativeHandle);
+                Release(ref _presenter);
+                Release(ref _pixels);
             }
 
-            private void ReleaseNative()
+            private static void Release(ref HostLayer layer)
             {
-                _manager._topLevels.Remove(_native);
-                AndroidNative.NativeWindowRelease(_native);
-                AndroidHost.ReleaseLayer(_layer);
+                if (layer == null)
+                    return;
+
+                AndroidNative.NativeWindowRelease(layer.Native);
+                AndroidHost.ReleaseLayer(layer.Id);
+                layer = null;
             }
         }
 

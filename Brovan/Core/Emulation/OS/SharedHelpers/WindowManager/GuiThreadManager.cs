@@ -25,6 +25,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         SetCursorClip,
         SetCursor,
         EnsureTopLevel,
+        BeginPresentation,
         ReleaseTopLevelHold,
         HideTopLevels,
         Shutdown,
@@ -99,6 +100,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public IPresentationSurface Surface;
         public int Count;
         public ChildSurfacePlace Place;
+
+        private readonly TaskCompletionSource<bool> _presenting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<bool> Presenting => _presenting.Task;
+
+        public void SetPresenting() => _presenting.TrySetResult(true);
 
         public PresenterHold(ITopLevelWindow host, ulong root, ulong window)
         {
@@ -575,6 +582,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             (ulong Root, ulong Window)[] keys = _childPresenters.Keys.ToArray();
             Array.Sort(keys);
             Volatile.Write(ref _childPresenterKeys, keys);
+        }
+
+        // Waits for the GUI thread, because a program that presents one picture only would lose it.
+        public void BeginPresentation(object hold)
+        {
+            if (_disposed || hold is not PresenterHold held || held.Presenting.IsCompleted)
+                return;
+
+            Submit(new GuiCommand { Kind = GuiCommandKind.BeginPresentation, Request = held });
+            WaitForGuiThread(held.Presenting, nameof(BeginPresentation));
         }
 
         public void ReleaseTopLevelHold(object hold)
@@ -1526,10 +1543,14 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     if (hold == null && request.Window != command.Hwnd)
                         ReleaseChildSurface(command.Hwnd, request.Window);
 
-                    // Read after the hold began, because BeginPresentation can replace the host's native window.
+                    // Read after the hold began, because ReservePresentation can replace the host's native window.
                     request.SetResult((hold, hold?.NativeHandle ?? IntPtr.Zero));
                     return;
                 }
+
+                case GuiCommandKind.BeginPresentation:
+                    BeginHoldPresentation((PresenterHold)command.Request);
+                    return;
 
                 case GuiCommandKind.ReleaseTopLevelHold:
                     ReleaseHold((PresenterHold)command.Request);
@@ -1992,7 +2013,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 foreach (PresenterHold hold in holds)
                 {
-                    if (hold.Surface == null)
+                    if (hold.Surface == null && hold.Presenting.IsCompleted)
                         return true;
                 }
             }
@@ -2058,7 +2079,6 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 place.Visible ??= Array.Empty<GdiClipRect>();
                 hold.Place = place;
-                ShowChildSurface(hold);
                 return true;
             }
 
@@ -2069,14 +2089,35 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 return true;
             }
 
-            if (host is IBackingStoreTarget target)
+            RunHostCall(host, static window => window.ReservePresentation());
+            return true;
+        }
+
+        private void BeginHoldPresentation(PresenterHold hold)
+        {
+            if (hold.Presenting.IsCompleted)
+                return;
+
+            if (hold.IsChild)
             {
-                target.Store?.BeginHold();
-                target.HasUnstoredPixels = true;
+                ShowChildSurface(hold);
+            }
+            else if (hold.Surface != null)
+            {
+                RunHostCall(hold, static shown => shown.Surface.SetRegion(null, 0, 0));
+            }
+            else
+            {
+                if (hold.Host is IBackingStoreTarget target)
+                {
+                    target.Store?.BeginHold();
+                    target.HasUnstoredPixels = true;
+                }
+
+                RunHostCall(hold.Host, static window => window.BeginPresentation());
             }
 
-            RunHostCall(host, static window => window.BeginPresentation());
-            return true;
+            hold.SetPresenting();
         }
 
         private void PlaceChildSurfaces(ITopLevelWindow host, in TopLevelFrame frame)
@@ -2106,7 +2147,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (!place.HasBoundsOf(old))
                     RunHostCall(hold, static moved => moved.Surface.SetBounds(moved.Place.X, moved.Place.Y, moved.Place.Width, moved.Place.Height));
 
-                ShowChildSurface(hold);
+                if (hold.Presenting.IsCompleted)
+                    ShowChildSurface(hold);
             }
 
             if (restack)
@@ -2166,7 +2208,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
             else
             {
-                (host as IBackingStoreTarget)?.Store?.EndHold();
+                if (hold.Presenting.IsCompleted)
+                    (host as IBackingStoreTarget)?.Store?.EndHold();
                 RunHostCall(host, static window => window.EndPresentation());
             }
 
