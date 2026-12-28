@@ -3197,6 +3197,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         public uint DefaultHardErrorMode = InitialHardErrorMode;
         public uint ProcessDebugFlags = 1;
 
+        internal const uint ExecuteOptionDisable = 0x1;
+        internal const uint ExecuteOptionEnable = 0x2;
+
+        // The loader of a 32-bit process sets them for its image (LdrpInitializeProcess).
+        internal uint ExecuteOptions;
+
         // One processor group, so no more processors than the guest pointer has bits.
         internal uint ProcessorCount => HostProcessorCount(PointerSize * 8);
 

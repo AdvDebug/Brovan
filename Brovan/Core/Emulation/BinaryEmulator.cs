@@ -4941,11 +4941,11 @@ namespace Brovan.Core.Emulation
             if (Type == BackendMemoryAccessType.FetchUnmapped && Address == 0 && Guest.EndsThreadOnNullFetch((uint)CurrentThreadId))
                 return false;
 
-            if (TryHandleGuardPageViolation(Type, Address, out bool ResumeAfterGuard))
+            if (TryHandleGuardPageViolation(Type, Address, out bool Resume) || TryGrantExecute(Type, Address, out Resume))
             {
                 SchedulerRefreshRequested = true;
 
-                if (ResumeAfterGuard)
+                if (Resume)
                     _emulator.StopEmulation();
 
                 return false;

@@ -1910,6 +1910,44 @@ namespace Brovan.Core.Emulation
             return true;
         }
 
+        private bool _executeGranted;
+
+        // MiCanGrantExecute. The region keeps its protection, so a query does not show the grant.
+        internal bool TryGrantExecute(BackendMemoryAccessType Type, ulong Address, out bool Granted)
+        {
+            Granted = false;
+            if (Type != BackendMemoryAccessType.FetchProtected || WindowsGuest == null || _binary.Architecture != BinaryArchitecture.x86
+                || (WinHelper.ExecuteOptions & (WinSysHelper.ExecuteOptionDisable | WinSysHelper.ExecuteOptionEnable)) == WinSysHelper.ExecuteOptionDisable)
+                return false;
+
+            using RankedLock.Scope AddressHold = AddressSpace.Hold();
+            if (!TryFindMemoryRegion(Address, out MemoryRegion Region) || !IsDataRegion(Region)
+                || !_emulator.SetMemoryProtection(Address & ~(PageSize - 1), PageSize, Region.Protections | MemoryProtection.Execute))
+                return false;
+
+            _executeGranted = true;
+            Granted = true;
+            return true;
+        }
+
+        internal void RevokeExecuteGrants()
+        {
+            using RankedLock.Scope AddressHold = AddressSpace.Hold();
+            if (!_executeGranted)
+                return;
+
+            foreach (MemoryRegion Region in _memory.AsSpan())
+            {
+                if (IsDataRegion(Region) && !_emulator.SetMemoryProtection(Region.BaseAddress, AlignToPageSize(Region.Size), Region.Protections))
+                    Utils.LogError($"[RevokeExecuteGrants] Could not protect 0x{Region.Size:X} bytes at 0x{Region.BaseAddress:X}: {_emulator.GetLastError()}.");
+            }
+            _executeGranted = false;
+        }
+
+        private static bool IsDataRegion(in MemoryRegion Region)
+            => Region.IsCommitted && !HasGuardProtection(Region.SpecialProtections)
+                && (Region.Protections & (MemoryProtection.Read | MemoryProtection.Execute)) == MemoryProtection.Read;
+
         internal bool TryResolveGuardPage(ulong Address, out NTSTATUS Status)
         {
             Status = NTSTATUS.STATUS_GUARD_PAGE_VIOLATION;

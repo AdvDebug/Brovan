@@ -11,10 +11,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 {
     internal class NtQueryInformationProcess : IWinSyscall
     {
-        // MEM_EXECUTE_OPTION_DISABLE | DISABLE_THUNK_EMULATION | PERMANENT.
-        private const uint MemExecuteOptionsDepOn = 0xD;
-        private const uint MemExecuteOptionEnable = 0x2;
-        private const ushort DllCharacteristicsNxCompat = 0x0100;
+        // Disable, no thunk emulation and permanent (KeGetExecuteOptions).
+        private const uint NativeExecuteOptions = 0xD;
 
         public NTSTATUS Handle(BinaryEmulator Instance)
         {
@@ -210,18 +208,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                             if (!Own)
                                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-                            if (OutBufferLength < sizeof(uint))
+                            if (OutBufferLength != sizeof(uint))
                                 return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
 
-                            if (!Instance.IsRegionMapped(OutBufferPtr, sizeof(uint)))
-                                return NTSTATUS.STATUS_ACCESS_VIOLATION;
-
-                            ushort DllCharacteristics = Wide
-                                ? Instance._binary.PE.OptionalHeader64.DllCharacteristics
-                                : Instance._binary.PE.OptionalHeader32.DllCharacteristics;
-                            uint ExecuteFlags = Wide || (DllCharacteristics & DllCharacteristicsNxCompat) != 0 ? MemExecuteOptionsDepOn : MemExecuteOptionEnable;
-
-                            if (!Instance.WinHelper.WriteUInt32(OutBufferPtr, ExecuteFlags))
+                            if (!Instance.WinHelper.WriteUInt32(OutBufferPtr, Wide ? NativeExecuteOptions : Instance.WinHelper.ExecuteOptions))
                                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
                             SetReturnLength(sizeof(uint));

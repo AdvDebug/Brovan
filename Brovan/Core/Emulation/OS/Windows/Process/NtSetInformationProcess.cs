@@ -21,6 +21,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return AllocateThreadStack(Instance, ProcessHandle, ProcessInformation, ProcessInformationLength);
             if (InfoClass == PROCESSINFOCLASS.ProcessTlsInformation)
                 return ReplaceThreadTls(Instance, ProcessHandle, ProcessInformation, ProcessInformationLength);
+            if (InfoClass == PROCESSINFOCLASS.ProcessExecuteFlags)
+                return SetExecuteOptions(Instance, ProcessHandle, ProcessInformation, ProcessInformationLength);
 
             NTSTATUS Status = Instance.WinHelper.ResolveProcessHandle(ProcessHandle, AccessMask.ProcessSetInformation, out WinProcess Target);
             if (Status == NTSTATUS.STATUS_ACCESS_DENIED)
@@ -73,7 +75,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 case PROCESSINFOCLASS.ProcessDebugPort:
                 case PROCESSINFOCLASS.ProcessPriorityBoost:
                 case PROCESSINFOCLASS.ProcessIoPriority:
-                case PROCESSINFOCLASS.ProcessExecuteFlags:
                 case PROCESSINFOCLASS.ProcessAffinityUpdateMode:
                 case PROCESSINFOCLASS.ProcessTokenVirtualizationEnabled:
                 case PROCESSINFOCLASS.ProcessConsoleHostProcess:
@@ -90,6 +91,41 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Instance.TriggerEventMessage($"[!] NtSetInformationProcess: {InfoClass} (0x{(uint)InfoClass:X}) not implemented.", LogFlags.Syscall);
                     return NTSTATUS.STATUS_SUCCESS;
             }
+        }
+
+        // KeSetExecuteOptions.
+        private static NTSTATUS SetExecuteOptions(BinaryEmulator Instance, ulong ProcessHandle, ulong Information, uint Length)
+        {
+            const uint Permanent = 0x8;
+            const uint AtlThunkAndImageDispatchEnable = 0x30;
+            const uint Valid = 0x7F;
+            const uint Mode = WinSysHelper.ExecuteOptionDisable | WinSysHelper.ExecuteOptionEnable;
+
+            if (Length != sizeof(uint))
+                return NTSTATUS.STATUS_INFO_LENGTH_MISMATCH;
+
+            Span<byte> Captured = stackalloc byte[sizeof(uint)];
+            if (!Instance.ReadMemory(Information, Captured))
+                return NTSTATUS.STATUS_ACCESS_VIOLATION;
+            uint Options = BinaryPrimitives.ReadUInt32LittleEndian(Captured);
+
+            if (!HandleManager.IsCurrentProcessPseudoHandle(ProcessHandle) || (Options & ~Valid) != 0
+                || Instance._binary.Architecture != BinaryArchitecture.x86)
+                return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            uint Current = Instance.WinHelper.ExecuteOptions;
+            if ((Current & Permanent) != 0)
+                return NTSTATUS.STATUS_ACCESS_DENIED;
+
+            Current &= (Options & WinSysHelper.ExecuteOptionDisable) != 0 ? ~Mode : ~WinSysHelper.ExecuteOptionDisable;
+            Current |= Options;
+            if ((Current & WinSysHelper.ExecuteOptionEnable) != 0)
+                Current |= AtlThunkAndImageDispatchEnable;
+            Instance.WinHelper.ExecuteOptions = Current;
+
+            if ((Options & Mode) == WinSysHelper.ExecuteOptionDisable)
+                Instance.RevokeExecuteGrants();
+            return NTSTATUS.STATUS_SUCCESS;
         }
 
         // The _EX form puts a node and three reserved ULONGs in front (MmAllocateUserStack).

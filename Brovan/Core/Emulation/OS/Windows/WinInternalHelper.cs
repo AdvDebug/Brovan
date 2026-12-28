@@ -593,6 +593,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int OffsetNtMinorVersion = 0x270;
         private const int OffsetProcessorFeatures = 0x274;
         private const int OffsetSuiteMask = 0x2D0;
+        private const int OffsetMitigationPolicies = 0x2D5;
         private const int OffsetCyclesPerYield = 0x2D6;
         private const int OffsetActiveConsoleId = 0x2D8;
         private const int OffsetConsoleSessionForegroundProcessId = 0x338;
@@ -1041,6 +1042,9 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 // KdDebuggerEnabled
                 WriteByte(0x02D4, 0x00);
+
+                // NXSupportPolicy OptIn and SEHValidationPolicy OptIn, the defaults of a client Windows.
+                WriteByte(OffsetMitigationPolicies, 0x0A);
 
                 // SafeBootMode
                 WriteByte(0x02EC, 0x00);
