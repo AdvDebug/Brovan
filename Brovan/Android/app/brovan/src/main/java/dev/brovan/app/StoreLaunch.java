@@ -14,6 +14,7 @@ import android.os.Parcel;
 import android.os.Process;
 import android.os.RemoteException;
 import android.os.SystemClock;
+import android.text.format.Formatter;
 import android.util.Log;
 import android.widget.Toast;
 
@@ -76,9 +77,58 @@ final class StoreLaunch {
         startProgram(activity, program, settings, null, ready, failed);
     }
 
-    // Reserve the build before reading its launch arguments.
+    // Steam loads its own updates at its start, on mobile data too.
+    static void steamUpdateThen(Activity activity, Runnable go, Consumer<String> failed) {
+        if (ClientSession.current() != null || !InstallSheet.savedWifiOnly(activity) || !onMobileData(activity)
+                || !ClientSession.steamInstalled(activity)) {
+            go.run();
+            return;
+        }
+        WORKER.execute(() -> {
+            long bytes = ClientSession.steamUpdateBytes(activity);
+            activity.runOnUiThread(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) {
+                    return;
+                }
+                if (bytes == 0) {
+                    go.run();
+                    return;
+                }
+                boolean known = bytes > 0;
+                String size = known ? Formatter.formatShortFileSize(activity, bytes) : "";
+                if (activity instanceof AppCompatActivity) {
+                    Theming.dialog(activity)
+                            .setTitle(known ? R.string.steam_update_title : R.string.steam_update_maybe_title)
+                            .setMessage(known ? activity.getString(R.string.steam_update_message, size)
+                                    : activity.getString(R.string.steam_update_maybe_message))
+                            .setPositiveButton(R.string.steam_update_go, (dialog, which) -> go.run())
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .show();
+                } else {
+                    failed.accept(known ? activity.getString(R.string.steam_update_elsewhere, size)
+                            : activity.getString(R.string.steam_update_maybe_elsewhere));
+                }
+            });
+        });
+    }
+
     private static void startReserved(Activity activity, String id, Settings settings, Consumer<Intent> ready,
                                       Consumer<String> failed) {
+        try {
+            if (new Library(activity).find(id).mayNeedSteam()) {
+                steamUpdateThen(activity, () -> reserveAndStart(activity, id, settings, ready, failed), failed);
+                return;
+            }
+        } catch (IOException failure) {
+            failed.accept(failure.getMessage());
+            return;
+        }
+        reserveAndStart(activity, id, settings, ready, failed);
+    }
+
+    // Reserve the build before reading its launch arguments.
+    private static void reserveAndStart(Activity activity, String id, Settings settings, Consumer<Intent> ready,
+                                        Consumer<String> failed) {
         Library library = new Library(activity);
         Program program;
         String reservation;
@@ -249,6 +299,13 @@ final class StoreLaunch {
         } catch (JSONException unreadable) {
             return false;
         }
+    }
+
+    private static boolean onMobileData(Context context) {
+        ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
+        NetworkCapabilities capabilities = connectivity == null ? null
+                : connectivity.getNetworkCapabilities(connectivity.getActiveNetwork());
+        return capabilities != null && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
     }
 
     private static boolean online(Context context) {

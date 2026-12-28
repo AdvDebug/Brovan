@@ -1011,7 +1011,8 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         holder.detail.setText(detail);
         holder.detail.setCompoundDrawablesRelativeWithIntrinsicBounds(cloud, null, null, null);
         holder.syncFrame.setVisibility(failed ? View.VISIBLE : View.GONE);
-        holder.sync.setOnClickListener(button -> ClientSession.sync(this, program));
+        holder.sync.setOnClickListener(button ->
+                StoreLaunch.steamUpdateThen(this, () -> ClientSession.sync(this, program), this::snack));
     }
 
     private void showHeroArt(TopHolder holder, Program program, Bitmap cover) {

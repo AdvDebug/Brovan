@@ -91,6 +91,19 @@ namespace Brovan.Stores
             return plan;
         }
 
+        public static long UpdateBytes(string steam, CancellationToken cancel) => UpdateBytes(steam, Download(cancel));
+
+        internal static long UpdateBytes(string steam, byte[] list)
+        {
+            (string version, List<Package> packages) = Read(list);
+            string folder = Path.Combine(steam, PackageFolder);
+            FileInfo installed = new(Path.Combine(folder, List + ".manifest"));
+            if (installed.Exists && installed.Length <= MaxListBytes && Read(File.ReadAllBytes(installed.FullName)).Version == version)
+                return 0;
+            // Steam keeps the packages it installed and loads only the others.
+            return packages.Sum(package => new FileInfo(Path.Combine(folder, package.File)) is { Exists: true } held && held.Length == package.Bytes ? 0 : package.Bytes);
+        }
+
         internal static long DiskBytes(byte[] list)
         {
             List<Package> packages = Read(list).Packages;

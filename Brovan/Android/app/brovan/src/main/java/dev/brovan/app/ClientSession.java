@@ -325,6 +325,16 @@ final class ClientSession {
         }
     }
 
+    // -1 when nobody knows.
+    static long steamUpdateBytes(Context context) {
+        try {
+            JSONObject request = new JSONObject(Collections.singletonMap("root", clientFolder(context).getAbsolutePath()));
+            return StoreAccounts.callWithoutAccount(StoreAccounts.STEAM, "clientUpdate", request).optLong("bytes", -1);
+        } catch (IOException unreadable) {
+            return -1;
+        }
+    }
+
     // Android names the files folder through a link. The guest knows only the path behind it as its drive.
     static File clientFolder(Context context) throws IOException {
         return new File(context.getFilesDir(), STEAM_FOLDER).getCanonicalFile();

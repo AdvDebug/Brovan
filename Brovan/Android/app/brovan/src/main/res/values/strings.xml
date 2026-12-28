@@ -690,6 +690,13 @@
     <string name="start_client_loading">This game starts through Steam, and Steam is still downloading.</string>
     <string name="start_client_stopped">This game starts through Steam, and Steam did not finish downloading. Look in Downloads.</string>
     <string name="start_client_missing">This game needs Steam. Start it once from Brovan to install Steam.</string>
+    <string name="steam_update_title">Steam has an update</string>
+    <string name="steam_update_message">Steam downloads %1$s before it starts, and you\'re on mobile data.</string>
+    <string name="steam_update_go">Use mobile data</string>
+    <string name="steam_update_elsewhere">Steam has an update of %1$s, and you\'re on mobile data. Start the game from Brovan.</string>
+    <string name="steam_update_maybe_title">Use mobile data?</string>
+    <string name="steam_update_maybe_message">Brovan could not check whether Steam has an update. Steam would download it before it starts, and you\'re on mobile data.</string>
+    <string name="steam_update_maybe_elsewhere">Steam may have an update, and you\'re on mobile data. Start the game from Brovan.</string>
     <string name="start_signing_in">Signing in</string>
     <string name="start_still_signing_in">Still signing in</string>
     <string name="start_checking">Checking the game</string>

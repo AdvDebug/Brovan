@@ -26,6 +26,9 @@ namespace Brovan.Stores
 
         private static readonly object ProfileGate = new();
 
+        // The player waits for it after pressing Play.
+        private const int ClientUpdateWaitMs = 5_000;
+
         public static string Execute(string requestJson)
         {
             JsonDocument document;
@@ -67,6 +70,8 @@ namespace Brovan.Stores
                     return Local(request, (_, steam) => ClientProgress(steam, request));
                 if (op == "clientInstalled")
                     return Local(request, (_, steam) => Reply(writer => writer.WriteBoolean("installed", SteamHandover.Image(steam) != null)));
+                if (op == "clientUpdate")
+                    return Local(request, (_, steam) => ClientUpdate(steam));
                 if (op == "clientPlace")
                 {
                     return Local(request, (client, root) => Reply(writer => writer.WriteBoolean("installed",
@@ -745,6 +750,20 @@ namespace Brovan.Stores
         }
 
         private static string Name<T>(T value) where T : struct, Enum => JsonNamingPolicy.CamelCase.ConvertName(value.ToString());
+
+        private static string ClientUpdate(string steam)
+        {
+            using CancellationTokenSource limit = new(ClientUpdateWaitMs);
+            try
+            {
+                long bytes = SteamClientFiles.UpdateBytes(steam, limit.Token);
+                return Reply(writer => writer.WriteNumber("bytes", bytes));
+            }
+            catch (OperationCanceledException)
+            {
+                return Failure(StoreFailure.Network, "Steam's servers did not answer in time.");
+            }
+        }
 
         private static string FinishClient(IStoreClient client, string root, JsonElement request)
         {

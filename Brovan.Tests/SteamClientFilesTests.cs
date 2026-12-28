@@ -303,6 +303,26 @@ namespace Brovan.Tests
         }
 
         [Fact]
+        public void AnUpdateCostsThePackagesThatSteamDoesNotHold()
+        {
+            string packages = Path.Combine(Steam, "package");
+            Directory.CreateDirectory(packages);
+            long all = _packages.Values.Sum(bytes => (long)bytes.Length);
+            Assert.Equal(all, SteamClientFiles.UpdateBytes(Steam, _list));
+            (string first, byte[] held) = _packages.First();
+            File.WriteAllBytes(Path.Combine(packages, first), held);
+            Assert.Equal(all - held.Length, SteamClientFiles.UpdateBytes(Steam, _list));
+            File.WriteAllBytes(Path.Combine(packages, first), new byte[held.Length - 1]);
+            Assert.Equal(all, SteamClientFiles.UpdateBytes(Steam, _list));
+
+            string installed = Path.Combine(packages, "steam_client_win64.manifest");
+            File.WriteAllText(installed, Encoding.UTF8.GetString(_list).Replace("1797911173", "1769731672"));
+            Assert.Equal(all, SteamClientFiles.UpdateBytes(Steam, _list));
+            File.WriteAllBytes(installed, _list);
+            Assert.Equal(0, SteamClientFiles.UpdateBytes(Steam, _list));
+        }
+
+        [Fact]
         public void AFolderThatHoldsSteamIsNeverADownload()
         {
             Directory.CreateDirectory(Steam);
