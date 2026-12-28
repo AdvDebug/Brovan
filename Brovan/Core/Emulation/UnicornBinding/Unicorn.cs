@@ -91,6 +91,7 @@ namespace Brovan.Core.Emulation
             public IntPtr BufferBase;
             public bool Aliased;
             public bool Shared;
+            public bool RunsCode;
         }
 
         private sealed class RegionCache
@@ -519,7 +520,7 @@ namespace Brovan.Core.Emulation
                     return false;
                 }
 
-                InsertMappedRegion(new MappedRegion { Address = address, Size = size, Ptr = hostPointer, BufferBase = OwnerBuffer, Aliased = Aliased, Shared = true });
+                InsertMappedRegion(new MappedRegion { Address = address, Size = size, Ptr = hostPointer, BufferBase = OwnerBuffer, Aliased = Aliased, Shared = true, RunsCode = CanRunCode(protection) });
                 return true;
             }
         }
@@ -722,7 +723,7 @@ namespace Brovan.Core.Emulation
                     if (Succeeded(uc_mem_map_ptr(_uc, address, new UIntPtr(size), protection, (IntPtr)ptr)))
                     {
                         _table.Add((IntPtr)ptr, new BackingBlock { Size = size });
-                        InsertMappedRegion(new MappedRegion { Address = address, Size = size, Ptr = (IntPtr)ptr, BufferBase = (IntPtr)ptr });
+                        InsertMappedRegion(new MappedRegion { Address = address, Size = size, Ptr = (IntPtr)ptr, BufferBase = (IntPtr)ptr, RunsCode = CanRunCode(protection) });
                         return true;
                     }
                     FreeBacking(ptr, nativeSize);
@@ -731,7 +732,7 @@ namespace Brovan.Core.Emulation
                 t_error = UCErrors.UC_ERR_OK;
                 if (Succeeded(uc_mem_map(_uc, address, new UIntPtr(size), protection)))
                 {
-                    InsertMappedRegion(new MappedRegion { Address = address, Size = size, Ptr = IntPtr.Zero, BufferBase = IntPtr.Zero });
+                    InsertMappedRegion(new MappedRegion { Address = address, Size = size, Ptr = IntPtr.Zero, BufferBase = IntPtr.Zero, RunsCode = CanRunCode(protection) });
                     return true;
                 }
             }
@@ -821,7 +822,8 @@ namespace Brovan.Core.Emulation
                         Ptr = Region.Ptr,
                         BufferBase = Region.BufferBase,
                         Aliased = Region.Aliased,
-                        Shared = Region.Shared
+                        Shared = Region.Shared,
+                        RunsCode = Region.RunsCode
                     });
                 }
 
@@ -838,7 +840,8 @@ namespace Brovan.Core.Emulation
                         Ptr = TailPtr,
                         BufferBase = Region.BufferBase,
                         Aliased = Region.Aliased,
-                        Shared = Region.Shared
+                        Shared = Region.Shared,
+                        RunsCode = Region.RunsCode
                     });
                 }
 
@@ -869,6 +872,7 @@ namespace Brovan.Core.Emulation
             {
                 fixed (byte* src = value)
                     Unsafe.CopyBlockUnaligned(dst + offset, src, writeLen);
+                DropWrittenCode(address, writeLen);
                 return true;
             }
 
@@ -893,6 +897,7 @@ namespace Brovan.Core.Emulation
                         return false;
                     if (_watch.HasWatchedPages) RecordHostAccess(address, writeLen, true);
                     MirrorAfterHostWrite(address, writeLen);
+                    DropWrittenCode(address, writeLen);
                     return true;
                 }
                 finally
@@ -925,6 +930,7 @@ namespace Brovan.Core.Emulation
             {
                 fixed (byte* src = Value)
                     Unsafe.CopyBlockUnaligned(dst + dstOffset, src + Offset, (uint)Length);
+                DropWrittenCode(Address, (ulong)Length);
                 return true;
             }
 
@@ -949,6 +955,7 @@ namespace Brovan.Core.Emulation
                         return false;
                     if (_watch.HasWatchedPages) RecordHostAccess(Address, (ulong)Length, true);
                     MirrorAfterHostWrite(Address, (ulong)Length);
+                    DropWrittenCode(Address, (ulong)Length);
                     return true;
                 }
                 finally
@@ -972,6 +979,7 @@ namespace Brovan.Core.Emulation
             {
                 fixed (byte* src = value)
                     Unsafe.CopyBlockUnaligned(dst + offset, src, writeLen);
+                DropWrittenCode(address, writeLen);
                 return true;
             }
 
@@ -993,6 +1001,7 @@ namespace Brovan.Core.Emulation
                         return false;
                     if (_watch.HasWatchedPages) RecordHostAccess(address, writeLen, true);
                     MirrorAfterHostWrite(address, writeLen);
+                    DropWrittenCode(address, writeLen);
                     return true;
                 }
             }
@@ -1012,17 +1021,15 @@ namespace Brovan.Core.Emulation
             {
                 byte* Target = Destination + Offset;
 
-                if (WriteLen == ValueBytes)
+                switch (WriteLen == ValueBytes ? ValueBytes : 0)
                 {
-                    switch (ValueBytes)
-                    {
-                        case 8: Unsafe.WriteUnaligned(Target, Value); return true;
-                        case 4: Unsafe.WriteUnaligned(Target, (uint)Value); return true;
-                        case 2: Unsafe.WriteUnaligned(Target, (ushort)Value); return true;
-                    }
+                    case 8: Unsafe.WriteUnaligned(Target, Value); break;
+                    case 4: Unsafe.WriteUnaligned(Target, (uint)Value); break;
+                    case 2: Unsafe.WriteUnaligned(Target, (ushort)Value); break;
+                    default: Unsafe.CopyBlockUnaligned(Target, (byte*)&Value, WriteLen); break;
                 }
 
-                Unsafe.CopyBlockUnaligned(Target, (byte*)&Value, WriteLen);
+                DropWrittenCode(Address, WriteLen);
                 return true;
             }
 
@@ -1777,7 +1784,68 @@ namespace Brovan.Core.Emulation
         }
 
         bool IPageProtectionBinding.ApplyProtection(ulong address, ulong size, MemoryProtection protection)
-            => Succeeded(uc_mem_protect(_uc, address, size, protection));
+        {
+            // The mark is there before a page can run.
+            if (CanRunCode(protection))
+                MarkCodeRegions(address, size);
+            return Succeeded(uc_mem_protect(_uc, address, size, protection));
+        }
+
+        private static bool CanRunCode(MemoryProtection protection) => (protection & MemoryProtection.Execute) != 0;
+
+        private void MarkCodeRegions(ulong address, ulong size)
+        {
+            ulong end = address + size;
+            for (ulong cursor = address; cursor < end;)
+            {
+                MappedRegion? Region = SearchRegions(_regionStarts, _regionItems, _regionCount, cursor);
+                if (Region == null)
+                    return;
+                Volatile.Write(ref Region.RunsCode, true);
+                cursor = Region.Address + Region.Size;
+            }
+        }
+
+        // The processor sees a host write in code that ran, also through another address of the same memory. The engine does
+        // not, because the copy goes around it.
+        private unsafe void DropWrittenCode(ulong address, ulong length)
+        {
+            for (ulong end = address + length; address < end;)
+            {
+                if (!TryFindMappedRegion(address, out MappedRegion? Written))
+                    return;
+
+                ulong partEnd = Math.Min(end, Written.Address + Written.Size);
+                if (Volatile.Read(ref Written.RunsCode))
+                    InvalidateCodeRange(address, partEnd - address);
+                if (Written.Aliased)
+                    DropAliasedCode(address, partEnd - address);
+                address = partEnd;
+            }
+        }
+
+        private unsafe void DropAliasedCode(ulong address, ulong length)
+        {
+            using (_mapsLock.EnterScope())
+            {
+                if (DisposedCheck() || !TryFindMappedRegion(address, out MappedRegion? Written) || Written.Ptr == IntPtr.Zero)
+                    return;
+
+                byte* From = (byte*)Written.Ptr + (address - Written.Address);
+                byte* To = From + length;
+                for (int i = 0; i < _regionCount; i++)
+                {
+                    MappedRegion Region = _regionItems[i]!;
+                    byte* Start = (byte*)Region.Ptr;
+                    if (!Region.RunsCode || Region == Written || Region.BufferBase != Written.BufferBase || Start >= To || Start + Region.Size <= From)
+                        continue;
+
+                    byte* Low = Start > From ? Start : From;
+                    byte* High = Start + Region.Size < To ? Start + Region.Size : To;
+                    InvalidateCodeRange(Region.Address + (ulong)(Low - Start), (ulong)(High - Low));
+                }
+            }
+        }
 
         void IPageProtectionBinding.ProtectionChanged() => _gate.ShootDownGuestTlbs();
 
