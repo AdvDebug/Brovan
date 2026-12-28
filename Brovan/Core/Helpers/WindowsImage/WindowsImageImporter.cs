@@ -35,7 +35,7 @@ namespace Brovan.Core.Helpers.WindowsImage
         // what an import writes raises CurrentLayout, and imports from OldestServedLayout on still load.
         private const string LayoutFileName = "layout";
         private const string OwnedListFileName = "owned";
-        private const int CurrentLayout = 5;
+        private const int CurrentLayout = 6;
         private const int OldestServedLayout = 1;
 
         private const string RegistryStagingDirectory = RegistryDirectory + ".staging";
@@ -61,6 +61,8 @@ namespace Brovan.Core.Helpers.WindowsImage
             new ImportRule("Windows/Fonts", Subdirectories.None, IsFont),
             new ImportRule("Windows/WinSxS", Subdirectories.Assembly, static Name => true),
             new ImportRule("Windows/WinSxS/Manifests", Subdirectories.None, IsAssemblyManifest),
+            new ImportRule("Windows/Microsoft.NET/Framework/v4.0.30319", Subdirectories.None, IsRuntimeSelector),
+            new ImportRule("Windows/Microsoft.NET/Framework64/v4.0.30319", Subdirectories.None, IsRuntimeSelector),
             new ImportRule(WindowsPath, Subdirectories.None, static Name => string.Equals(Name, "WindowsShell.Manifest", StringComparison.OrdinalIgnoreCase)),
             new ImportRule("Windows/inf", Subdirectories.None, static Name => string.Equals(Name, ImageSetupPass.SecurityTemplateName, StringComparison.OrdinalIgnoreCase)),
         };
@@ -840,6 +842,10 @@ namespace Brovan.Core.Helpers.WindowsImage
         {
             ".dll", ".nls", ".exe", ".com", ".drv", ".cpl", ".ocx", ".acm", ".ax", ".ime", ".tsp", ".tlb",
         };
+
+        // mscoree.dll asks the first one which .NET runtimes there are, and shows an error box without it.
+        private static bool IsRuntimeSelector(string Name) =>
+            Name.Equals("mscoreei.dll", StringComparison.OrdinalIgnoreCase) || Name.Equals("mscoreeis.dll", StringComparison.OrdinalIgnoreCase);
 
         private static bool IsFont(string Name) => HasExtension(Name, ".ttf") || HasExtension(Name, ".ttc") || HasExtension(Name, ".otf") || HasExtension(Name, ".fon");
 
