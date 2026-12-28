@@ -23,6 +23,7 @@ namespace Brovan.Stores
         None,
         Offline,
         SignIn,
+        Saves,
         Question,
         Refused,
         Slow,
@@ -136,6 +137,9 @@ namespace Brovan.Stores
                 }
                 else if (line.Contains("RecvMsgClientLogOnResponse()", StringComparison.Ordinal))
                 {
+                    // Steam answers a connection that waits for the player about once a minute.
+                    if (line.Contains(" ignored since ", StringComparison.Ordinal))
+                        continue;
                     refused = !Array.Exists(Passing, result => line.Contains("'" + result + "'", StringComparison.OrdinalIgnoreCase));
                     stamp++;
                 }
@@ -228,7 +232,7 @@ namespace Brovan.Stores
                 else if (stopped)
                     notice = SteamNotice.Refused;
                 else if (waiting && Reached(QuestionMs))
-                    notice = SteamNotice.Question;
+                    notice = task == "SynchronizingCloud" ? SteamNotice.Saves : SteamNotice.Question;
                 else if (step == SteamStep.SigningIn && (refused || (!tried && Reached(purpose == SteamPurpose.Sync ? SyncSignInMs : SignInMs))))
                     notice = SteamNotice.SignIn;
                 else if (Reached(SlowMs))

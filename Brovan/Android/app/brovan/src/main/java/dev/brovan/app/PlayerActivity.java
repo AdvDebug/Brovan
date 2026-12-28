@@ -1034,6 +1034,7 @@ public class PlayerActivity extends AppCompatActivity
         }
 
         quitting = true;
+        ClientSession.playerQuits(this, run.settings().getStringExtra(EXTRA_SESSION));
         surface.hideKeyboard();
         ((TextView) findViewById(R.id.closing_text))
                 .setText(getString(R.string.player_closing, run.settings().getStringExtra(EXTRA_NAME)));

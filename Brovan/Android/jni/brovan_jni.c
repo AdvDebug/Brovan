@@ -41,6 +41,7 @@ extern void brovan_join_session(const char *sessionId, unsigned int spawnToken, 
 extern void brovan_set_surface(void *nativeWindow, int width, int height, int densityDpi);
 extern void brovan_clear_surface(void);
 extern int brovan_top_levels_enabled(void);
+extern void brovan_keep_window_sizes(void);
 extern int brovan_start(const char *binaryPath, const char *guestCommandLine, const char *workingDirectory,
                         const char *commands, const char *settingsJson, const char *programRoot,
                         const char *programGuestPath);
@@ -930,6 +931,12 @@ JNIEXPORT jboolean JNICALL METHOD(TopLevelsEnabled)(JNIEnv *env, jclass clazz) {
     (void)env;
     (void)clazz;
     return brovan_top_levels_enabled() != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL METHOD(KeepWindowSizes)(JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    brovan_keep_window_sizes();
 }
 
 JNIEXPORT jint JNICALL METHOD(Start)(JNIEnv *env, jclass clazz, jstring binaryPath, jstring guestCommandLine,

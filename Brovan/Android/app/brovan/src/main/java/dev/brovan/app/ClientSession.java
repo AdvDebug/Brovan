@@ -49,12 +49,15 @@ final class ClientSession {
 
     static final String NOTICE_OFFLINE = "offline";
     static final String NOTICE_SLOW = "slow";
-    private static final String NOTICE_SIGN_IN = "signIn";
-    private static final String NOTICE_QUESTION = "question";
+    static final String NOTICE_SIGN_IN = "signIn";
+    static final String NOTICE_SAVES = "saves";
+    static final String NOTICE_QUESTION = "question";
+    static final String NOTICE_REFUSED = "refused";
 
     private static final String TAG = "BrovanClient";
     private static final String STEAM_FOLDER = "VirtualFS/C/Program Files (x86)/Steam";
     private static final String FILE = "session";
+    private static final String QUIT_FILE = "quit";
     private static final long ASK_DELAY_MS = 150;
     private static final long GONE_DELAY_MS = 2_000;
     private static final long FIRST_LOOK_MS = 15_000;
@@ -343,6 +346,7 @@ final class ClientSession {
             for (String key : new String[]{"image", "close", "directory", "games", "marks"}) {
                 saved.put(key, reply.get(key));
             }
+            saved.put("open", reply.optString("open"));
             saved.put("guestRoot", reply.isNull("guestRoot") ? "" : reply.optString("guestRoot"));
             saved.put("session", session);
             saved.put("started", System.currentTimeMillis() - elapsedMs());
@@ -370,6 +374,7 @@ final class ClientSession {
     }
 
     private void beginRun() throws IOException, JSONException {
+        quitFile(context).delete();
         String session = saved.optString("session");
         String kept = reservation != null ? reservation : library.reserveLaunch(programId);
         saved.put("token", library.beginRun(programId, 0, kept, session));
@@ -544,7 +549,7 @@ final class ClientSession {
         if ((SAVING.equals(step) || FINISHED.equals(step)) && !gameEnded && !syncs()) {
             gameEnded = true;
             long code = reply.optLong("exitCode") & 0xFFFFFFFFL;
-            finishRun(code >= FIRST_ERROR_STATUS && !cancelled
+            finishRun(code >= FIRST_ERROR_STATUS && !cancelled && !quitFile(context).exists()
                     ? context.getString(R.string.start_game_crashed, String.format(Locale.ROOT, "0x%08X", code)) : null);
             runsChanged();
             ClientSaveService.start(context, saved.optString("name"));
@@ -555,7 +560,10 @@ final class ClientSession {
         if (syncs() && (NOTICE_OFFLINE.equals(notice) || NOTICE_SIGN_IN.equals(notice))) {
             close();
         }
-        showClient(!syncs() && (askedToShow || NOTICE_SIGN_IN.equals(notice) || NOTICE_QUESTION.equals(notice)));
+        if (RUNNING.equals(step)) {
+            askedToShow = false;
+        }
+        showClient(!syncs() && !cancelled && !closing && (askedToShow || asks()));
         if (reply.optBoolean("close")) {
             close();
         }
@@ -577,6 +585,48 @@ final class ClientSession {
     void askToShow() {
         askedToShow = true;
         showClient(true);
+        if (!spawn(saved.optString("open"))) {
+            Log.w(TAG, "the client was not asked to show itself");
+        }
+        changed();
+    }
+
+    void hideClient() {
+        askedToShow = false;
+        showClient(asks());
+        changed();
+    }
+
+    private boolean asks() {
+        return NOTICE_SIGN_IN.equals(notice) || NOTICE_SAVES.equals(notice) || NOTICE_QUESTION.equals(notice)
+                || NOTICE_REFUSED.equals(notice);
+    }
+
+    boolean showsClient() {
+        return saved.optBoolean("show");
+    }
+
+    // Android drops the start of an activity while no screen of the app is visible.
+    void wakeGuests() {
+        for (int slot : GuestSpawner.slotsOf(context, saved.optString("session"))) {
+            GuestSpawner.send(context, slot, GuestService.ACTION_WAKE, saved.optString("session"));
+        }
+    }
+
+    // Runs in the process of the game. An end that the player asked for is not a crash, whatever the exit code says.
+    static void playerQuits(Context context, String session) {
+        if (session == null || !owns(context, session)) {
+            return;
+        }
+        try {
+            quitFile(context).createNewFile();
+        } catch (IOException unwritable) {
+            Log.w(TAG, "quit not noted: " + unwritable.getMessage());
+        }
+    }
+
+    private static File quitFile(Context context) {
+        return new File(file(context).getParentFile(), QUIT_FILE);
     }
 
     void gameShown() {
@@ -590,6 +640,7 @@ final class ClientSession {
     void cancel() {
         cancelled = true;
         forgetWaiting();
+        showClient(false);
         if (!saved.has("token")) {
             return;
         }
@@ -687,6 +738,7 @@ final class ClientSession {
             }
             main.post(() -> {
                 file(context).delete();
+                quitFile(context).delete();
                 if (current == this) {
                     current = null;
                 }
@@ -767,7 +819,7 @@ final class ClientSession {
     }
 
     static FileObserver watch(Context context, Runnable changed) {
-        FileObserver observer = new FileObserver(file(context).getParentFile(), FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE) {
+        FileObserver observer = new FileObserver(file(context).getParentFile(), FileObserver.MOVED_TO | FileObserver.DELETE) {
             @Override
             public void onEvent(int event, String path) {
                 changed.run();

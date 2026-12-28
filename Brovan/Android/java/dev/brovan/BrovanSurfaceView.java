@@ -21,6 +21,8 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 
 import java.util.ArrayDeque;
+import java.util.List;
+import java.util.function.Consumer;
 
 import dev.brovan.input.KeyInputConnection;
 import dev.brovan.input.KeyMap;
@@ -180,6 +182,18 @@ public class BrovanSurfaceView extends SurfaceView implements SurfaceHolder.Call
         if (GuestLayers.available()) {
             GuestLayers.setParent(attached ? getSurfaceControl() : null);
         }
+    }
+
+    public void setWindowsListener(Consumer<List<Rect>> listener) {
+        GuestLayers.watch(listener == null ? null : () -> post(() -> listener.accept(GuestLayers.shownLargestFirst())));
+    }
+
+    public void movePointer(float dx, float dy, Rect inside) {
+        cursorX = Math.max(inside.left, Math.min(cursorX + dx, inside.right - 1));
+        cursorY = Math.max(inside.top, Math.min(cursorY + dy, inside.bottom - 1));
+        lastY = cursorY;
+        PointerState.moved((int) cursorX, (int) cursorY, true);
+        inject(BrovanNative.POINTER_MOVE);
     }
 
     public void setPointerMode(PointerMode value) {

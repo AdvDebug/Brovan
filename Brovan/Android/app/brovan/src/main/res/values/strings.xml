@@ -540,6 +540,7 @@
     <string name="gaming_key_x">X</string>
     <string name="gaming_key_y">Y</string>
     <string name="gaming_key_menu">Menu</string>
+    <string name="gaming_key_stick">LS</string>
     <string name="gaming_hint_search">Search</string>
     <string name="gaming_hint_menu">Options</string>
     <string name="gaming_menu_power">Power user mode</string>
@@ -701,6 +702,18 @@
     <string name="cloud_sync_again">Sync again</string>
     <string name="cloud_channel">Saving to Steam Cloud</string>
     <string name="start_show_steam">Show Steam</string>
+    <string name="start_hide_steam">Hide Steam</string>
+    <string name="start_sign_in">Sign in to Steam</string>
+    <string name="start_sign_in_line">Enter your account name and password. If asked, approve the sign-in in the Steam app, then come back.</string>
+    <string name="start_which_save">Which save?</string>
+    <string name="start_which_save_line">Your phone and Steam Cloud have different saves. The one you don\'t choose may be replaced.</string>
+    <string name="start_do_not_start">Don\'t start</string>
+    <string name="start_question">Steam has a question</string>
+    <string name="start_question_line">Your game starts after you answer it.</string>
+    <string name="start_refused">Steam didn\'t start it. Try again.</string>
+    <string name="start_refused_line">Steam\'s window says why.</string>
+    <string name="start_pad_move">Move the pointer</string>
+    <string name="start_pad_click">Click</string>
     <string name="start_update_first">Update this game first. Steam only starts the newest version.</string>
     <string name="start_no_network">This game needs Full network access to start through Steam.</string>
     <string name="start_game_crashed">The game stopped with error %1$s.</string>

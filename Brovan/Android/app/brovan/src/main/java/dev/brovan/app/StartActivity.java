@@ -27,6 +27,9 @@ import java.util.concurrent.Executors;
 
 public final class StartActivity extends AppCompatActivity implements ClientSession.Listener {
 
+    static final String ACTION_CANCEL = "dev.brovan.app.action.CANCEL_START";
+    static final String ACTION_HIDE = "dev.brovan.app.action.HIDE_CLIENT";
+
     private static final String EXTRA_PLAYER = "player";
     private static final long USUAL_MS = 30_000;
     private static final long LATE_MS = 3_000;
@@ -43,6 +46,7 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
     private StartPictureView picture;
     private boolean hasLogo;
     private boolean bannerOnly;
+    private boolean covered;
     private long usualMs = USUAL_MS;
     private TextView title;
     private TextView line;
@@ -50,6 +54,11 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
     private View showClient;
     private View cancel;
     private View cancelHint;
+    private View side;
+    private TextView sideTitle;
+    private TextView sideLine;
+    private MaterialButton sideHide;
+    private MaterialButton sideCancel;
 
     static Intent intentFor(Context context, Program program, Intent player) {
         return new Intent(context, StartActivity.class)
@@ -83,7 +92,14 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
         showClient.setOnClickListener(button -> session.askToShow());
         cancel.setOnClickListener(button -> cancelStart());
         cancelHint.setOnClickListener(button -> cancelStart());
-        GamingActivity.styleOutlined(palette, (MaterialButton) showClient, (MaterialButton) cancel);
+        side = findViewById(R.id.start_side);
+        sideTitle = findViewById(R.id.start_side_title);
+        sideLine = findViewById(R.id.start_side_line);
+        sideHide = findViewById(R.id.start_side_hide);
+        sideCancel = findViewById(R.id.start_side_cancel);
+        sideHide.setOnClickListener(button -> session.hideClient());
+        sideCancel.setOnClickListener(button -> cancelStart());
+        GamingActivity.styleOutlined(palette, (MaterialButton) showClient, (MaterialButton) cancel, sideHide, sideCancel);
 
         player = getIntent().getParcelableExtra(EXTRA_PLAYER);
         player.putExtra(PlayerActivity.EXTRA_FROM_LIBRARY, getIntent().getBooleanExtra(PlayerActivity.EXTRA_FROM_LIBRARY, false));
@@ -162,7 +178,36 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
             finish();
             return;
         }
+        session.wakeGuests();
         render();
+    }
+
+    // The client's own window lies over this screen and leaves it visible.
+    @Override
+    protected void onPause() {
+        super.onPause();
+        covered = true;
+        render();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        covered = false;
+        render();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (session == null) {
+            return;
+        }
+        if (ACTION_CANCEL.equals(intent.getAction())) {
+            cancelStart();
+        } else if (ACTION_HIDE.equals(intent.getAction())) {
+            session.hideClient();
+        }
     }
 
     @Override
@@ -259,6 +304,15 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
         boolean offline = !waiting && ClientSession.NOTICE_OFFLINE.equals(session.notice());
         boolean ended = !waiting && session.over();
         boolean slow = !waiting && ClientSession.NOTICE_SLOW.equals(session.notice());
+        boolean refused = !waiting && !ended && ClientSession.NOTICE_REFUSED.equals(session.notice());
+        boolean framed = covered && !waiting && !ended && session.showsClient();
+        side.setVisibility(framed ? View.VISIBLE : View.GONE);
+        findViewById(R.id.start_veil).setVisibility(framed ? View.VISIBLE : View.GONE);
+        findViewById(R.id.start_front).setVisibility(framed ? View.GONE : View.VISIBLE);
+        if (framed) {
+            renderSide(slow);
+            return;
+        }
         if (waiting) {
             title.setText(R.string.start_waiting);
             line.setText(getString(R.string.start_waiting_line, program.name()));
@@ -268,6 +322,9 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
         } else if (offline) {
             title.setText(R.string.start_offline);
             line.setText(R.string.start_offline_line);
+        } else if (refused) {
+            title.setText(R.string.start_failed);
+            line.setText(R.string.start_refused);
         } else {
             String step = getString(stepText(slow), program.name());
             String time = timeText(slow);
@@ -276,11 +333,43 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
             line.setText(named ? step + " \u00B7 " + time : time);
             clock.postDelayed(tick, 1000 - session.elapsedMs() % 1000);
         }
-        retry.setVisibility(offline || ended ? View.VISIBLE : View.GONE);
-        showClient.setVisibility(slow ? View.VISIBLE : View.GONE);
+        retry.setVisibility(offline || ended || refused ? View.VISIBLE : View.GONE);
+        showClient.setVisibility(slow && !ended ? View.VISIBLE : View.GONE);
         boolean pad = GamingActivity.gamepadConnected();
         cancel.setVisibility(pad ? View.GONE : View.VISIBLE);
         cancelHint.setVisibility(pad ? View.VISIBLE : View.GONE);
+    }
+
+    private void renderSide(boolean slow) {
+        String notice = session.notice();
+        boolean asked = false;
+        int cancelText = android.R.string.cancel;
+        if (ClientSession.NOTICE_SIGN_IN.equals(notice)) {
+            sideTitle.setText(R.string.start_sign_in);
+            sideLine.setText(R.string.start_sign_in_line);
+        } else if (ClientSession.NOTICE_SAVES.equals(notice)) {
+            sideTitle.setText(R.string.start_which_save);
+            sideLine.setText(R.string.start_which_save_line);
+            cancelText = R.string.start_do_not_start;
+        } else if (ClientSession.NOTICE_QUESTION.equals(notice)) {
+            sideTitle.setText(R.string.start_question);
+            sideLine.setText(R.string.start_question_line);
+        } else if (ClientSession.NOTICE_REFUSED.equals(notice)) {
+            sideTitle.setText(R.string.start_failed);
+            sideLine.setText(R.string.start_refused_line);
+        } else {
+            asked = true;
+            sideTitle.setText(getString(stepText(slow), program.name()));
+            sideLine.setText(timeText(slow));
+            clock.postDelayed(tick, 1000 - session.elapsedMs() % 1000);
+        }
+        boolean pad = GamingActivity.gamepadConnected();
+        sideHide.setVisibility(asked && !pad ? View.VISIBLE : View.GONE);
+        sideCancel.setText(cancelText);
+        sideCancel.setVisibility(pad ? View.GONE : View.VISIBLE);
+        findViewById(R.id.start_side_pad).setVisibility(pad ? View.VISIBLE : View.GONE);
+        findViewById(R.id.start_side_pad_hide).setVisibility(asked ? View.VISIBLE : View.GONE);
+        ((TextView) findViewById(R.id.start_side_pad_cancel)).setText(cancelText);
     }
 
     private int stepText(boolean slow) {

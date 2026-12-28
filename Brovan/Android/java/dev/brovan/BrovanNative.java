@@ -376,6 +376,11 @@ public final class BrovanNative {
         return nativeTopLevelsEnabled();
     }
 
+    /** Call before {@link #start}. Without it, the main window of a program fills the screen. */
+    public static void keepWindowSizes() {
+        nativeKeepWindowSizes();
+    }
+
     /** Call from surfaceDestroyed. */
     public static void clearSurface() {
         nativeClearSurface();
@@ -761,6 +766,8 @@ public final class BrovanNative {
     private static native void nativeSetDisplayMetrics(int width, int height, int densityDpi);
 
     private static native boolean nativeTopLevelsEnabled();
+
+    private static native void nativeKeepWindowSizes();
 
     private static native int nativeStart(String binaryPath, String guestCommandLine, String workingDirectory,
                                           String debuggerCommands, String settingsJson, String programRoot,

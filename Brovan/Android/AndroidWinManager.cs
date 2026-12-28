@@ -435,7 +435,7 @@ namespace Brovan.Android
             }
 
             // A phone has no window manager, so an unowned window with a caption fills the screen.
-            private bool FillsScreen => _owner == null && Win32kHelper.HasCaption(_style);
+            private bool FillsScreen => !AndroidHost.KeepsWindowSizes && _owner == null && Win32kHelper.HasCaption(_style);
 
             private bool FillAccepted => _fillRefusals <= MaxFillRefusals;
 

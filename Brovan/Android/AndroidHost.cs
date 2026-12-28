@@ -147,6 +147,8 @@ namespace Brovan.Android
                 ((delegate* unmanaged<int, void>)sink)(id);
         }
 
+        public static volatile bool KeepsWindowSizes;
+
         public static bool TopLevelMode
         {
             get => _topLevelMode;

@@ -10,126 +10,244 @@
         android:layout_height="match_parent"
         android:importantForAccessibility="no" />
 
+    <View
+        android:id="@+id/start_veil"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#A8060608"
+        android:visibility="gone" />
+
     <FrameLayout
         android:id="@+id/start_panel"
         android:layout_width="match_parent"
         android:layout_height="match_parent">
 
-        <ImageView
-            android:id="@+id/start_logo"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="bottom|start"
-            android:layout_marginStart="72dp"
-            android:layout_marginBottom="104dp"
-            android:importantForAccessibility="no"
-            android:scaleType="fitXY"
-            android:visibility="gone" />
-
-        <TextView
-            android:id="@+id/start_name"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="bottom|start"
-            android:layout_marginStart="72dp"
-            android:layout_marginEnd="72dp"
-            android:layout_marginBottom="98dp"
-            android:fontFamily="sans-serif-medium"
-            android:textColor="@color/text_primary"
-            android:textSize="36sp"
-            android:visibility="gone" />
-
         <LinearLayout
-            android:layout_width="match_parent"
+            android:id="@+id/start_side"
+            android:layout_width="216dp"
             android:layout_height="wrap_content"
-            android:layout_gravity="bottom"
             android:layout_marginStart="72dp"
-            android:layout_marginEnd="72dp"
-            android:layout_marginBottom="24dp"
-            android:gravity="center_vertical"
-            android:minHeight="52dp"
-            android:orientation="horizontal">
+            android:layout_marginTop="32dp"
+            android:orientation="vertical"
+            android:visibility="gone">
 
-            <LinearLayout
-                android:layout_width="0dp"
+            <TextView
+                android:id="@+id/start_side_title"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginEnd="16dp"
-                android:layout_weight="1"
-                android:orientation="vertical">
-
-                <TextView
-                    android:id="@+id/start_title"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:accessibilityLiveRegion="polite"
-                    android:fontFamily="sans-serif-medium"
-                    android:textColor="@color/text_primary"
-                    android:textSize="18sp" />
-
-                <TextView
-                    android:id="@+id/start_line"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:fontFeatureSettings="tnum"
-                    android:textColor="#FFC3C3C9"
-                    android:textSize="14sp" />
-            </LinearLayout>
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/start_retry"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="12dp"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:minHeight="48dp"
-                android:text="@string/start_try_again"
-                android:visibility="gone" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/start_show_client"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="12dp"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:minHeight="48dp"
-                android:text="@string/start_show_steam"
+                android:accessibilityLiveRegion="polite"
+                android:fontFamily="sans-serif-medium"
                 android:textColor="@color/text_primary"
-                android:visibility="gone" />
+                android:textSize="22sp" />
+
+            <TextView
+                android:id="@+id/start_side_line"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:fontFeatureSettings="tnum"
+                android:lineSpacingMultiplier="1.1"
+                android:textColor="#FFC3C3C9"
+                android:textSize="14sp" />
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/start_cancel"
+                android:id="@+id/start_side_hide"
                 style="@style/Widget.Material3.Button.OutlinedButton"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:minHeight="48dp"
-                android:text="@android:string/cancel"
+                android:text="@string/start_hide_steam"
+                android:textColor="@color/text_primary" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/start_side_cancel"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minHeight="48dp"
                 android:textColor="@color/text_primary" />
 
             <LinearLayout
-                android:id="@+id/start_cancel_hint"
-                android:layout_width="wrap_content"
-                android:layout_height="48dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:visibility="gone">
+                android:id="@+id/start_side_pad"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:orientation="vertical">
 
-                <TextView
-                    style="@style/GamingKey.Accent"
-                    android:text="@string/gaming_key_b" />
+                <LinearLayout style="@style/StartHint">
+                    <FrameLayout style="@style/StartHint.Key">
+                        <TextView
+                            style="@style/GamingKey.Accent"
+                            android:text="@string/gaming_key_stick" />
+                    </FrameLayout>
+                    <TextView
+                        style="@style/StartHint.Text"
+                        android:text="@string/start_pad_move" />
+                </LinearLayout>
 
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="8dp"
-                    android:text="@android:string/cancel"
-                    android:textColor="@color/text_primary"
-                    android:textSize="14sp" />
+                <LinearLayout style="@style/StartHint">
+                    <FrameLayout style="@style/StartHint.Key">
+                        <TextView
+                            style="@style/GamingKey.Accent"
+                            android:text="@string/gaming_key_a" />
+                    </FrameLayout>
+                    <TextView
+                        style="@style/StartHint.Text"
+                        android:text="@string/start_pad_click" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/start_side_pad_hide"
+                    style="@style/StartHint">
+                    <FrameLayout style="@style/StartHint.Key">
+                        <TextView
+                            style="@style/GamingKey.Accent"
+                            android:text="@string/gaming_key_x" />
+                    </FrameLayout>
+                    <TextView
+                        style="@style/StartHint.Text"
+                        android:text="@string/start_hide_steam" />
+                </LinearLayout>
+
+                <LinearLayout style="@style/StartHint">
+                    <FrameLayout style="@style/StartHint.Key">
+                        <TextView
+                            style="@style/GamingKey.Accent"
+                            android:text="@string/gaming_key_b" />
+                    </FrameLayout>
+                    <TextView
+                        android:id="@+id/start_side_pad_cancel"
+                        style="@style/StartHint.Text" />
+                </LinearLayout>
             </LinearLayout>
         </LinearLayout>
+
+        <FrameLayout
+            android:id="@+id/start_front"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent">
+
+            <ImageView
+                android:id="@+id/start_logo"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|start"
+                android:layout_marginStart="72dp"
+                android:layout_marginBottom="104dp"
+                android:scaleType="fitXY"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/start_name"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|start"
+                android:layout_marginStart="72dp"
+                android:layout_marginEnd="72dp"
+                android:layout_marginBottom="98dp"
+                android:fontFamily="sans-serif-medium"
+                android:textColor="@color/text_primary"
+                android:textSize="36sp"
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom"
+                android:layout_marginStart="72dp"
+                android:layout_marginEnd="72dp"
+                android:layout_marginBottom="24dp"
+                android:gravity="center_vertical"
+                android:minHeight="52dp"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="16dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/start_title"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:accessibilityLiveRegion="polite"
+                        android:fontFamily="sans-serif-medium"
+                        android:textColor="@color/text_primary"
+                        android:textSize="18sp" />
+
+                    <TextView
+                        android:id="@+id/start_line"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFeatureSettings="tnum"
+                        android:textColor="#FFC3C3C9"
+                        android:textSize="14sp" />
+                </LinearLayout>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/start_retry"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="12dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minHeight="48dp"
+                    android:text="@string/start_try_again"
+                    android:visibility="gone" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/start_show_client"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="12dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minHeight="48dp"
+                    android:text="@string/start_show_steam"
+                    android:textColor="@color/text_primary"
+                    android:visibility="gone" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/start_cancel"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minHeight="48dp"
+                    android:text="@android:string/cancel"
+                    android:textColor="@color/text_primary" />
+
+                <LinearLayout
+                    android:id="@+id/start_cancel_hint"
+                    android:layout_width="wrap_content"
+                    android:layout_height="48dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:visibility="gone">
+
+                    <TextView
+                        style="@style/GamingKey.Accent"
+                        android:text="@string/gaming_key_b" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:text="@android:string/cancel"
+                        android:textColor="@color/text_primary"
+                        android:textSize="14sp" />
+                </LinearLayout>
+            </LinearLayout>
+        </FrameLayout>
     </FrameLayout>
 </FrameLayout>

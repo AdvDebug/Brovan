@@ -175,6 +175,9 @@ namespace Brovan.Android
         [UnmanagedCallersOnly(EntryPoint = "brovan_top_levels_enabled")]
         public static int TopLevelsEnabled() => GuiThreadManager.ServesTopLevels(AndroidHost.LayersAvailable) ? 1 : 0;
 
+        [UnmanagedCallersOnly(EntryPoint = "brovan_keep_window_sizes")]
+        public static void KeepWindowSizes() => AndroidHost.KeepsWindowSizes = true;
+
         [UnmanagedCallersOnly(EntryPoint = "brovan_clear_surface")]
         public static void ClearSurface()
         {

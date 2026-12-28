@@ -678,6 +678,7 @@ namespace Brovan.Stores
                 writer.WriteString("image", handoff.Image);
                 writer.WriteString("arguments", handoff.Arguments);
                 writer.WriteString("close", SteamHandover.CloseArguments);
+                writer.WriteString("open", SteamHandover.OpenArguments);
                 writer.WriteString("directory", SteamHandover.GuestDirectory);
                 writer.WriteString("guestRoot", handoff.GuestRoot);
                 writer.WriteString("games", Path.Combine(steam, SteamHandover.AppsFolder));

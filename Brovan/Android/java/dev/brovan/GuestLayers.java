@@ -8,16 +8,22 @@ import android.util.SparseArray;
 import android.view.Surface;
 import android.view.SurfaceControl;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
 /** The emulator's GUI thread creates, places and releases layers, and the UI thread changes their parent. */
 @TargetApi(29)
 final class GuestLayers {
     private static final Object LOCK = new Object();
     private static final SparseArray<Layer> LAYERS = new SparseArray<>();
     private static SurfaceControl parent;
+    private static Runnable changed;
 
     private static final class Layer {
         final SurfaceControl control;
         final Surface surface;
+        Rect place;
 
         Layer(SurfaceControl control, Surface surface) {
             this.control = control;
@@ -45,6 +51,35 @@ final class GuestLayers {
                 transaction.reparent(LAYERS.valueAt(i).control, next);
             }
             transaction.apply();
+        }
+    }
+
+    static void watch(Runnable listener) {
+        synchronized (LOCK) {
+            changed = listener;
+        }
+        if (listener != null) {
+            listener.run();
+        }
+    }
+
+    static List<Rect> shownLargestFirst() {
+        List<Rect> places = new ArrayList<>();
+        synchronized (LOCK) {
+            for (int i = 0; i < LAYERS.size(); i++) {
+                Rect place = LAYERS.valueAt(i).place;
+                if (place != null) {
+                    places.add(place);
+                }
+            }
+        }
+        places.sort(Comparator.comparingInt((Rect place) -> place.width() * place.height()).reversed());
+        return places;
+    }
+
+    private static void told() {
+        if (changed != null) {
+            changed.run();
         }
     }
 
@@ -80,6 +115,8 @@ final class GuestLayers {
                     .setVisibility(layer.control, shown)
                     .setAlpha(layer.control, alpha)
                     .apply();
+            layer.place = shown && alpha > 0 && w > 1 && h > 1 ? new Rect(x, y, x + w, y + h) : null;
+            told();
         }
     }
 
@@ -94,6 +131,7 @@ final class GuestLayers {
             new SurfaceControl.Transaction().reparent(layer.control, null).apply();
             layer.surface.release();
             layer.control.release();
+            told();
         }
     }
 }

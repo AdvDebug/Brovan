@@ -504,6 +504,14 @@
         <item name="android:navigationBarColor" tools:targetApi="21">@android:color/black</item>
     </style>
 
+    <style name="Theme.Brovan.Client" parent="Theme.Brovan.Player">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+
     <style name="SettingsChoiceRow" parent="">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
@@ -639,6 +647,26 @@
     <style name="GamingKey.Wide">
         <item name="android:paddingStart">8dp</item>
         <item name="android:paddingEnd">8dp</item>
+    </style>
+
+    <style name="StartHint" parent="">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginTop">12dp</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:orientation">horizontal</item>
+    </style>
+
+    <style name="StartHint.Key">
+        <item name="android:layout_width">38dp</item>
+        <item name="android:layout_marginTop">0dp</item>
+    </style>
+
+    <style name="StartHint.Text">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_marginTop">0dp</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:textSize">14sp</item>
     </style>
 
     <style name="GamingHint" parent="">

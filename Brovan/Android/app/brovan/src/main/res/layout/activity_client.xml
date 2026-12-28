@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/client_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <dev.brovan.BrovanSurfaceView
+        android:id="@+id/client_surface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <dev.brovan.input.CursorView
+        android:id="@+id/client_cursor"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no" />
+</FrameLayout>

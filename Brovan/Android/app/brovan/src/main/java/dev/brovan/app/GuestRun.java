@@ -19,6 +19,7 @@ import java.io.IOException;
 
 import dev.brovan.BrovanNative;
 import dev.brovan.BrovanSurfaceView;
+import dev.brovan.GuestWindow;
 
 final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListener, BrovanNative.MessageListener {
 
@@ -46,6 +47,8 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
     private StoreLaunch.Pending signIn;
     private final boolean client;
     private FileObserver sessionChanges;
+    private ClientActivity window;
+    private boolean alerting;
 
     private GuestRun(Context context, Intent settings, int slot) {
         this.context = context;
@@ -189,17 +192,20 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
         if (init() != BrovanNative.STATUS_OK
                 || settings.getBooleanExtra(PlayerActivity.EXTRA_DEVELOPER, false)
                 || !BrovanNative.topLevelsEnabled()) {
-            show();
+            revealAlways();
             return;
         }
 
         publishDisplay();
+        if (client) {
+            BrovanNative.keepWindowSizes();
+        }
         BrovanNative.setListener(this);
         BrovanNative.setPlayerListener(this);
         BrovanNative.setMessageListener(this);
 
         if (start() != BrovanNative.STATUS_OK) {
-            show();
+            revealAlways();
         }
     }
 
@@ -214,29 +220,72 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
         attached = true;
     }
 
+    boolean attachWindow(ClientActivity view) {
+        if (!client || attached || exited) {
+            return false;
+        }
+        window = view;
+        attached = true;
+        return true;
+    }
+
+    void detachWindow() {
+        window = null;
+        attached = false;
+        shown = false;
+        if (exited) {
+            endUnattached();
+        } else if (alerting) {
+            show();
+        }
+    }
+
     private void show() {
         shown = true;
+        boolean framed = client && !alerting;
         try {
-            context.startActivity(new Intent(context, GuestSpawner.activityOf(slot))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            context.startActivity(new Intent(context, framed ? ClientActivity.class : GuestSpawner.activityOf(slot))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | (framed ? Intent.FLAG_ACTIVITY_NO_ANIMATION : 0)));
         } catch (RuntimeException refused) {
             Log.e(TAG, "[spawn] could not show slot " + slot, refused);
         }
     }
 
     private void reveal() {
-        if (shown || attached) {
+        if (!client) {
+            if (!shown && !attached) {
+                show();
+            }
             return;
         }
-        if (!client || ClientSession.showsClient(context)) {
-            show();
-        } else if (sessionChanges == null) {
+        if (sessionChanges == null) {
             sessionChanges = ClientSession.watch(context, () -> ui.post(this::reveal));
+        }
+        if (!ClientSession.showsClient(context)) {
+            if (window != null) {
+                window.finish();
+            } else if (!attached && !alerting) {
+                shown = false;
+            }
+        } else if (!shown && !attached && hasVisibleWindow()) {
+            show();
         }
     }
 
+    private static boolean hasVisibleWindow() {
+        for (GuestWindow open : BrovanNative.listWindows()) {
+            if (open.visible()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void revealAlways() {
-        if (!shown && !attached) {
+        alerting |= client;
+        if (window != null) {
+            window.finish();
+        } else if (!attached && (client || !shown)) {
             show();
         }
     }
@@ -254,8 +303,7 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
         int width = Math.max(metrics.widthPixels, metrics.heightPixels);
         int height = Math.min(metrics.widthPixels, metrics.heightPixels);
 
-        int scale = settings.getIntExtra(PlayerActivity.EXTRA_DISPLAY_SCALE, 0);
-        int dpi = Settings.DISPLAY_DPIS[scale];
+        int dpi = client ? ClientActivity.dpiFor(metrics) : Settings.DISPLAY_DPIS[settings.getIntExtra(PlayerActivity.EXTRA_DISPLAY_SCALE, 0)];
         if (dpi == BrovanSurfaceView.AUTO_DPI) {
             dpi = BrovanSurfaceView.autoDpi(width, height, metrics.densityDpi);
         }
@@ -273,7 +321,13 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
     public void onExit(int reason) {
         exitReason = reason;
         exited = true;
-        ui.post(() -> ui.postDelayed(this::endUnattached, shown ? VIEW_WAIT_MS : 0));
+        ui.post(() -> {
+            if (window != null) {
+                window.finish();
+            } else {
+                ui.postDelayed(this::endUnattached, shown ? VIEW_WAIT_MS : 0);
+            }
+        });
     }
 
     private void endUnattached() {

@@ -114,6 +114,10 @@ namespace Brovan.Tests
             [2026-12-28 00:49:04] GameAction [AppID 977400, ActionID 1] : LaunchApp changed task to ShowInterstitials with ""
             [2026-12-28 00:49:04] GameAction [AppID 977400, ActionID 1] : LaunchApp waiting for user response to ShowInterstitials ""
             """;
+        private const string SavesDiffer = """
+            [2026-12-28 00:48:58] GameAction [AppID 977400, ActionID 1] : LaunchApp changed task to SynchronizingCloud with ""
+            [2026-12-28 00:48:59] GameAction [AppID 977400, ActionID 1] : LaunchApp waiting for user response to SynchronizingCloud ""
+            """;
         private const string Launching = Checking + """
 
             [2026-12-28 00:49:09] GameAction [AppID 977400, ActionID 1] : LaunchApp continues with user response "ShowInterstitials"
@@ -159,9 +163,11 @@ namespace Brovan.Tests
         {
             Assert.Equal((SteamNotice.None, 5000), (Read(0, connection: SignedIn, console: Checking).Notice, Read(0, connection: SignedIn, console: Checking).AgainMs));
             Assert.Equal(SteamNotice.Question, Read(5000, connection: SignedIn, console: Checking).Notice);
+            Assert.Equal(SteamNotice.Saves, Read(5000, connection: SignedIn, console: SavesDiffer).Notice);
             Assert.Equal(SteamNotice.None, Read(5000, connection: SignedIn, console: Launching).Notice);
             Assert.Equal((SteamNotice.None, 4000), (Read(6000, connection: Up).Notice, Read(6000, connection: Up).AgainMs));
             Assert.Equal(SteamNotice.SignIn, Read(10000, connection: Up).Notice);
+            Assert.Equal(Read(0, connection: Up).Stamp, Read(0, connection: Up + "\n[..] [Connected, 0, 7] [U:1:0] RecvMsgClientLogOnResponse() : 'Try another CM' / 'Failure', ignored since we're not waiting").Stamp);
             Assert.Equal(SteamNotice.None, Read(10000, connection: Trying).Notice);
             Assert.Equal(SteamNotice.SignIn, Read(0, connection: Trying + "\n[..] [Logging On, 4, 3] [U:1:7] RecvMsgClientLogOnResponse() : [U:1:7] 'Invalid Password'").Notice);
             Assert.Equal(SteamNotice.Offline, Read(0, connection: Trying + "\n[..] Connectivity test: result=NoLAN (), prev=Unknown, in progress=0").Notice);
