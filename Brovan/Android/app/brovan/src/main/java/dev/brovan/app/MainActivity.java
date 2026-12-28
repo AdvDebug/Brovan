@@ -295,6 +295,7 @@ public class MainActivity extends AppCompatActivity {
         }
         wake.start();
         ClientSession.resume(this);
+        ClientSession.watchRuns(runsChanged);
         started = true;
         updateInstalledVisibility();
         ContextCompat.registerReceiver(this, guestChanges, new IntentFilter(TaskbarView.ACTION_CHANGED),
@@ -305,6 +306,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onStop() {
         started = false;
+        ClientSession.unwatchRuns(runsChanged);
         updateInstalledVisibility();
         installedHandler.removeCallbacks(installedPoll);
         unregisterReceiver(guestChanges);
@@ -1158,6 +1160,13 @@ public class MainActivity extends AppCompatActivity {
         }
         installedHandler.postDelayed(installedPoll, 2000);
     }
+
+    private final Runnable runsChanged = () -> {
+        installedRenderPending = true;
+        if (libraryVisible()) {
+            renderLibrary();
+        }
+    };
 
     private boolean libraryVisible() {
         return started && adapter != null && pages != null && currentScreen() == R.id.nav_library;

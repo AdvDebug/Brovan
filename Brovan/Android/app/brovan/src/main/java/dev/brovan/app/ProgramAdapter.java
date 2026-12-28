@@ -441,7 +441,9 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         boolean unprotected = listener.unprotected(program);
         boolean update = program.updateAvailable();
         boolean store = style != Style.CONSOLE && !program.store().isEmpty();
-        boolean status = failed || unprotected || update || store;
+        boolean saving = ClientSession.CLOUD_SAVING.equals(program.cloud());
+        boolean unsaved = ClientSession.CLOUD_FAILED.equals(program.cloud());
+        boolean status = failed || unprotected || update || store || saving || unsaved;
         holder.detail.setVisibility(status ? View.VISIBLE : View.GONE);
         if (holder.source != null) {
             bindSource(holder.source, program.store(), palette);
@@ -449,6 +451,9 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         if (failed || unprotected) {
             holder.detail.setText(failed ? R.string.program_last_run_failed : R.string.program_protection_off);
             holder.detail.setTextColor(palette.get(Palette.Role.WARNING));
+        } else if (saving || unsaved) {
+            holder.detail.setText(saving ? R.string.cloud_saving_short : R.string.cloud_failed);
+            holder.detail.setTextColor(palette.get(saving ? Palette.Role.TEXT_SECONDARY : Palette.Role.WARNING));
         } else if (update) {
             holder.detail.setText(R.string.update_mark);
             holder.detail.setTextColor(palette.get(Palette.Role.ACCENT));

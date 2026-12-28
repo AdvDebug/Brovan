@@ -232,6 +232,11 @@
             android:exported="false" />
 
         <service
+            android:name=".ClientSaveService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
+
+        <service
             android:name=".StoreDownloadService"
             android:foregroundServiceType="dataSync"
             android:exported="false" />

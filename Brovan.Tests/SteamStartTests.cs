@@ -32,7 +32,7 @@ namespace Brovan.Tests
         [Fact]
         public void SteamGetsTheGameAsInstalledAndLosesItAfterwards()
         {
-            SteamHandoff handoff = SteamHandover.Prepare(_steam, App, "Say \"Hi\": Again", 76561190000000001, " -windowed ", Build(folder: "Say Hi"));
+            SteamHandoff handoff = SteamHandover.Prepare(_steam, App, "Say \"Hi\": Again", 76561190000000001, " -windowed ", SteamPurpose.Play, () => Build(folder: "Say Hi"));
             Assert.EndsWith("Steam.exe", handoff.Image);
             Assert.EndsWith(" -applaunch 977400 -windowed", handoff.Arguments);
             Assert.Equal("C:\\Program Files (x86)\\Steam\\steamapps\\common\\Say Hi", handoff.GuestRoot);
@@ -51,8 +51,8 @@ namespace Brovan.Tests
         [Fact]
         public void WhatAKilledSessionLeftIsRemovedAtTheNextStart()
         {
-            SteamHandover.Prepare(_steam, 1, "One", 1, "", Build());
-            SteamHandover.Prepare(_steam, 2, "Two", 1, "", Build());
+            SteamHandover.Prepare(_steam, 1, "One", 1, "", SteamPurpose.Play, () => Build());
+            SteamHandover.Prepare(_steam, 2, "Two", 1, "", SteamPurpose.Play, () => Build());
             Assert.Equal((false, true), (File.Exists(Manifest(1)), File.Exists(Manifest(2))));
         }
 
@@ -61,15 +61,25 @@ namespace Brovan.Tests
         {
             Directory.CreateDirectory(Path.Combine(_steam, "steamapps"));
             File.WriteAllText(Manifest(App), "own");
-            Assert.Null(SteamHandover.Prepare(_steam, App, "Game", 1, "", Build()).GuestRoot);
+            Assert.True(SteamHandover.IsSteamsOwn(_steam, App));
+            Assert.Null(SteamHandover.Prepare(_steam, App, "Game", 1, "", SteamPurpose.Play, () => throw new InvalidOperationException()).GuestRoot);
             Assert.False(SteamHandover.Finish(_steam, App, "1"));
             Assert.Equal("own", File.ReadAllText(Manifest(App)));
         }
 
         [Fact]
+        public void AFolderIsAskedForSteamsLibraries()
+        {
+            Assert.False(SteamHandover.HoldsSteamFile(_steam));
+            Directory.CreateDirectory(Path.Combine(_steam, "Game_Data", "Plugins"));
+            File.WriteAllText(Path.Combine(_steam, "Game_Data", "Plugins", "Steam_API64.dll"), "");
+            Assert.True(SteamHandover.HoldsSteamFile(_steam));
+        }
+
+        [Fact]
         public void AnotherBuildInSteamsManifestIsNoticed()
         {
-            SteamHandover.Prepare(_steam, App, "Game", 1, "", Build("100"));
+            SteamHandover.Prepare(_steam, App, "Game", 1, "", SteamPurpose.Play, () => Build("100"));
             File.WriteAllText(Manifest(App), File.ReadAllText(Manifest(App)).Replace("\"100\"", "\"101\""));
             Assert.True(SteamHandover.Finish(_steam, App, "100"));
         }
@@ -164,19 +174,75 @@ namespace Brovan.Tests
         {
             const string Earlier = "[2026-12-28 00:48:53] [AppID 977400] Upload complete, result OK\n";
             const string Begun = Earlier + "[2026-12-28 00:49:46] [AppID 977400] Starting sync (up,AC Exit,)\n";
-            const string Sending = Begun + "[2026-12-28 00:49:46] [AppID 977400] Need to upload file Computer Lunch/Player.log\n";
+            const string Compared = Begun + "[2026-12-28 00:49:48] [AppID 977400] Currently already synced to global change number '47', should be nothing to download\n";
+            const string Sending = Compared + "[2026-12-28 00:49:48] [AppID 977400] Need to upload file Computer Lunch/Player.log\n";
+            const string Forgetting = Compared + "[2026-12-28 00:49:48] [AppID 977400] Need to forget file Computer Lunch/Old.log\n";
 
             SteamAnswer quiet = Read(0, process: Ended, cloud: Earlier);
             Assert.Equal((SteamStep.Saving, SteamCloud.None, false, -1073741819), (quiet.Step, quiet.Cloud, quiet.Close, quiet.ExitCode));
-            Assert.Equal((SteamCloud.None, true), Close(Read(3000, process: Ended, cloud: Earlier)));
-            Assert.Equal((SteamCloud.Saving, false), Close(Read(0, process: Ended, cloud: Begun)));
-            Assert.Equal((SteamCloud.Saved, true), Close(Read(3000, process: Ended, cloud: Begun)));
-            Assert.Equal((SteamCloud.Saving, false), Close(Read(59999, process: Ended, cloud: Sending)));
-            Assert.Equal((SteamCloud.Unknown, true), Close(Read(60000, process: Ended, cloud: Sending)));
+            Assert.Equal((SteamCloud.None, false), Close(Read(4999, process: Ended, cloud: Earlier)));
+            Assert.Equal((SteamCloud.None, true), Close(Read(5000, process: Ended, cloud: Earlier)));
+            const string Launched = "[2026-12-28 00:49:02] [AppID 977400] Starting sync (AC Launch,down,)\n";
+            Assert.Equal((SteamCloud.Saving, false), Close(Read(29999, process: Ended, cloud: Launched)));
+            Assert.Equal((SteamCloud.Failed, true), Close(Read(30000, process: Ended, cloud: Launched)));
+            Assert.Equal((SteamCloud.Saving, false), Close(Read(119999, process: Ended, cloud: Begun)));
+            Assert.Equal((SteamCloud.Failed, true), Close(Read(120000, process: Ended, cloud: Begun)));
+            Assert.Equal((SteamCloud.Saving, false), Close(Read(2999, process: Ended, cloud: Compared)));
+            Assert.Equal((SteamCloud.Saved, true), Close(Read(3000, process: Ended, cloud: Compared)));
+            Assert.Equal((SteamCloud.Saving, false), Close(Read(119999, process: Ended, cloud: Sending)));
+            Assert.Equal((SteamCloud.Saving, false), Close(Read(3000, process: Ended, cloud: Forgetting)));
+            Assert.Equal((SteamCloud.Failed, true), Close(Read(120000, process: Ended, cloud: Sending)));
             Assert.Equal((SteamCloud.Saved, true), Close(Read(0, process: Ended, cloud: Sending + "[2026-12-28 00:49:50] [AppID 977400] Upload complete, result OK")));
             Assert.Equal((SteamCloud.Failed, true), Close(Read(0, process: Ended, cloud: Sending + "[2026-12-28 00:49:50] [AppID 977400] Upload complete, result Timeout")));
 
             static (SteamCloud, bool) Close(SteamAnswer answer) => (answer.Cloud, answer.Close);
+        }
+
+        [Fact]
+        public void TheTimeOfTheGameIsNotTimeWithoutASave()
+        {
+            string log = Path.Combine(_steam, "logs", "gameprocess_log.txt");
+            File.WriteAllText(log, Playing + "\n");
+            SteamMarks start = new(0, 0, 0, 0, 0);
+            const long Played = 3_600_000;
+            SteamAnswer playing = SteamProgress.Read(_steam, App, start, Played);
+            File.AppendAllText(log, Ended + "\n");
+
+            SteamAnswer ended = SteamProgress.Read(_steam, App, start, Played, SteamPurpose.Play, playing.Stamp);
+            Assert.Equal((SteamStep.Saving, false, 5_000), (ended.Step, ended.Close, ended.AgainMs));
+            Assert.True(SteamProgress.Read(_steam, App, start, 5_000, SteamPurpose.Play, ended.Stamp).Close);
+            Assert.True(SteamProgress.Read(_steam, App, start, Played).Close);
+        }
+
+        [Fact]
+        public void AnEarlierSaveIsFinishedWithoutTheGame()
+        {
+            const string Compared = "[2026-12-27 23:41:29] [AppID 977400] Starting sync (eval,)\n[2026-12-27 23:41:29] [AppID 977400] Eval complete\n";
+            const string Sending = "[2026-12-27 23:41:29] [AppID 977400] Need to upload file Computer Lunch/Player.log\n" + Compared;
+            Assert.Equal(SteamStep.SigningIn, Sync(0, Trying, "").Step);
+            string begun = Trying.Split('\n')[0];
+            Assert.Equal((SteamStep.SigningIn, SteamNotice.Slow), (Sync(60000, begun, "").Step, Sync(60000, begun, "").Notice));
+            Assert.Equal(SteamNotice.SignIn, Sync(90000, begun, "").Notice);
+            Assert.Equal((SteamStep.Saving, SteamCloud.Saving), Of(Sync(0, SignedIn, "")));
+            Assert.Equal((SteamStep.Saving, SteamCloud.Saving), Of(Sync(2999, SignedIn, Compared)));
+            Assert.Equal((SteamStep.Finished, SteamCloud.Saved), Of(Sync(3000, SignedIn, Compared)));
+            Assert.Equal((SteamStep.Saving, SteamCloud.Saving), Of(Sync(3000, SignedIn, Sending)));
+            Assert.Equal((SteamStep.Saving, SteamCloud.Saving), Of(Sync(3000, SignedIn, Sending.Replace("upload", "forget"))));
+            Assert.Equal((SteamStep.Finished, SteamCloud.Saved), Of(Sync(0, SignedIn, Sending + "[2026-12-27 23:41:32] [AppID 977400] Upload complete, result OK")));
+            Assert.Equal((SteamStep.Finished, SteamCloud.Failed), Of(Sync(120000, SignedIn, Sending)));
+
+            static (SteamStep, SteamCloud) Of(SteamAnswer answer) => (answer.Step, answer.Cloud);
+            static SteamAnswer Sync(long sameMs, string connection, string cloud) => SteamProgress.Read(App,
+                new SteamLogs(Array.Empty<string>(), connection.Split('\n'), Array.Empty<string>(), Array.Empty<string>(), cloud.Split('\n')), sameMs, SteamPurpose.Sync);
+        }
+
+        [Fact]
+        public void TheSameGameAgainNeedsNoSignIn()
+        {
+            Assert.Equal("-applaunch 977400 -windowed", SteamHandover.StartArguments(App, " -windowed ", SteamPurpose.Again));
+            Assert.EndsWith("-cef-disable-gpu", SteamHandover.StartArguments(App, "-windowed", SteamPurpose.Sync));
+            SteamLogs nothing = new(Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>());
+            Assert.Equal(SteamStep.Checking, SteamProgress.Read(App, nothing, 0, SteamPurpose.Again).Step);
         }
 
         [Fact]

@@ -693,6 +693,13 @@
     <string name="start_waiting">Steam is closing the last game</string>
     <string name="start_waiting_line">Then %1$s starts.</string>
     <string name="start_try_again">Try again</string>
+    <string name="cloud_saving">Saving to Steam Cloud…</string>
+    <string name="cloud_saved">In Steam Cloud</string>
+    <string name="cloud_kept_here">Saved on this phone</string>
+    <string name="cloud_failed">Cloud sync failed</string>
+    <string name="cloud_saving_short">Saving…</string>
+    <string name="cloud_sync_again">Sync again</string>
+    <string name="cloud_channel">Saving to Steam Cloud</string>
     <string name="start_show_steam">Show Steam</string>
     <string name="start_update_first">Update this game first. Steam only starts the newest version.</string>
     <string name="start_no_network">This game needs Full network access to start through Steam.</string>

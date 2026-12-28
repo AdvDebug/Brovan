@@ -66,6 +66,8 @@ public final class Program {
 
     long newFailure() { return Library.parseLong(run.getProperty(Library.KEY_NEW_FAILURE)); }
 
+    String cloud() { return run.getProperty(Library.RUN_CLOUD, ""); }
+
     boolean lowMemoryExit() { return Boolean.parseBoolean(run.getProperty(Library.KEY_LOW_MEMORY_EXIT)); }
 
     long lastStarted() { return Library.parseLong(run.getProperty("started")); }

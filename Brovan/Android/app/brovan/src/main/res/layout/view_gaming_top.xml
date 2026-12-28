@@ -128,6 +128,27 @@
                         android:textColor="@color/text_primary"
                         android:text="@string/gaming_options" />
                     </FrameLayout>
+
+                    <FrameLayout
+                        android:id="@+id/hero_sync_frame"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:addStatesFromChildren="true"
+                        android:background="@drawable/bg_focus_ring_accent"
+                        android:padding="5dp"
+                        android:visibility="gone">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/hero_sync"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:minHeight="48dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:textColor="@color/text_primary"
+                        android:text="@string/cloud_sync_again" />
+                    </FrameLayout>
                 </LinearLayout>
             </LinearLayout>
         </FrameLayout>

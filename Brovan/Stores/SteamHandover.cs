@@ -23,7 +23,21 @@ namespace Brovan.Stores
         private const int FullyInstalled = 4;
         private const int MaxManifestBytes = 1 << 20;
 
-        public static SteamHandoff Prepare(string steam, uint app, string title, ulong owner, string arguments, SteamContainer container)
+        public static string StartArguments(uint app, string arguments, SteamPurpose purpose)
+        {
+            string start = purpose == SteamPurpose.Again ? "" : QuietArguments;
+            if (purpose != SteamPurpose.Sync)
+                start = (start + " -applaunch " + app.ToString(CultureInfo.InvariantCulture) + " " + arguments?.Trim()).Trim();
+            return start;
+        }
+
+        public static bool IsSteamsOwn(string steam, uint app)
+        {
+            string apps = Path.Combine(steam, AppsFolder);
+            return File.Exists(ManifestPath(apps, app)) && !ReadHanded(apps).Contains(app);
+        }
+
+        public static SteamHandoff Prepare(string steam, uint app, string title, ulong owner, string arguments, SteamPurpose purpose, Func<SteamContainer> list)
         {
             string image = Image(steam) ?? throw new StoreException(StoreFailure.Failed, "Steam is not installed.");
             string apps = Path.Combine(steam, AppsFolder);
@@ -31,20 +45,25 @@ namespace Brovan.Stores
             HashSet<uint> handed = ReadHanded(apps);
             foreach (uint left in handed)
                 File.Delete(ManifestPath(apps, left));
-            string start = QuietArguments + " -applaunch " + app.ToString(CultureInfo.InvariantCulture);
-            if (!string.IsNullOrWhiteSpace(arguments))
-                start += " " + arguments.Trim();
+            string start = StartArguments(app, arguments, purpose);
             string manifest = ManifestPath(apps, app);
             if (File.Exists(manifest))
             {
                 WriteHanded(apps, Array.Empty<uint>());
                 return new SteamHandoff(image, start, null);
             }
+            SteamContainer container = list();
             string folder = FolderName(container.InstallFolder) ?? FolderName(title) ?? app.ToString(CultureInfo.InvariantCulture);
             WriteHanded(apps, new[] { app });
             WriteFile(manifest, AppManifest(app, title, folder, owner, container));
             return new SteamHandoff(image, start, GuestDirectory + "\\" + AppsFolder + "\\common\\" + folder);
         }
+
+        public static bool HoldsSteamFile(string root) => Directory.EnumerateFiles(root, "steam*", new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            MatchCasing = MatchCasing.CaseInsensitive,
+        }).Any(file => InstallPlan.IsSteamFile(InstallPlan.NormalizePath(file)));
 
         // True when Steam installed another build of its own over the one it was given.
         public static bool Finish(string steam, uint app, string version)

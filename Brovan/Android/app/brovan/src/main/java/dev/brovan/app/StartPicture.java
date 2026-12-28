@@ -24,6 +24,7 @@ final class StartPicture {
     private static final int BRIGHT_END = 215;
     private static final int OPAQUE = 235;
     private static final int INK_ALPHA = 96;
+    private static final int INK_BRIGHTNESS = 50;
 
     final Bitmap[] blocks = new Bitmap[STEPS - 1];
     final Bitmap sharp;
@@ -134,7 +135,7 @@ final class StartPicture {
                 alpha = Math.round(alpha * clampUnit((brightest(color) - 40) / 70f));
                 pixels[index] = color & 0xFFFFFF | alpha << 24;
             }
-            if (alpha > INK_ALPHA) {
+            if (alpha > INK_ALPHA && brightest(color) > INK_BRIGHTNESS) {
                 left = Math.min(left, index % width);
                 right = Math.max(right, index % width);
                 top = Math.min(top, index / width);

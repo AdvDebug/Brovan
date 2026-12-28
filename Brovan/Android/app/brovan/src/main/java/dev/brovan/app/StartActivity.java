@@ -18,6 +18,8 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 
+import com.google.android.material.button.MaterialButton;
+
 import java.io.IOException;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -61,6 +63,7 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
         Palette palette = new Settings(this).palette();
         Theming.install(this, palette);
         super.onCreate(state);
+        overridePendingTransition(0, 0);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setContentView(R.layout.activity_start);
         Theming.apply(this, Palette.defaults(), palette);
@@ -80,6 +83,7 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
         showClient.setOnClickListener(button -> session.askToShow());
         cancel.setOnClickListener(button -> cancelStart());
         cancelHint.setOnClickListener(button -> cancelStart());
+        GamingActivity.styleOutlined(palette, (MaterialButton) showClient, (MaterialButton) cancel);
 
         player = getIntent().getParcelableExtra(EXTRA_PLAYER);
         player.putExtra(PlayerActivity.EXTRA_FROM_LIBRARY, getIntent().getBooleanExtra(PlayerActivity.EXTRA_FROM_LIBRARY, false));
@@ -141,6 +145,13 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
     }
 
     @Override
+    @SuppressWarnings("deprecation")
+    public void finish() {
+        super.finish();
+        overridePendingTransition(0, 0);
+    }
+
+    @Override
     protected void onStart() {
         super.onStart();
         if (session == null) {
@@ -183,7 +194,6 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
         return ClientSession.waitsFor(program.id());
     }
 
-    // The session of this game takes the place of the one that it waited for, also while this screen is not visible.
     private void listen() {
         ClientSession now = ClientSession.current();
         if (now != null && now != session && now.programId().equals(program.id())) {

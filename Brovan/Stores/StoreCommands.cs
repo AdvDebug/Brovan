@@ -61,6 +61,8 @@ namespace Brovan.Stores
                     return Local(request, (client, root) => CheckUpdate(client, root, request));
                 if (op == "clientPrepare")
                     return Local(request, (client, root) => PrepareClient(client, root, request));
+                if (op == "clientOwns")
+                    return Local(request, (_, steam) => Reply(writer => writer.WriteBoolean("owns", SteamHandover.IsSteamsOwn(steam, AppOf(request)))));
                 if (op == "clientProgress")
                     return Local(request, (_, steam) => ClientProgress(steam, request));
                 if (op == "clientFinish")
@@ -604,7 +606,7 @@ namespace Brovan.Stores
             });
         }
 
-        private static void WriteGeneration(Utf8JsonWriter writer, InstallGeneration generation, PlanInventory saved = null)
+        private static void WriteGeneration(Utf8JsonWriter writer, InstallGeneration generation, PlanInventory saved = null, bool? mayNeedSteam = null)
         {
             PlanInventory launch = generation.Legacy ? saved : null;
             writer.WriteString("hash", generation.BuildKey);
@@ -614,8 +616,8 @@ namespace Brovan.Stores
             writer.WriteString("launchCommand", launch?.LaunchCommand ?? generation.LaunchCommand);
             writer.WriteBoolean("launchKnown", launch != null || !generation.Legacy);
             writer.WriteString("launchDirectory", generation.MayNeedSteam == null && saved != null ? saved.LaunchDirectory : generation.LaunchDirectory);
-            if ((generation.MayNeedSteam ?? saved?.MayNeedSteam) is { } mayNeedSteam)
-                writer.WriteBoolean("mayNeedSteam", mayNeedSteam);
+            if ((generation.MayNeedSteam ?? mayNeedSteam) is { } needed)
+                writer.WriteBoolean("mayNeedSteam", needed);
             writer.WriteString("namespace", generation.Namespace);
             writer.WriteString("item", generation.Item);
             writer.WriteBoolean("legacy", generation.Legacy);
@@ -660,9 +662,17 @@ namespace Brovan.Stores
         {
             string steam = ClientFolder(request);
             _ = ulong.TryParse(Text(request, "account"), NumberStyles.None, CultureInfo.InvariantCulture, out ulong owner);
-            (SteamContainer container, _) = PublishedSteamBuild(client, root, request);
-            SteamHandoff handoff = SteamHandover.Prepare(steam, AppOf(request), Text(request, "title") ?? "", owner, Text(request, "arguments"), container);
-            SteamMarks marks = SteamProgress.Mark(steam);
+            SteamPurpose purpose = PurposeOf(request);
+            if (purpose == SteamPurpose.Again)
+            {
+                return Reply(writer =>
+                {
+                    writer.WriteString("arguments", SteamHandover.StartArguments(AppOf(request), Text(request, "arguments"), purpose));
+                    WriteMarks(writer, steam);
+                });
+            }
+            SteamHandoff handoff = SteamHandover.Prepare(steam, AppOf(request), Text(request, "title") ?? "", owner, Text(request, "arguments"), purpose,
+                () => PublishedSteamBuild(client, root, request).Container);
             return Reply(writer =>
             {
                 writer.WriteString("image", handoff.Image);
@@ -671,11 +681,20 @@ namespace Brovan.Stores
                 writer.WriteString("directory", SteamHandover.GuestDirectory);
                 writer.WriteString("guestRoot", handoff.GuestRoot);
                 writer.WriteString("games", Path.Combine(steam, SteamHandover.AppsFolder));
-                writer.WriteStartArray("marks");
-                foreach (long mark in new[] { marks.Bootstrap, marks.Connection, marks.Console, marks.Process, marks.Cloud })
-                    writer.WriteNumberValue(mark);
-                writer.WriteEndArray();
+                WriteMarks(writer, steam);
             });
+        }
+
+        private static SteamPurpose PurposeOf(JsonElement request) =>
+            Enum.TryParse(Text(request, "purpose"), true, out SteamPurpose purpose) && Enum.IsDefined(purpose) ? purpose : SteamPurpose.Play;
+
+        private static void WriteMarks(Utf8JsonWriter writer, string steam)
+        {
+            SteamMarks marks = SteamProgress.Mark(steam);
+            writer.WriteStartArray("marks");
+            foreach (long mark in new[] { marks.Bootstrap, marks.Connection, marks.Console, marks.Process, marks.Cloud })
+                writer.WriteNumberValue(mark);
+            writer.WriteEndArray();
         }
 
         private static string ClientProgress(string steam, JsonElement request)
@@ -688,7 +707,8 @@ namespace Brovan.Stores
                     marks[count++] = mark.GetInt64();
             }
             SteamAnswer answer = SteamProgress.Read(steam, AppOf(request), new SteamMarks(marks[0], marks[1], marks[2], marks[3], marks[4]),
-                request.TryGetProperty("same", out JsonElement same) ? same.GetInt64() : 0);
+                request.TryGetProperty("same", out JsonElement same) ? same.GetInt64() : 0, PurposeOf(request),
+                request.TryGetProperty("last", out JsonElement last) ? last.GetInt32() : null);
             return Reply(writer =>
             {
                 writer.WriteString("step", Name(answer.Step));
@@ -708,8 +728,11 @@ namespace Brovan.Stores
 
         private static string FinishClient(IStoreClient client, string root, JsonElement request)
         {
+            string steam = ClientFolder(request);
+            if (SteamHandover.IsSteamsOwn(steam, AppOf(request)))
+                return Reply(writer => writer.WriteBoolean("changed", false));
             (SteamContainer container, string source) = PublishedSteamBuild(client, root, request);
-            bool changed = SteamHandover.Finish(ClientFolder(request), AppOf(request), container.Version);
+            bool changed = SteamHandover.Finish(steam, AppOf(request), container.Version);
             if (changed)
                 StoreInstaller.PurgeAll(root, StoreInstaller.SavedInventory(root, source, SavedManifests(client, request), client.Manifests));
             return Reply(writer => writer.WriteBoolean("changed", changed));
@@ -728,6 +751,8 @@ namespace Brovan.Stores
             PlanInventory savedFiles = state is { Published: true } && (state.Generation.Legacy || state.Generation.MayNeedSteam == null)
                 ? StoreInstaller.SavedInventory(root, state.Generation.Source, saved, client.Manifests)
                 : null;
+            // A list that cannot be read leaves the folder itself to ask.
+            bool? mayNeedSteam = savedFiles?.MayNeedSteam ?? (state is { Published: true, Generation.MayNeedSteam: null } ? SteamHandover.HoldsSteamFile(root) : null);
             return Reply(writer =>
             {
                 writer.WriteBoolean("busy", busy);
@@ -738,7 +763,7 @@ namespace Brovan.Stores
                     : state.Generation.Staged ? "downloading"
                     : "unpublished");
                 if (state != null)
-                    WriteGeneration(writer, state.Generation, savedFiles);
+                    WriteGeneration(writer, state.Generation, savedFiles, mayNeedSteam);
             });
         }
 

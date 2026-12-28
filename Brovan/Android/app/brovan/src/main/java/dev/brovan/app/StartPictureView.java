@@ -74,6 +74,9 @@ public final class StartPictureView extends View {
     public StartPictureView(Context context, AttributeSet attributes) {
         super(context, attributes);
         keep.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+        // On by default in every Paint, and it turns blocks into fog.
+        flat.setFilterBitmap(false);
+        keep.setFilterBitmap(false);
     }
 
     void setPicture(StartPicture value, int shown) {
@@ -173,7 +176,8 @@ public final class StartPictureView extends View {
             place.setRectToRect(new RectF(0, 0, bitmap.getWidth(), bitmap.getHeight()), banner, Matrix.ScaleToFit.FILL);
             BitmapShader shader = new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
             shader.setLocalMatrix(place);
-            Paint paint = new Paint(sharp ? Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG : Paint.ANTI_ALIAS_FLAG);
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setFilterBitmap(sharp);
             paint.setShader(shader);
             canvas.drawRoundRect(banner, BANNER_CORNER * density, BANNER_CORNER * density, paint);
             return;

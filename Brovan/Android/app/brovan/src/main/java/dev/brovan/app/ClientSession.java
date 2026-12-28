@@ -18,6 +18,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -37,6 +39,14 @@ final class ClientSession {
     private static final String SAVING = "saving";
     private static final String FINISHED = "finished";
 
+    static final String CLOUD_SAVING = "saving";
+    static final String CLOUD_SAVED = "saved";
+    static final String CLOUD_FAILED = "failed";
+
+    private static final String PLAY = "play";
+    private static final String AGAIN = "again";
+    private static final String SYNC = "sync";
+
     static final String NOTICE_OFFLINE = "offline";
     static final String NOTICE_SLOW = "slow";
     private static final String NOTICE_SIGN_IN = "signIn";
@@ -54,8 +64,10 @@ final class ClientSession {
 
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(task -> new Thread(task, "client-session"));
     private static ClientSession current;
+    private static final Set<Runnable> watchers = new CopyOnWriteArraySet<>();
     private static Runnable waiting;
     private static String waitingId;
+    private static boolean lostSavesEnded;
 
     private final Context context;
     private final Library library;
@@ -70,7 +82,10 @@ final class ClientSession {
     private long begun = SystemClock.elapsedRealtime();
     private String step = STARTING;
     private String notice = "";
+    private String cloud = "";
+    private int part;
     private String failure;
+    private String reservation;
     private long doneKb;
     private long totalKb;
     private int stamp = -1;
@@ -84,6 +99,7 @@ final class ClientSession {
     private boolean over;
 
     private final Runnable ask = this::ask;
+    private final Runnable askLater = this::ask;
     private final Runnable look = this::lookForGuests;
 
     private ClientSession(Context context, String programId, Intent player) {
@@ -103,18 +119,65 @@ final class ClientSession {
 
     static ClientSession begin(Context context, String programId, String reservation, Intent player) {
         if (current != null) {
-            if (current.programId.equals(programId) && !current.closing && !current.gameEnded && !current.over) {
+            if (current.programId.equals(programId) && !current.closing && !current.gameEnded && !current.over && !current.syncs()) {
+                current.reserve(reservation);
+                return current;
+            }
+            if (current.programId.equals(programId) && !current.closing && !current.over && !current.syncs()) {
+                current.playAgain(reservation);
                 return current;
             }
             Context app = context.getApplicationContext();
             waitingId = programId;
             waiting = () -> begin(app, programId, null, player);
+            StoreLaunch.release(app, programId, reservation);
             return current;
         }
         forgetWaiting();
         current = new ClientSession(context, programId, player);
-        current.prepare(reservation);
+        current.reservation = reservation;
+        current.prepare();
         return current;
+    }
+
+    private void reserve(String taken) {
+        if (reservation == null) {
+            StoreLaunch.release(context, programId, taken);
+        } else if (taken != null) {
+            // The record of the game holds the last reservation only.
+            reservation = taken;
+        }
+    }
+
+    static void sync(Context context, Program program) {
+        if (current != null) {
+            return;
+        }
+        try {
+            ClientSession session = new ClientSession(context, program.id(), PlayerActivity.intentFor(context, program, new Settings(context)));
+            session.saved.put("purpose", SYNC);
+            session.saved.put("token", session.library.runToken(program.id()));
+            current = session;
+            session.recordCloud(CLOUD_SAVING);
+            session.prepare();
+            ClientSaveService.start(context, program.name());
+        } catch (IOException | JSONException broken) {
+            Log.w(TAG, "no sync: " + broken.getMessage());
+        }
+    }
+
+    static void watchRuns(Runnable changed) {
+        watchers.add(changed);
+    }
+
+    static void unwatchRuns(Runnable changed) {
+        watchers.remove(changed);
+    }
+
+    private static void runsChanged() {
+        for (Runnable watcher : watchers) {
+            watcher.run();
+        }
     }
 
     static void forgetWaiting() {
@@ -129,12 +192,14 @@ final class ClientSession {
         }
         JSONObject saved = read(context);
         if (saved == null) {
+            endLostSaves(context);
             return;
         }
         try {
             Program program = new Library(context).find(saved.optString("program"));
             Intent player = program == null ? new Intent() : PlayerActivity.intentFor(context, program, new Settings(context));
             current = new ClientSession(context, saved.optString("program"), player);
+            current.cloud = program == null ? "" : program.cloud();
         } catch (IOException missing) {
             Log.w(TAG, "the game of the last session is gone");
             file(context).delete();
@@ -151,6 +216,28 @@ final class ClientSession {
                 current.expectEnd();
             }
         }
+    }
+
+    // A process that dies before its session is on the disk leaves the save of a sync open.
+    private static void endLostSaves(Context context) {
+        if (lostSavesEnded) {
+            return;
+        }
+        lostSavesEnded = true;
+        Library library = new Library(context);
+        try {
+            for (Program program : library.list()) {
+                if (CLOUD_SAVING.equals(program.cloud())) {
+                    library.recordCloud(program.id(), library.runToken(program.id()), CLOUD_FAILED);
+                }
+            }
+        } catch (IOException unreadable) {
+            Log.w(TAG, "save states not checked: " + unreadable.getMessage());
+        }
+    }
+
+    static boolean saves() {
+        return current != null && (current.gameEnded || current.syncs());
     }
 
     String programId() {
@@ -199,11 +286,23 @@ final class ClientSession {
         }
     }
 
-    static File clientFolder(Context context) {
-        return new File(context.getFilesDir(), STEAM_FOLDER);
+    static boolean clientOwns(Context context, Program program) {
+        try {
+            JSONObject request = new JSONObject();
+            request.put("root", clientFolder(context).getAbsolutePath());
+            request.put("app", program.storeApp());
+            return StoreAccounts.callWithoutAccount(program.store(), "clientOwns", request).optBoolean("owns");
+        } catch (IOException | JSONException unreadable) {
+            return false;
+        }
     }
 
-    private void prepare(String reservation) {
+    // Android names the files folder through a link. The guest knows only the path behind it as its drive.
+    private static File clientFolder(Context context) throws IOException {
+        return new File(context.getFilesDir(), STEAM_FOLDER).getCanonicalFile();
+    }
+
+    private void prepare() {
         Program program;
         JSONObject request = new JSONObject();
         try {
@@ -215,8 +314,10 @@ final class ClientSession {
             request.put("title", program.name());
             request.put("account", accounts.accountId(program.store()));
             request.put("arguments", program.arguments());
+            request.put("purpose", purpose());
             request.put("dir", accounts.directory().getAbsolutePath());
             saved.put("program", programId);
+            saved.put("name", program.name());
             saved.put("store", program.store());
             saved.put("app", program.storeApp());
             saved.put("root", request.getString("root"));
@@ -228,11 +329,11 @@ final class ClientSession {
         }
         WORKER.execute(() -> {
             JSONObject reply = StoreAccounts.callWithoutAccount(program.store(), "clientPrepare", request);
-            main.post(() -> prepared(reply, reservation));
+            main.post(() -> prepared(reply));
         });
     }
 
-    private void prepared(JSONObject reply, String reservation) {
+    private void prepared(JSONObject reply) {
         if (!reply.optBoolean("ok")) {
             fail(reply.optString("message"));
             return;
@@ -249,11 +350,11 @@ final class ClientSession {
                 end();
                 return;
             }
-            String kept = reservation != null ? reservation : library.reserveLaunch(programId);
             save();
-            saved.put("token", library.beginRun(programId, 0, kept, session));
-            save();
-            library.recordSession(programId, saved.optString("token"), session);
+            if (!syncs()) {
+                beginRun();
+                save();
+            }
         } catch (Library.LaunchRefusedException refused) {
             fail(context.getString(StoreUpdates.refusalText(refused.state)));
             return;
@@ -266,6 +367,76 @@ final class ClientSession {
             return;
         }
         follow();
+    }
+
+    private void beginRun() throws IOException, JSONException {
+        String session = saved.optString("session");
+        String kept = reservation != null ? reservation : library.reserveLaunch(programId);
+        saved.put("token", library.beginRun(programId, 0, kept, session));
+        reservation = null;
+        library.recordSession(programId, saved.optString("token"), session);
+    }
+
+    private String purpose() {
+        return saved.optString("purpose", PLAY);
+    }
+
+    private boolean syncs() {
+        return SYNC.equals(purpose());
+    }
+
+    private void playAgain(String taken) {
+        reservation = taken;
+        part++;
+        main.removeCallbacks(ask);
+        main.removeCallbacks(askLater);
+        gameEnded = false;
+        ClientSaveService.stopWhenDone();
+        step = CHECKING;
+        notice = "";
+        stamp = -1;
+        begun = SystemClock.elapsedRealtime();
+        stampSince = begun;
+        JSONObject request = new JSONObject();
+        try {
+            saved.put("purpose", AGAIN);
+            saved.put("started", System.currentTimeMillis());
+            request.put("root", saved.optString("root"));
+            request.put("client", saved.optString("client"));
+            request.put("app", saved.optString("app"));
+            request.put("arguments", library.find(programId).arguments());
+            request.put("purpose", AGAIN);
+        } catch (IOException | JSONException broken) {
+            Log.w(TAG, "not started again: " + broken.getMessage());
+            close();
+            return;
+        }
+        WORKER.execute(() -> {
+            JSONObject reply = StoreAccounts.callWithoutAccount(saved.optString("store"), "clientPrepare", request);
+            main.post(() -> startAgain(reply));
+        });
+    }
+
+    private void startAgain(JSONObject reply) {
+        if (over || closing) {
+            return;
+        }
+        try {
+            saved.put("marks", reply.getJSONArray("marks"));
+            beginRun();
+            cloud = "";
+            save();
+        } catch (IOException | JSONException broken) {
+            Log.w(TAG, "not started again: " + broken.getMessage());
+            close();
+            return;
+        }
+        if (!spawn(reply.optString("arguments"))) {
+            close();
+            return;
+        }
+        part++;
+        ask();
     }
 
     private boolean spawn(String arguments) {
@@ -305,8 +476,7 @@ final class ClientSession {
     }
 
     private void askSoon() {
-        if (!main.hasCallbacks(ask) || asking) {
-            main.removeCallbacks(ask);
+        if (!main.hasCallbacks(ask)) {
             main.postDelayed(ask, ASK_DELAY_MS);
         }
     }
@@ -320,12 +490,14 @@ final class ClientSession {
             return;
         }
         asking = true;
+        int asked = part;
+        int last = stamp;
         long same = SystemClock.elapsedRealtime() - stampSince;
         WORKER.execute(() -> {
-            JSONObject reply = progress(same);
+            JSONObject reply = progress(same, last);
             main.post(() -> {
                 asking = false;
-                if (!over) {
+                if (!over && asked == part) {
                     take(reply);
                 }
                 if (askAgain) {
@@ -336,13 +508,16 @@ final class ClientSession {
         });
     }
 
-    private JSONObject progress(long same) {
+    // last is null when no line can come any more.
+    private JSONObject progress(long same, Integer last) {
         JSONObject request = new JSONObject();
         try {
             request.put("root", saved.optString("client"));
             request.put("app", saved.optString("app"));
             request.put("marks", saved.optJSONArray("marks") == null ? new JSONArray() : saved.optJSONArray("marks"));
             request.put("same", same);
+            request.put("last", last);
+            request.put("purpose", purpose());
         } catch (JSONException impossible) {
             Log.e(TAG, "no request", impossible);
         }
@@ -362,17 +537,25 @@ final class ClientSession {
         notice = reply.optString("notice");
         doneKb = reply.optLong("doneKb");
         totalKb = reply.optLong("totalKb");
-        main.removeCallbacks(ask);
+        main.removeCallbacks(askLater);
         if (reply.optInt("again") > 0) {
-            main.postDelayed(ask, reply.optInt("again") + 1);
+            main.postDelayed(askLater, reply.optInt("again") + 1);
         }
-        if ((SAVING.equals(step) || FINISHED.equals(step)) && !gameEnded) {
+        if ((SAVING.equals(step) || FINISHED.equals(step)) && !gameEnded && !syncs()) {
             gameEnded = true;
             long code = reply.optLong("exitCode") & 0xFFFFFFFFL;
             finishRun(code >= FIRST_ERROR_STATUS && !cancelled
                     ? context.getString(R.string.start_game_crashed, String.format(Locale.ROOT, "0x%08X", code)) : null);
+            runsChanged();
+            ClientSaveService.start(context, saved.optString("name"));
         }
-        showClient(askedToShow || NOTICE_SIGN_IN.equals(notice) || NOTICE_QUESTION.equals(notice));
+        if (gameEnded || syncs() && (SAVING.equals(step) || FINISHED.equals(step))) {
+            recordCloud(reply.optString("cloud"));
+        }
+        if (syncs() && (NOTICE_OFFLINE.equals(notice) || NOTICE_SIGN_IN.equals(notice))) {
+            close();
+        }
+        showClient(!syncs() && (askedToShow || NOTICE_SIGN_IN.equals(notice) || NOTICE_QUESTION.equals(notice)));
         if (reply.optBoolean("close")) {
             close();
         }
@@ -466,7 +649,7 @@ final class ClientSession {
 
     private void settle() {
         WORKER.execute(() -> {
-            JSONObject reply = progress(Long.MAX_VALUE / 2);
+            JSONObject reply = progress(Long.MAX_VALUE / 2, null);
             main.post(() -> {
                 if (over) {
                     return;
@@ -480,6 +663,7 @@ final class ClientSession {
 
     private void end() {
         over = true;
+        StoreLaunch.release(context, programId, reservation);
         main.removeCallbacksAndMessages(null);
         if (logs != null) {
             logs.stopWatching();
@@ -487,8 +671,11 @@ final class ClientSession {
         if (wake != null) {
             wake.stop();
         }
-        if (!gameEnded) {
+        if (!gameEnded && !syncs()) {
             finishRun(null);
+        }
+        if (CLOUD_SAVING.equals(cloud)) {
+            recordCloud(CLOUD_FAILED);
         }
         JSONObject request = saved;
         WORKER.execute(() -> {
@@ -509,8 +696,24 @@ final class ClientSession {
                     next.run();
                 }
                 changed();
+                runsChanged();
+                ClientSaveService.stopWhenDone();
             });
         });
+    }
+
+    private void recordCloud(String state) {
+        String known = CLOUD_SAVING.equals(state) || CLOUD_SAVED.equals(state) || CLOUD_FAILED.equals(state) ? state : "";
+        if (known.equals(cloud)) {
+            return;
+        }
+        cloud = known;
+        try {
+            library.recordCloud(programId, saved.optString("token"), known);
+        } catch (IOException unwritable) {
+            Log.w(TAG, "save state not kept: " + unwritable.getMessage());
+        }
+        runsChanged();
     }
 
     private void finishRun(String text) {

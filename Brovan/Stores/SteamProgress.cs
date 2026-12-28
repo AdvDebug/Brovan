@@ -24,6 +24,7 @@ namespace Brovan.Stores
         Offline,
         SignIn,
         Question,
+        Refused,
         Slow,
     }
 
@@ -33,7 +34,14 @@ namespace Brovan.Stores
         Saving,
         Saved,
         Failed,
-        Unknown,
+    }
+
+    // Again: the game starts in a Steam that is signed in already. Sync: Steam starts only to finish an earlier save.
+    internal enum SteamPurpose
+    {
+        Play,
+        Again,
+        Sync,
     }
 
     internal readonly record struct SteamMarks(long Bootstrap, long Connection, long Console, long Process, long Cloud);
@@ -51,9 +59,15 @@ namespace Brovan.Stores
         private const string LogFolder = "logs";
         private const int QuestionMs = 5_000;
         private const int SignInMs = 10_000;
+
+        // A Steam that remembers the player begins to sign in about 20 seconds after its start.
+        private const int SyncSignInMs = 90_000;
         private const int SlowMs = 60_000;
-        private const int CloudBeginsMs = 3_000;
-        private const int CloudQuietMs = 60_000;
+        // Steam begins to send a save some seconds after the game has ended.
+        private const int CloudBeginsMs = 30_000;
+        private const int NoCloudMs = 5_000;
+        private const int CloudQuietMs = 120_000;
+        private const int NothingToSendMs = 3_000;
         private const int ConnectFailures = 3;
         private const long MaxLogBytes = 8 << 20;
         private const int StampLength = 21;
@@ -65,12 +79,16 @@ namespace Brovan.Stores
 
         public static SteamMarks Mark(string steam) => new(Length(steam, 0), Length(steam, 1), Length(steam, 2), Length(steam, 3), Length(steam, 4));
 
-        // sameMs is how long the stamp of the last answer has not changed.
-        public static SteamAnswer Read(string steam, uint app, SteamMarks marks, long sameMs) => Read(app, new SteamLogs(
-            Lines(steam, 0, marks.Bootstrap), Lines(steam, 1, marks.Connection), Lines(steam, 2, marks.Console), Lines(steam, 3, marks.Process),
-            Lines(steam, 4, marks.Cloud)), sameMs);
+        // sameMs is how long the stamp of the last answer, lastStamp, has not changed. Null when nothing can change any more.
+        public static SteamAnswer Read(string steam, uint app, SteamMarks marks, long sameMs, SteamPurpose purpose = SteamPurpose.Play, int? lastStamp = null)
+        {
+            SteamAnswer At(long same) => Read(app, new SteamLogs(Lines(steam, 0, marks.Bootstrap), Lines(steam, 1, marks.Connection),
+                Lines(steam, 2, marks.Console), Lines(steam, 3, marks.Process), Lines(steam, 4, marks.Cloud)), same, purpose);
+            SteamAnswer answer = At(sameMs);
+            return lastStamp is { } last && last != answer.Stamp ? At(0) : answer;
+        }
 
-        internal static SteamAnswer Read(uint app, SteamLogs logs, long sameMs)
+        internal static SteamAnswer Read(uint app, SteamLogs logs, long sameMs, SteamPurpose purpose = SteamPurpose.Play)
         {
             int stamp = 0;
             string id = app.ToString(CultureInfo.InvariantCulture);
@@ -100,7 +118,7 @@ namespace Brovan.Stores
             bool up = false;
             bool tried = false;
             bool refused = false;
-            bool signedIn = false;
+            bool signedIn = purpose == SteamPurpose.Again;
             bool noNetwork = false;
             int failures = 0;
             foreach (string line in logs.Connection)
@@ -135,6 +153,7 @@ namespace Brovan.Stores
                 }
             }
 
+            string action = null;
             string task = null;
             bool waiting = false;
             bool stopped = false;
@@ -144,6 +163,9 @@ namespace Brovan.Stores
                 if (at < 0)
                     continue;
                 stamp++;
+                string number = line[at..].Split(']')[0];
+                if (number != action)
+                    (action, task, waiting, stopped) = (number, null, false, false);
                 if (After(line, "LaunchApp changed task to ") is { } next)
                     (task, waiting) = (next.Split(' ')[0], false);
                 else if (line.Contains("LaunchApp waiting for user response", StringComparison.Ordinal))
@@ -178,6 +200,8 @@ namespace Brovan.Stores
 
             if (ended != null)
                 return Saving(id, ended, logs.Cloud, exitCode, sameMs, stamp);
+            if (purpose == SteamPurpose.Sync && signedIn)
+                return Syncing(id, logs.Cloud, sameMs, stamp);
 
             SteamStep step = running ? SteamStep.Running
                 : task is "CreatingProcess" or "WaitingGameWindow" or "Completed" ? SteamStep.Launching
@@ -201,9 +225,11 @@ namespace Brovan.Stores
                     : step == SteamStep.SigningIn && (noNetwork || failures >= ConnectFailures);
                 if (offline)
                     notice = SteamNotice.Offline;
-                else if (stopped || (waiting && Reached(QuestionMs)))
+                else if (stopped)
+                    notice = SteamNotice.Refused;
+                else if (waiting && Reached(QuestionMs))
                     notice = SteamNotice.Question;
-                else if (step == SteamStep.SigningIn && (refused || (!tried && Reached(SignInMs))))
+                else if (step == SteamStep.SigningIn && (refused || (!tried && Reached(purpose == SteamPurpose.Sync ? SyncSignInMs : SignInMs))))
                     notice = SteamNotice.SignIn;
                 else if (Reached(SlowMs))
                     notice = SteamNotice.Slow;
@@ -211,19 +237,59 @@ namespace Brovan.Stores
             return new SteamAnswer(step, notice, SteamCloud.None, false, null, done, total, stamp, until == 0 ? 0 : (int)(until - sameMs));
         }
 
-        private static SteamAnswer Saving(string id, string ended, IEnumerable<string> cloud, int? exitCode, long sameMs, int stamp)
+        // Steam compares its saves with the cloud after every sign-in and sends what is newer here.
+        private static SteamAnswer Syncing(string id, IEnumerable<string> cloud, long sameMs, int stamp)
         {
-            bool syncing = false;
+            bool compared = false;
             bool uploading = false;
             bool? saved = null;
             foreach (string line in cloud)
             {
-                if (!line.Contains("[AppID " + id + "]", StringComparison.Ordinal) || string.CompareOrdinal(Time(line), ended) < 0)
+                if (!line.Contains("[AppID " + id + "]", StringComparison.Ordinal))
+                    continue;
+                stamp++;
+                if (line.Contains(" Eval complete", StringComparison.Ordinal))
+                    compared = true;
+                else if (Sends(line))
+                    uploading = true;
+                else if (After(line, " Upload complete, result ") is { } result)
+                    saved = result.StartsWith("OK", StringComparison.Ordinal);
+            }
+
+            SteamAnswer Answer(SteamStep step, SteamCloud state, int again) =>
+                new(step, SteamNotice.None, state, step == SteamStep.Finished, null, 0, 0, stamp, again);
+
+            if (saved is { } known)
+                return Answer(SteamStep.Finished, known ? SteamCloud.Saved : SteamCloud.Failed, 0);
+            if (compared && !uploading && sameMs >= NothingToSendMs)
+                return Answer(SteamStep.Finished, SteamCloud.Saved, 0);
+            int limit = compared && !uploading ? NothingToSendMs : CloudQuietMs;
+            return sameMs < limit ? Answer(SteamStep.Saving, SteamCloud.Saving, (int)(limit - sameMs)) : Answer(SteamStep.Finished, SteamCloud.Failed, 0);
+        }
+
+        private static bool Sends(string line) => line.Contains(" Need to upload file ", StringComparison.Ordinal)
+            || line.Contains(" Need to forget file ", StringComparison.Ordinal) || line.Contains(" Upload batch initiated", StringComparison.Ordinal);
+
+        private static SteamAnswer Saving(string id, string ended, IEnumerable<string> cloud, int? exitCode, long sameMs, int stamp)
+        {
+            bool hasCloud = false;
+            bool syncing = false;
+            bool compared = false;
+            bool uploading = false;
+            bool? saved = null;
+            foreach (string line in cloud)
+            {
+                if (!line.Contains("[AppID " + id + "]", StringComparison.Ordinal))
+                    continue;
+                hasCloud |= line.Contains(" Starting sync (AC Launch", StringComparison.Ordinal);
+                if (string.CompareOrdinal(Time(line), ended) < 0)
                     continue;
                 stamp++;
                 if (line.Contains(" Starting sync (up", StringComparison.Ordinal))
-                    (syncing, uploading, saved) = (true, false, null);
-                else if (line.Contains(" Need to upload file ", StringComparison.Ordinal) || line.Contains(" Upload batch initiated", StringComparison.Ordinal))
+                    (syncing, compared, uploading, saved) = (true, false, false, null);
+                else if (line.Contains(" Currently already synced to global change number ", StringComparison.Ordinal))
+                    compared = true;
+                else if (Sends(line))
                     uploading = true;
                 else if (After(line, " Upload complete, result ") is { } result)
                     saved = result.StartsWith("OK", StringComparison.Ordinal);
@@ -235,11 +301,15 @@ namespace Brovan.Stores
 
             if (syncing && saved is { } known)
                 return Done(known ? SteamCloud.Saved : SteamCloud.Failed);
-            if (syncing && uploading)
-                return sameMs < CloudQuietMs ? Wait(SteamCloud.Saving, CloudQuietMs) : Done(SteamCloud.Unknown);
-            if (sameMs < CloudBeginsMs)
-                return Wait(syncing ? SteamCloud.Saving : SteamCloud.None, CloudBeginsMs);
-            return Done(syncing ? SteamCloud.Saved : SteamCloud.None);
+            if (!syncing && !hasCloud)
+                return sameMs < NoCloudMs ? Wait(SteamCloud.None, NoCloudMs) : Done(SteamCloud.None);
+            if (!syncing)
+                return sameMs < CloudBeginsMs ? Wait(SteamCloud.Saving, CloudBeginsMs) : Done(SteamCloud.Failed);
+
+            // Steam writes no line that says there was nothing to send.
+            if (compared && !uploading)
+                return sameMs < NothingToSendMs ? Wait(SteamCloud.Saving, NothingToSendMs) : Done(SteamCloud.Saved);
+            return sameMs < CloudQuietMs ? Wait(SteamCloud.Saving, CloudQuietMs) : Done(SteamCloud.Failed);
         }
 
         private static bool TryReadDownload(string line, out long done, out long total)

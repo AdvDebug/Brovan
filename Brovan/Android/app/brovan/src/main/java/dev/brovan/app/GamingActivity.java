@@ -60,6 +60,8 @@ import java.util.concurrent.Executors;
 public class GamingActivity extends AppCompatActivity implements InputManager.InputDeviceListener {
 
     private static final int CARD_DP = 160;
+    private static final int HERO_NAME_SP = 32;
+    private static final int HERO_LONG_NAME_SP = 23;
     private static final int TAB_ALL = 0;
     private static final int TAB_EPIC = 1;
     private static final int TAB_STEAM = 2;
@@ -294,6 +296,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         showHints();
         focusPlaced = false;
         ClientSession.resume(this);
+        ClientSession.watchRuns(updatesChanged);
         render();
         StoreDownloads.addListener(downloadsChanged);
         StoreDownloads.resumePending(this);
@@ -320,6 +323,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             inputs.unregisterInputDeviceListener(this);
         }
         StoreDownloads.removeListener(downloadsChanged);
+        ClientSession.unwatchRuns(updatesChanged);
     }
 
     @Override
@@ -817,7 +821,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
                     urls.put(program.id(), url);
                 }
                 StoreGameAdapter.Game game = page.adapter.gameOf(program.storeApp());
-                if (program.mayNeedSteam() && game != null) {
+                if (StoreAccounts.STEAM.equals(page.store) && game != null) {
                     GameArtwork.fetch(this, program, game.hero, game.logo, url);
                 }
             }
@@ -904,15 +908,15 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         return label;
     }
 
-    private void styleHeroButtons(TopHolder holder) {
-        float density = getResources().getDisplayMetrics().density;
-        MaterialButton options = (MaterialButton) holder.options;
+    static void styleOutlined(Palette palette, MaterialButton... buttons) {
         int text = palette.get(Palette.Role.TEXT_PRIMARY);
-        options.setStrokeWidth(Math.round(density));
-        options.setStrokeColor(ColorStateList.valueOf(ColorUtils.setAlphaComponent(text, 0x66)));
-        options.setBackgroundTintList(ColorStateList.valueOf(
-                ColorUtils.setAlphaComponent(palette.get(Palette.Role.BACKGROUND), 0x99)));
-        options.setTextColor(text);
+        for (MaterialButton button : buttons) {
+            button.setStrokeWidth(Math.round(button.getResources().getDisplayMetrics().density));
+            button.setStrokeColor(ColorStateList.valueOf(ColorUtils.setAlphaComponent(text, 0x66)));
+            button.setBackgroundTintList(ColorStateList.valueOf(
+                    ColorUtils.setAlphaComponent(palette.get(Palette.Role.BACKGROUND), 0x99)));
+            button.setTextColor(text);
+        }
     }
 
     private void sizeRecent(TopHolder holder) {
@@ -936,6 +940,10 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
     private void bindHero(TopHolder holder, Program program) {
         holder.shown = program;
         holder.name.setText(program.name());
+        holder.name.setTextSize(HERO_NAME_SP);
+        if (holder.name.getPaint().measureText(program.name()) > holder.name.getMaxWidth()) {
+            holder.name.setTextSize(HERO_LONG_NAME_SP);
+        }
         CharSequence when = program.lastStarted() > 0
                 ? getString(R.string.gaming_played, DateUtils.getRelativeTimeSpanString(program.lastStarted(),
                         System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS))
@@ -963,6 +971,10 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
                     start, detail.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         holder.detail.setText(detail);
+        holder.syncFrame.setVisibility(View.GONE);
+        if (!failed && !program.cloud().isEmpty()) {
+            showCloud(holder, program, when);
+        }
         holder.play.setOnClickListener(button -> launch(program));
         holder.options.setOnClickListener(button -> openOptions(program));
 
@@ -976,6 +988,30 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
                 }
             });
         }
+    }
+
+    private void showCloud(TopHolder holder, Program program, CharSequence when) {
+        boolean saving = ClientSession.CLOUD_SAVING.equals(program.cloud());
+        boolean failed = ClientSession.CLOUD_FAILED.equals(program.cloud());
+        int text = palette.get(Palette.Role.TEXT_PRIMARY);
+        SpannableStringBuilder detail = new SpannableStringBuilder();
+        if (!saving) {
+            detail.append(failed ? getString(R.string.cloud_kept_here) : when);
+            if (failed) {
+                detail.setSpan(new ForegroundColorSpan(text), 0, detail.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            detail.append(" \u00B7 ");
+        }
+        int start = detail.length();
+        detail.append(getString(saving ? R.string.cloud_saving : failed ? R.string.cloud_failed : R.string.cloud_saved));
+        detail.setSpan(new ForegroundColorSpan(failed ? palette.get(Palette.Role.WARNING) : text), start, detail.length(),
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        Drawable cloud = getDrawable(saving ? R.drawable.ic_cloud_saving : failed ? R.drawable.ic_cloud_failed : R.drawable.ic_cloud_saved).mutate();
+        cloud.setTint(palette.get(saving ? Palette.Role.TEXT_SECONDARY : failed ? Palette.Role.WARNING : Palette.Role.ACCENT));
+        holder.detail.setText(detail);
+        holder.detail.setCompoundDrawablesRelativeWithIntrinsicBounds(cloud, null, null, null);
+        holder.syncFrame.setVisibility(failed ? View.VISIBLE : View.GONE);
+        holder.sync.setOnClickListener(button -> ClientSession.sync(this, program));
     }
 
     private void showHeroArt(TopHolder holder, Program program, Bitmap cover) {
@@ -1234,7 +1270,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             View view = LayoutInflater.from(parent.getContext()).inflate(R.layout.view_gaming_top, parent, false);
             Theming.apply(view, Palette.defaults(), palette);
             TopHolder holder = new TopHolder(view, GamingActivity.this);
-            styleHeroButtons(holder);
+            styleOutlined(palette, (MaterialButton) holder.options, (MaterialButton) holder.sync);
             return holder;
         }
 
@@ -1266,6 +1302,8 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         final TextView detail;
         final View play;
         final View options;
+        final View sync;
+        final View syncFrame;
         final View recentLabel;
         final RecyclerView recent;
         final TextView section;
@@ -1283,6 +1321,8 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             detail = view.findViewById(R.id.hero_detail);
             play = view.findViewById(R.id.hero_play);
             options = view.findViewById(R.id.hero_options);
+            sync = view.findViewById(R.id.hero_sync);
+            syncFrame = view.findViewById(R.id.hero_sync_frame);
             recentLabel = view.findViewById(R.id.recent_label);
             recent = view.findViewById(R.id.recent);
             section = view.findViewById(R.id.section_label);

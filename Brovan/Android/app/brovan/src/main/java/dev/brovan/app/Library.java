@@ -82,6 +82,7 @@ final class Library {
     static final String KEY_STORE_STATE = "store_state";
     private static final String RUN_CLIENT_SESSION = "client_session";
     private static final String RUN_CLIENT_START = "client_start_ms";
+    static final String RUN_CLOUD = "cloud";
     static final String STATE_SWITCHING = "switching";
     static final String STATE_REPAIRING = "repairing";
     static final String STATE_NEEDS_REPAIR = "needs-repair";
@@ -1268,6 +1269,21 @@ final class Library {
             }
             run.setProperty(KEY_SESSIONS, String.join(",", sessions));
             write(runRecord(id), run);
+            return null;
+        });
+    }
+
+    String runToken(String id) throws IOException {
+        return locked(() -> readRun(id).getProperty("token", ""));
+    }
+
+    void recordCloud(String id, String token, String state) throws IOException {
+        locked(() -> {
+            Properties run = readRun(id);
+            if (token.equals(run.getProperty("token"))) {
+                run.setProperty(RUN_CLOUD, state);
+                write(runRecord(id), run);
+            }
             return null;
         });
     }

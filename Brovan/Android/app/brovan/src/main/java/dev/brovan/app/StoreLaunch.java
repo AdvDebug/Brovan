@@ -144,7 +144,7 @@ final class StoreLaunch {
 
     private static boolean startThroughClient(Activity activity, Program program, Intent player, Consumer<Intent> ready,
                                               Consumer<String> failed) {
-        if (program.updateAvailable()) {
+        if (program.updateAvailable() && !ClientSession.clientOwns(activity, program)) {
             failed.accept(activity.getString(R.string.start_update_first));
         } else if (!fullNetwork(player)) {
             failed.accept(activity.getString(R.string.start_no_network));
