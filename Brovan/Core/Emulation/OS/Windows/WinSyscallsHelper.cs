@@ -835,6 +835,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong SyscallRip)
         {
             StartWaitSet(Thread, State, Kind);
+            Thread.WaitArrival = Thread.Owner.NextWaitArrival();
             Thread.WaitActive = true;
             Thread.WaitAll = WaitAll;
             Thread.WaitDeadline = Deadline;

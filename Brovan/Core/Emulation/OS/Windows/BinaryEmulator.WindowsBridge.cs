@@ -778,7 +778,6 @@ namespace Brovan.Core.Emulation
                     Candidates.Add(Thread);
             }
 
-            int ScanCandidates = Candidates.Count;
             for (int i = 0; i < Target.FiledWaiterCount; i++)
             {
                 EmulatedThread Thread = Target.FiledWaiters[i].Thread;
@@ -786,8 +785,8 @@ namespace Brovan.Core.Emulation
                     Candidates.Add(Thread);
             }
 
-            if (Candidates.Count > ScanCandidates)
-                SortByOrderKeyDistinct(Candidates);
+            if (Candidates.Count > 1)
+                SortByArrivalDistinct(Candidates);
 
             for (int i = 0; i < Candidates.Count; i++)
             {

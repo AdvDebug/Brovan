@@ -365,6 +365,10 @@ namespace Brovan.Core.Emulation
         internal void NoteScanPost() => PostedInWakeScan |= WakeScanIterating;
         private int IndexedThreadOrderCount;
         private long NextThreadOrderKey;
+        private long LastWaitArrival;
+
+        // Under SchedulerLock.
+        internal long NextWaitArrival() => ++LastWaitArrival;
         private bool ThreadOrderHasDead;
         private const int MaxWakeScanRounds = 8;
         private static readonly Comparer<EmulatedThread> _orderKeyComparer = Comparer<EmulatedThread>.Create((A, B) => A.OrderKey.CompareTo(B.OrderKey));
@@ -3917,9 +3921,10 @@ namespace Brovan.Core.Emulation
             List.Insert(Index < 0 ? ~Index : Index, Thread);
         }
 
-        private static void SortByOrderKeyDistinct(List<EmulatedThread> List)
+        // NT: the first thread that waited for an object is the first that gets it.
+        private static void SortByArrivalDistinct(List<EmulatedThread> List)
         {
-            List.Sort(_orderKeyComparer);
+            List.Sort(static (A, B) => A.WaitArrival.CompareTo(B.WaitArrival));
 
             int Kept = 0;
             for (int i = 0; i < List.Count; i++)

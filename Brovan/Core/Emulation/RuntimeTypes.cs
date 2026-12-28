@@ -178,6 +178,8 @@ namespace Brovan.Core.Emulation
 
         // Follows the order of BinaryEmulator.ThreadOrder.
         internal long OrderKey;
+
+        internal long WaitArrival;
         internal bool InWakeScanList;
 
         public int EffectivePriority
