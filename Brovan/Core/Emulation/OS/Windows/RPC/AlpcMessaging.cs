@@ -2567,7 +2567,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             AlpcMessage Reply = Connection.PendingConnectReply;
             Connection.PendingConnectReply = null;
-            Enqueue(Instance, Connection.ClientPort, Reply);
+            if (Reply.Type == LpcCanceled)
+                RefuseAsyncConnect(Instance, Connection);
+            else
+                Enqueue(Instance, Connection.ClientPort, Reply);
         }
 
         private static void FlushConnectReply(BinaryEmulator Instance, AlpcConnection Connection)
