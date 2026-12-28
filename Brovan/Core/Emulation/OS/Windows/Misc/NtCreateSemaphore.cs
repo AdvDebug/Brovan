@@ -16,7 +16,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             int InitialCount = (int)Instance.WinHelper.GetArg(3);
             int MaximumCount = (int)Instance.WinHelper.GetArg(4);
 
-            return HandleCreateSemaphore(Instance, SemaphoreHandlePtr, DesiredAccess, ObjectAttributesPtr, InitialCount, MaximumCount);
+            NTSTATUS Status = HandleCreateSemaphore(Instance, SemaphoreHandlePtr, DesiredAccess, ObjectAttributesPtr, InitialCount, MaximumCount);
+            if (Status == NTSTATUS.STATUS_SUCCESS)
+                Instance.WinHelper.KernelObjects?.NoteCreateSemaphore(ObjectAttributesPtr, (uint)DesiredAccess);
+            return Status;
         }
 
         private static NTSTATUS HandleCreateSemaphore(BinaryEmulator Instance, ulong SemaphoreHandlePtr, ulong DesiredAccess, ulong ObjectAttributesPtr, int InitialCount, int MaximumCount)

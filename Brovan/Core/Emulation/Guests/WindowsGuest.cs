@@ -537,7 +537,7 @@ namespace Brovan.Core.Emulation.Guests
 
         public int ReportedProcessors => (int)(WinHelper?.ProcessorCount ?? 1);
 
-        public string DescribeGuestKernel() => WinHelper?.KernelObjects is KernelObjects Objects ? $"objects {Objects.Cells.Describe()}" : null;
+        public string DescribeGuestKernel() => WinHelper?.KernelObjects is KernelObjects Objects ? $"objects {Objects.Describe()}" : null;
 
         public void OnParkedThreadTaken(BinaryEmulator Instance, EmulatedThread Thread, GuestWaitClient Client, ulong Argument)
         {

@@ -663,7 +663,9 @@ namespace Brovan.Core.Emulation
 
         public ulong UserEnd { get; }
 
-        public int IoStatusBlockSize => _gate ? 2 * sizeof(uint) : 2 * sizeof(ulong);
+        public int PointerSize => _gate ? sizeof(uint) : sizeof(ulong);
+
+        public int IoStatusBlockSize => 2 * PointerSize;
 
         public void CheckStackArguments(int count, AssemblerRegister64 scratch)
         {
@@ -744,6 +746,15 @@ namespace Brovan.Core.Emulation
                 Asm.mov(__qword_ptr[block + sizeof(ulong)], value);
             else
                 Asm.mov(__qword_ptr[block + sizeof(ulong)], 0);
+        }
+
+        public void WritePointer(AssemblerRegister64 target, AssemblerRegister64 value)
+        {
+            RequireUserAccess();
+            if (_gate)
+                Asm.mov(__dword_ptr[target], new AssemblerRegister32(value.Value.GetFullRegister32()));
+            else
+                Asm.mov(__qword_ptr[target], value);
         }
 
         // Leaves start + length in end.

@@ -3155,7 +3155,12 @@ namespace Brovan.Core.Emulation.OS.Windows
     public sealed class WinSemaphore : WaitableHandleObject
     {
         public string Name;
-        public int MaximumCount { get => Maximum; init => Maximum = value; }
+        public int MaximumCount
+        {
+            get => ReadState().Maximum;
+            init => Maximum = value;
+        }
+
         internal int ReservedCount;
 
         private int Maximum;
@@ -3165,6 +3170,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             get => KernelCell is { Lent: true } Cell ? Cell.Owner.CountOf(Cell) : Count;
             init => SetCount(value);
+        }
+
+        // Without the lock the cell can go to another object between two reads.
+        internal (int Count, int Maximum) ReadState()
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            return (CurrentCount, KernelCell is { Lent: true } Cell ? Cell.Owner.LimitOf(Cell) : Maximum);
         }
 
         internal override bool TryGetLendableState(out KernelWaitState State)
@@ -3177,6 +3189,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             // The field kept the count of the lending, and only a higher one signals.
             Count = 0;
+            Maximum = State.Limit;
             SetCount(State.Count);
         }
 
@@ -3196,7 +3209,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return Cell.Owner.TryAdd(Cell, ReleaseCount, AllOrNothing: true, out PreviousCount);
 
             PreviousCount = Count;
-            if (Count + ReservedCount > MaximumCount - ReleaseCount)
+            if (Count + ReservedCount > Maximum - ReleaseCount)
                 return false;
 
             SetCount(Count + ReleaseCount);
@@ -3209,7 +3222,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (KernelCell is { Lent: true } Cell)
                 Cell.Owner.TryAdd(Cell, ReleaseCount, AllOrNothing: false, out _);
             else
-                SetCount((int)Math.Min((long)Count + ReleaseCount, MaximumCount - ReservedCount));
+                SetCount((int)Math.Min((long)Count + ReleaseCount, Maximum - ReservedCount));
         }
 
         internal void Overwrite(int NewCount, int NewMaximum)

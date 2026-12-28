@@ -131,6 +131,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         private ulong HandleExtent = 0x400;
         private readonly Dictionary<ulong, HandleEntry> HandleTable = new();
         private int HeldCount;
+
+        // The values that ring 0 gives out and takes back. The slot of a value says whether the guest has it. HandleTable gets
+        // the entry when the host looks at such a handle.
+        private readonly Dictionary<ulong, WaitableHandleObject> Stocked = new();
         private readonly Dictionary<string, List<ulong>> ObjectIdToHandles = new();
         private readonly BinaryEmulator Emulator;
         private readonly RankedLock TableLock;
@@ -156,7 +160,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public WinHandle AddHandleAt(ulong Handle, IHandleObject obj, AccessMask Permissions, ObjectHandleFlags Flags)
         {
             using RankedLock.Scope TableScope = TableLock.EnterScope();
-            if (Handle == 0 || (Handle & 3) != 0 || Handle > uint.MaxValue || HandleTable.ContainsKey(Handle) || IsReservedHandleValue(Handle))
+            if (Handle == 0 || (Handle & 3) != 0 || Handle > uint.MaxValue || HandleTable.ContainsKey(Handle) || Stocked.ContainsKey(Handle)
+                || IsReservedHandleValue(Handle))
                 return null;
 
             return Insert(Handle, obj, Permissions, Flags);
@@ -177,8 +182,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             };
 
             HandleTable[handle] = new HandleEntry { Object = obj, Permissions = Permissions, Flags = Flags };
-            if (handle >= HandleExtent)
-                HandleExtent = (handle | 0x3FF) + 1;
+            RaiseExtent(handle);
 
             HandleIndex.Add(ObjectIdToHandles, obj.ObjectId, handle);
 
@@ -195,9 +199,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             Volatile.Write(ref Waitable.WakeSignal, Emulator.WakeSignal);
         }
 
+        private void RaiseExtent(ulong Handle)
+        {
+            if (Handle >= HandleExtent)
+                HandleExtent = (Handle | 0x3FF) + 1;
+        }
+
+        // A value whose slot belongs to the stock could never be served in ring 0.
         private ulong AllocateHandleValue()
         {
-            while (HandleTable.ContainsKey(NextHandle) || IsReservedHandleValue(NextHandle))
+            while (HandleTable.ContainsKey(NextHandle) || IsReservedHandleValue(NextHandle) || KernelSlots?.BelongsToStock(NextHandle) == true)
                 NextHandle += 4;
 
             ulong Handle = NextHandle;
@@ -227,8 +238,62 @@ namespace Brovan.Core.Emulation.OS.Windows
             // user mode stores flags there, ntdll's loader lock and RPC among others. Handle values are allocated four apart, so masking
             // cannot alias two live handles.
             Key = Handle & ~3UL;
-            return Key != Handle && HandleTable.TryGetValue(Key, out Entry);
+            return ((Key != Handle && HandleTable.ContainsKey(Key)) || Adopt(Key)) && HandleTable.TryGetValue(Key, out Entry);
         }
+
+        // False when the guest does not have it now.
+        private bool Adopt(ulong Handle)
+        {
+            if (Stocked.Count == 0 || !Stocked.TryGetValue(Handle, out WaitableHandleObject? Object) || !KernelSlots!.TryKeep(Handle))
+                return false;
+
+            Stocked.Remove(Handle);
+            Adoptions++;
+            KernelWaitCell Cell = Object.KernelCell!;
+            Insert(Handle, Object, Cell.Owner.StockAccessOf(Cell), ObjectHandleFlags.None);
+            return true;
+        }
+
+        internal void TryAdopt(ulong Handle)
+        {
+            using RankedLock.Scope TableScope = TableLock.EnterScope();
+            Adopt(Handle);
+        }
+
+        internal void AdoptAll(List<WaitableHandleObject> Adopted)
+        {
+            using RankedLock.Scope TableScope = TableLock.EnterScope();
+            AdoptAllLocked(Adopted);
+        }
+
+        // Whatever looks at the whole table starts with it.
+        private void AdoptAllLocked(List<WaitableHandleObject>? Adopted = null)
+        {
+            foreach ((ulong Handle, WaitableHandleObject Object) in Stocked)
+            {
+                if (Adopt(Handle))
+                    Adopted?.Add(Object);
+            }
+        }
+
+        internal ulong AddToStock(WaitableHandleObject Object)
+        {
+            const int Tries = 64;
+
+            using RankedLock.Scope TableScope = TableLock.EnterScope();
+            ulong Handle = AllocateHandleValue();
+            for (int i = 0; i < Tries && !KernelSlots!.IsEmpty(Handle); i++)
+                Handle = AllocateHandleValue();
+
+            KernelSlots!.Reserve(Handle);
+            Stocked.Add(Handle, Object);
+            RaiseExtent(Handle);
+            return Handle;
+        }
+
+        internal long Adoptions { get; private set; }
+
+        internal long RefusedPublishes { get; private set; }
 
         public ObjectHandleFlags GetHandleFlags(ulong Handle)
         {
@@ -376,6 +441,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal void DropKernelSlots()
         {
             using RankedLock.Scope TableScope = TableLock.EnterScope();
+            Stocked.Clear();
             KernelSlots = null;
         }
 
@@ -386,6 +452,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             Added = false;
             if (KernelSlots == null || !TryGetEntry(Handle, out ulong Key, out HandleEntry Entry) || !ReferenceEquals(Entry.Object, Object))
                 return false;
+
+            if (KernelSlots.BelongsToStock(Key))
+            {
+                RefusedPublishes++;
+                return false;
+            }
 
             Added = KernelSlots.Set(Key, Cell, Rights);
             return true;
@@ -504,6 +576,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public List<KeyValuePair<ulong, IHandleObject>> SnapshotHandles()
         {
             using RankedLock.Scope TableScope = TableLock.EnterScope();
+            AdoptAllLocked();
             var Result = new List<KeyValuePair<ulong, IHandleObject>>(HandleTable.Count);
             foreach (var kv in HandleTable) Result.Add(new KeyValuePair<ulong, IHandleObject>(kv.Key, kv.Value.Object));
             return Result;
@@ -525,6 +598,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             get
             {
                 using RankedLock.Scope TableScope = TableLock.EnterScope();
+                AdoptAllLocked();
                 return HandleTable.Count - HeldCount;
             }
         }
@@ -534,6 +608,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public int CopyLowestValues(Span<uint> Lowest)
         {
             using RankedLock.Scope TableScope = TableLock.EnterScope();
+            AdoptAllLocked();
             int Kept = 0;
             foreach (KeyValuePair<ulong, HandleEntry> Pair in HandleTable)
             {

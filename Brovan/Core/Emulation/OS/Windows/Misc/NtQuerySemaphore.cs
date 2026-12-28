@@ -54,7 +54,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Semaphore.Shared is SharedEventKey Shared)
                 return SharedObjectClient.QuerySemaphore(Instance, Shared, (Count, Maximum) => Write(Instance, SemaphoreInformation, Count, Maximum));
 
-            return Write(Instance, SemaphoreInformation, Semaphore.CurrentCount, Semaphore.MaximumCount);
+            (int CurrentCount, int MaximumCount) = Semaphore.ReadState();
+            return Write(Instance, SemaphoreInformation, CurrentCount, MaximumCount);
         }
 
         private static NTSTATUS Write(BinaryEmulator Instance, ulong SemaphoreInformation, int Count, int Maximum)
