@@ -757,9 +757,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static NTSTATUS Wait(BinaryEmulator Instance, EmulatedThread Thread, WindowsThreadState State, bool WaitAll, bool Alertable, long? Timeout,
             int LocalCount = 0, uint? WakeMask = null)
         {
-            long Now = Environment.TickCount64;
-            long HostDeadline = Timeout is long Value ? Now + Instance.WinHelper.TimeoutToMilliseconds(Value) : long.MaxValue;
-            bool Polling = HostDeadline <= Now;
+            // The current tick began before now, so the wait counts from the next one.
+            long Left = Timeout is long Value ? Instance.WinHelper.TimeoutToMilliseconds(Value) : long.MaxValue;
+            bool Polling = Left == 0;
+            long HostDeadline = Left == long.MaxValue ? Left : HostWorkDelay.FineClock + (Polling ? 0 : Left + 1);
 
             // A poll does not park on a wait that an APC can cancel, so it looks once here.
             if (Polling && Instance.WinHelper.TryEndWaitWithUserApc(Thread, Alertable))

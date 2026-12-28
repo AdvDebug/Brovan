@@ -378,7 +378,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 SharedObjectHome.EncodeMember(Body.Slice(RecordsEnd), Recipient.Member);
 
             // The deadline is on the host clock, which the home reads too.
-            long Deadline = Environment.TickCount64 + (Recipient.IsLaunch ? GuestProcessLauncher.LongestStartupMilliseconds : PushMilliseconds);
+            long Deadline = HostWorkDelay.FineClock + (Recipient.IsLaunch ? GuestProcessLauncher.LongestStartupMilliseconds : PushMilliseconds);
             _exported = true;
             RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectExport, SpawnToken, (ulong)Deadline, Input, Shared.Count * SharedObjectHome.TicketBytes,
                 (Instance, _, Status, Result, Answer) =>

@@ -157,7 +157,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        private static readonly Func<long> Clock = static () => Environment.TickCount64;
+        private static readonly Func<long> Clock = static () => HostWorkDelay.FineClock;
 
         private static readonly SharedEndReader EndReader = ReadEnds;
 
@@ -838,7 +838,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool ExpireDue => ExpireDelayMs == HostWorkDelay.Due;
 
-        private static int ExpireDelayMs => HostWorkDelay.Until(Volatile.Read(ref _nextExpiry), Environment.TickCount64);
+        private static int ExpireDelayMs => HostWorkDelay.Until(Volatile.Read(ref _nextExpiry), HostWorkDelay.FineClock);
 
         // A member's mailbox ended, so its holds, waits and results go.
         internal static void Sweep(in MemberIncarnation Member) => Volatile.Read(ref _table)?.Sweep(Member);
