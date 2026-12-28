@@ -225,7 +225,7 @@ final class StoreDownloadRunner {
         if (claimToken == null) {
             return;
         }
-        JSONObject folder = StoreUpdates.folderState(context, root);
+        JSONObject folder = StoreUpdates.folderState(context, entry.store, root);
         String shown = folder == null || folder.optBoolean("busy") ? "unknown" : folder.optString("state");
         if ("published".equals(shown) && entry.operation().equals(folder.optString("operation"))) {
             finish(entry, root, Library.StoreBuild.from(folder));
@@ -259,7 +259,7 @@ final class StoreDownloadRunner {
         int pollsSinceStop = -1;
         int statusFailures = 0;
         while (true) {
-            JSONObject status = StoreAccounts.callWithoutAccount("installStatus", null);
+            JSONObject status = StoreAccounts.callWithoutAccount(null, "installStatus", null);
             if (!status.optBoolean("ok")) {
                 if (++statusFailures >= STATUS_FAILURES) {
                     StoreDownloads.stopInstall(entry);
@@ -380,7 +380,7 @@ final class StoreDownloadRunner {
             if (Library.filesChanging(directory)) {
                 return false;
             }
-            JSONObject folder = StoreUpdates.folderState(context, directory);
+            JSONObject folder = StoreUpdates.folderState(context, entry.store, directory);
             if (folder == null || folder.optBoolean("busy")) {
                 return false;
             }
@@ -422,7 +422,7 @@ final class StoreDownloadRunner {
                 JSONObject request = new JSONObject();
                 request.put("root", installed.directory().getAbsolutePath());
                 request.put("operation", entry.operation());
-                JSONObject reply = StoreAccounts.callWithoutAccount("installCancel", request);
+                JSONObject reply = StoreAccounts.callWithoutAccount(entry.store, "installCancel", request);
                 if (!reply.optBoolean("ok")) {
                     Log.w(TAG, "update not canceled: " + reply.optString("message"));
                     return false;
@@ -450,7 +450,7 @@ final class StoreDownloadRunner {
     private boolean waitUntilIdle() {
         int unknown = 0;
         while (!host.stopping()) {
-            JSONObject status = StoreAccounts.callWithoutAccount("installStatus", null);
+            JSONObject status = StoreAccounts.callWithoutAccount(null, "installStatus", null);
             if (status.optBoolean("ok")) {
                 if (!"running".equals(status.optString("state"))) {
                     return true;

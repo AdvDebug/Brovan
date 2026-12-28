@@ -27,26 +27,6 @@ final class EpicSignIn {
     private EpicSignIn() {
     }
 
-    static String summary(AppCompatActivity activity, StoreAccounts accounts) {
-        String name = accounts.accountName(StoreAccounts.EPIC);
-        return name == null ? activity.getString(R.string.account_signed_out)
-                : activity.getString(R.string.account_signed_in, name.isEmpty() ? "?" : name);
-    }
-
-    static void accountRow(AppCompatActivity activity, StoreAccounts accounts, Runnable changed) {
-        if (!accounts.signedIn(StoreAccounts.EPIC)) {
-            show(activity, accounts, changed);
-            return;
-        }
-        Theming.dialog(activity)
-                .setTitle(R.string.account_sign_out_title)
-                .setMessage(R.string.account_sign_out_body)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.account_sign_out, (dialog, which) ->
-                        accounts.signOut(StoreAccounts.EPIC, changed))
-                .show();
-    }
-
     static void show(AppCompatActivity activity, StoreAccounts accounts, Runnable signedIn) {
         View content = LayoutInflater.from(activity).inflate(R.layout.dialog_epic_sign_in, null, false);
         Theming.apply(content, Palette.defaults(), new Settings(activity).palette());
@@ -66,11 +46,11 @@ final class EpicSignIn {
             submit.setOnClickListener(button -> {
                 String found = extract(code.getText().toString());
                 if (found == null) {
-                    showStatus(status, activity.getString(R.string.epic_not_code));
+                    Theming.showStatus(status, activity.getString(R.string.epic_not_code), false);
                     return;
                 }
                 submit.setEnabled(false);
-                showStatus(status, activity.getString(R.string.epic_signing_in));
+                Theming.showStatus(status, activity.getString(R.string.epic_signing_in), true);
                 JSONObject request = new JSONObject();
                 try {
                     request.put("code", found);
@@ -85,7 +65,7 @@ final class EpicSignIn {
                         signedIn.run();
                         return;
                     }
-                    showStatus(status, message(activity, reply));
+                    Theming.showStatus(status, message(activity, reply), false);
                 });
             });
         });
@@ -110,13 +90,13 @@ final class EpicSignIn {
         accounts.call(StoreAccounts.EPIC, "signInUrl", null, reply -> {
             String url = reply.optString("url", "");
             if (url.isEmpty()) {
-                showStatus(status, message(activity, reply));
+                Theming.showStatus(status, message(activity, reply), false);
                 return;
             }
             try {
                 activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
             } catch (ActivityNotFoundException missing) {
-                showStatus(status, activity.getString(R.string.no_browser));
+                Theming.showStatus(status, activity.getString(R.string.no_browser), false);
             }
         });
     }
@@ -129,10 +109,5 @@ final class EpicSignIn {
         }
         Matcher bare = BARE.matcher(text);
         return bare.matches() ? bare.group(1).toLowerCase(Locale.ROOT) : null;
-    }
-
-    private static void showStatus(TextView status, String text) {
-        status.setText(text);
-        status.setVisibility(View.VISIBLE);
     }
 }

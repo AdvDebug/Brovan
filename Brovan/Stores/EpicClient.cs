@@ -17,7 +17,7 @@ using static Brovan.Stores.StoreJson;
 
 namespace Brovan.Stores
 {
-    internal sealed class EpicClient : IStoreClient
+    internal sealed class EpicClient : IStoreClient, ILaunchCredentials
     {
         // The Epic Games Launcher's public client registration.
         private const string ClientId = "34a02cf8f4414e29b15921876da36f9a";
@@ -43,7 +43,7 @@ namespace Brovan.Stores
         private static readonly HttpClient Http = CreateHttp();
         private readonly object _pace = new();
         private DateTime _nextRequest;
-        // Used only under StoreCommands.Gate.
+        // Used only under Epic's StoreCommands lock.
         private readonly Dictionary<string, (int Failures, DateTimeOffset RetryAt)> _heldBack = new(StringComparer.Ordinal);
 
         public string Id => "epic";
@@ -133,6 +133,8 @@ namespace Brovan.Stores
 
         public void SignOut(StoreSession session)
         {
+            if (string.IsNullOrEmpty(session.AccessToken))
+                return;
             try
             {
                 using HttpRequestMessage request = Authed(HttpMethod.Delete,
@@ -144,6 +146,8 @@ namespace Brovan.Stores
                 Utils.LogError("[stores] Epic sign-out failed: " + failure.Kind);
             }
         }
+
+        public void Release(string accountId) => _heldBack.Clear();
 
         public StoreLibrary CachedLibrary(string accountId, string cacheDirectory) =>
             LibraryCache.Load(Path.Combine(cacheDirectory, CacheFile), accountId).State(null);
@@ -293,6 +297,8 @@ namespace Brovan.Stores
 
         private (string Build, string Hash, List<EpicMirror> Mirrors) AssetReply(StoreSession session, StoreGame game)
         {
+            if (string.IsNullOrEmpty(game.Namespace) || string.IsNullOrEmpty(game.CatalogItemId))
+                throw new StoreException(StoreFailure.Failed, "The game in the request is incomplete.");
             string url = $"{LauncherHost}/launcher/api/public/assets/v2/platform/Windows/namespace/{Uri.EscapeDataString(game.Namespace)}" +
                 $"/catalogItem/{Uri.EscapeDataString(game.CatalogItemId)}/app/{Uri.EscapeDataString(game.AppName)}/label/Live";
             using HttpRequestMessage request = Authed(HttpMethod.Get, url, session);
@@ -682,42 +688,35 @@ namespace Brovan.Stores
 
             public void Save(string path)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(path));
-                string temporary = path + ".tmp";
-                using (FileStream file = new(temporary, FileMode.Create, FileAccess.Write))
+                StoreJson.WriteAtomic(path, long.MaxValue, writer =>
                 {
-                    using (Utf8JsonWriter writer = new(file))
+                    writer.WriteStartObject();
+                    writer.WriteNumber("version", CacheVersion);
+                    writer.WriteString("account", Account);
+                    writer.WriteNumber("fetched", Fetched.ToUnixTimeMilliseconds());
+                    writer.WriteStartArray("owned");
+                    foreach (OwnedItem item in Owned)
                     {
                         writer.WriteStartObject();
-                        writer.WriteNumber("version", CacheVersion);
-                        writer.WriteString("account", Account);
-                        writer.WriteNumber("fetched", Fetched.ToUnixTimeMilliseconds());
-                        writer.WriteStartArray("owned");
-                        foreach (OwnedItem item in Owned)
-                        {
-                            writer.WriteStartObject();
-                            writer.WriteString("ns", item.Namespace);
-                            writer.WriteString("item", item.CatalogItemId);
-                            writer.WriteString("app", item.AppName);
-                            writer.WriteNumber("acquired", item.Acquired);
-                            writer.WriteEndObject();
-                        }
-                        writer.WriteEndArray();
-                        writer.WriteStartObject("catalog");
-                        foreach (KeyValuePair<string, CatalogEntry> entry in Catalog)
-                        {
-                            writer.WriteStartObject(entry.Key);
-                            writer.WriteString("title", entry.Value.Title);
-                            writer.WriteString("cover", entry.Value.Cover);
-                            writer.WriteBoolean("game", entry.Value.Game);
-                            writer.WriteEndObject();
-                        }
-                        writer.WriteEndObject();
+                        writer.WriteString("ns", item.Namespace);
+                        writer.WriteString("item", item.CatalogItemId);
+                        writer.WriteString("app", item.AppName);
+                        writer.WriteNumber("acquired", item.Acquired);
                         writer.WriteEndObject();
                     }
-                    file.Flush(true);
-                }
-                File.Move(temporary, path, true);
+                    writer.WriteEndArray();
+                    writer.WriteStartObject("catalog");
+                    foreach (KeyValuePair<string, CatalogEntry> entry in Catalog)
+                    {
+                        writer.WriteStartObject(entry.Key);
+                        writer.WriteString("title", entry.Value.Title);
+                        writer.WriteString("cover", entry.Value.Cover);
+                        writer.WriteBoolean("game", entry.Value.Game);
+                        writer.WriteEndObject();
+                    }
+                    writer.WriteEndObject();
+                    writer.WriteEndObject();
+                });
             }
         }
     }

@@ -49,6 +49,11 @@
             android:drawablePadding="6dp"
             android:text="@string/gaming_tab_epic" />
 
+        <TextView
+            android:id="@+id/gaming_tab_steam"
+            style="@style/GamingTab"
+            android:text="@string/gaming_tab_steam" />
+
         <EditText
             android:id="@+id/gaming_search"
             android:layout_width="0dp"

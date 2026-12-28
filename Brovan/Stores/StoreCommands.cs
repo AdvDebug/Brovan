@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -15,10 +17,13 @@ namespace Brovan.Stores
         private static readonly Dictionary<string, IStoreClient> Clients = new()
         {
             ["epic"] = new EpicClient(),
+            ["steam"] = new SteamClient(),
         };
 
-        // Guards session refresh and library cache writes.
-        private static readonly object Gate = new();
+        // One per store: guards that store's session refresh and library cache writes.
+        private static readonly Dictionary<string, object> Gates = Clients.Keys.ToDictionary(store => store, _ => new object());
+
+        private static readonly object ProfileGate = new();
 
         public static string Execute(string requestJson)
         {
@@ -53,18 +58,32 @@ namespace Brovan.Stores
                     return Local(request, (client, root) => CancelInstall(client, root, Text(request, "operation")));
                 if (op == "updates")
                     return Local(request, (client, root) => CheckUpdate(client, root, request));
-                lock (Gate)
-                    return ExecuteLocked(op, request);
+                IStoreClient store;
+                try
+                {
+                    store = Client(request);
+                }
+                catch (StoreException failure)
+                {
+                    return Failure(failure.Kind, failure.Message);
+                }
+                lock (Gates[store.Id])
+                    return ExecuteLocked(store, op, request);
             }
         }
 
-        private static string ExecuteLocked(string op, JsonElement request)
+        private static string ExecuteLocked(IStoreClient client, string op, JsonElement request)
         {
-            if (Enum.TryParse(Text(request, "lowMemory"), true, out MemoryProfile profile) && Enum.IsDefined(profile)
-                && profile != MemoryBudget.Profile)
-                MemoryBudget.Profile = profile;
+            if (Enum.TryParse(Text(request, "lowMemory"), true, out MemoryProfile profile) && Enum.IsDefined(profile))
+            {
+                lock (ProfileGate)
+                {
+                    if (profile != MemoryBudget.Profile)
+                        MemoryBudget.Profile = profile;
+                }
+            }
             StoreAccounts.TakeRotated();
-            string reply = Dispatch(op, request);
+            string reply = Dispatch(client, op, request);
             StoreSession rotated = StoreAccounts.TakeRotated();
             return rotated == null ? reply : WithRecord(reply, rotated);
         }
@@ -89,22 +108,21 @@ namespace Brovan.Stores
             return directory;
         }
 
-        private static string Dispatch(string op, JsonElement request)
+        private static string Dispatch(IStoreClient client, string op, JsonElement request)
         {
             try
             {
-                IStoreClient client = Client(request);
-
                 return op switch
                 {
-                    "signInUrl" => Reply(writer => writer.WriteString("url", client.SignInUrl)),
-                    "signIn" => SignIn(client, request),
                     "library" => Library(client, request),
-                    "libraryResolve" => ResolveLibrary(client, request),
                     "signOut" => SignOut(client, request),
                     "prepare" => Prepare(client, request),
                     "install" => Install(client, request),
-                    "launch" => Launch(client, request),
+                    "launch" when client is ILaunchCredentials credentials => Launch(client, credentials, request),
+                    "signInUrl" when client is EpicClient epic => Reply(writer => writer.WriteString("url", epic.SignInUrl)),
+                    "signIn" when client is EpicClient epic => SignIn(epic, request),
+                    "libraryResolve" when client is EpicClient epic => ResolveLibrary(epic, request),
+                    _ when client is SteamClient steam && op.StartsWith("steam", StringComparison.Ordinal) => SteamSignIn(steam, op, request),
                     _ => Failure(StoreFailure.Failed, "Unknown store request."),
                 };
             }
@@ -114,20 +132,90 @@ namespace Brovan.Stores
             }
             catch (Exception failure) when (failure is JsonException or IOException or UnauthorizedAccessException
                                                or InvalidOperationException or KeyNotFoundException or FormatException
-                                               or AggregateException)
+                                               or AggregateException or InvalidDataException)
             {
                 return Failure(StoreFailure.Failed, failure.GetType().Name);
             }
         }
 
-        private static string SignIn(IStoreClient client, JsonElement request)
+        private static string SteamSignIn(SteamClient steam, string op, JsonElement request)
+        {
+            string attempt = Text(request, "attempt");
+            switch (op)
+            {
+                case "steamPasswordKey":
+                    SteamPasswordKey key = steam.PasswordKey(Text(request, "account"));
+                    return Reply(writer =>
+                    {
+                        writer.WriteString("attempt", key.Attempt);
+                        writer.WriteString("modulus", key.Modulus);
+                        writer.WriteString("exponent", key.Exponent);
+                        writer.WriteString("timestamp", key.Timestamp.ToString(CultureInfo.InvariantCulture));
+                    });
+                case "steamSignIn":
+                    if (!ulong.TryParse(Text(request, "timestamp"), NumberStyles.None, CultureInfo.InvariantCulture, out ulong timestamp))
+                        return Failure(StoreFailure.Failed, "Start the sign-in again.");
+                    return StepReply(steam.SignInWithPassword(attempt, Text(request, "account"), Text(request, "encrypted"), timestamp));
+                case "steamSignInQr":
+                    return StepReply(steam.SignInWithQr());
+                case "steamSignInCode":
+                    steam.SubmitCode(attempt, Text(request, "code"), Text(request, "kind") switch
+                    {
+                        "email" => SteamGuard.EmailCode,
+                        "app" => SteamGuard.AppCode,
+                        _ => SteamGuard.None,
+                    });
+                    return Reply();
+                case "steamSignInPoll":
+                    (SteamSignInStep step, StoreSession session) = steam.Poll(attempt);
+                    if (session == null)
+                        return StepReply(step);
+                    StoreAccounts.Adopt(steam, session);
+                    return Reply(writer => writer.WriteString("state", "done"));
+                case "steamSignInCancel":
+                    steam.CancelSignIn(attempt);
+                    return Reply();
+                default:
+                    return Failure(StoreFailure.Failed, "Unknown store request.");
+            }
+        }
+
+        private static string StepReply(SteamSignInStep step) => Reply(writer =>
+        {
+            writer.WriteString("attempt", step.Attempt);
+            writer.WriteString("state", "waiting");
+            writer.WriteNumber("interval", step.IntervalSeconds);
+            writer.WriteStartArray("guards");
+            foreach (SteamGuard guard in step.Guards)
+            {
+                writer.WriteStringValue(guard switch
+                {
+                    SteamGuard.EmailCode => "emailCode",
+                    SteamGuard.AppCode => "appCode",
+                    SteamGuard.AppApproval => "appApproval",
+                    SteamGuard.EmailLink => "emailLink",
+                    _ => "none",
+                });
+            }
+            writer.WriteEndArray();
+            if (step.Qr is { } qr)
+            {
+                writer.WriteNumber("qrSize", qr.Size);
+                writer.WriteString("qr", string.Create(qr.Dark.Length, qr.Dark, (span, dark) =>
+                {
+                    for (int i = 0; i < dark.Length; i++)
+                        span[i] = dark[i] ? '1' : '0';
+                }));
+            }
+        });
+
+        private static string SignIn(EpicClient client, JsonElement request)
         {
             string code = Text(request, "code") ?? "";
             if (code.Length != 32 || !IsHex(code))
                 return Failure(StoreFailure.BadCode, "That is not a sign-in code.");
 
-            StoreAccounts.SignIn(client, code);
-            StoreDownloads.ForgetPrepared();
+            StoreAccounts.Adopt(client, client.SignIn(code));
             return Reply();
         }
 
@@ -139,7 +227,7 @@ namespace Brovan.Stores
             return LibraryReply(WithSession(client, Text(request, "record"), session => client.Library(session, directory, force)));
         }
 
-        private static string ResolveLibrary(IStoreClient client, JsonElement request)
+        private static string ResolveLibrary(EpicClient client, JsonElement request)
         {
             string directory = CacheDirectory(request);
 
@@ -182,14 +270,14 @@ namespace Brovan.Stores
             writer.WriteEndArray();
         });
 
-        private static string Launch(IStoreClient client, JsonElement request)
+        private static string Launch(IStoreClient client, ILaunchCredentials credentials, JsonElement request)
         {
             if (!ReadLaunch(request, out string app, out string space, out string locale))
                 return Failure(StoreFailure.Failed, "No game.");
 
             bool refresh = request.TryGetProperty("refresh", out JsonElement asked) && asked.ValueKind == JsonValueKind.True;
             return LaunchReply(WithSession(client, Text(request, "record"),
-                session => client.LaunchArguments(session, app, space, locale), refresh));
+                session => credentials.LaunchArguments(session, app, space, locale), refresh));
         }
 
         private static string LaunchCached(JsonElement request)
@@ -197,11 +285,13 @@ namespace Brovan.Stores
             try
             {
                 IStoreClient client = Client(request);
+                if (client is not ILaunchCredentials credentials)
+                    return Failure(StoreFailure.Failed, "This store gives no sign-in to its games.");
                 if (!ReadLaunch(request, out string app, out string space, out string locale))
                     return Failure(StoreFailure.Failed, "No game.");
 
                 StoreSession session = StoreAccounts.Live(client, Text(request, "record"));
-                return session == null ? NeedsRefresh(false) : LaunchReply(client.LaunchArguments(session, app, space, locale));
+                return session == null ? NeedsRefresh(false) : LaunchReply(credentials.LaunchArguments(session, app, space, locale));
             }
             catch (StoreException failure) when (failure.Kind == StoreFailure.Unauthorized)
             {
@@ -243,30 +333,38 @@ namespace Brovan.Stores
         private static T WithSession<T>(IStoreClient client, string record, Func<StoreSession, T> call, bool refresh = false)
         {
             StoreSession session = StoreAccounts.Resume(client, record, refresh, out bool refreshed);
-            if (!refreshed)
+            try
             {
+                if (!refreshed)
+                {
+                    try
+                    {
+                        return call(session);
+                    }
+                    catch (StoreException failure) when (failure.Kind == StoreFailure.Unauthorized)
+                    {
+                        session = StoreAccounts.Resume(client, record, true, out _);
+                    }
+                }
                 try
                 {
                     return call(session);
                 }
                 catch (StoreException failure) when (failure.Kind == StoreFailure.Unauthorized)
                 {
-                    session = StoreAccounts.Resume(client, record, true, out _);
+                    throw new StoreException(StoreFailure.Failed, failure.Message);
                 }
             }
-            try
+            catch (StoreException failure) when (failure.Kind == StoreFailure.SignedOut)
             {
-                return call(session);
-            }
-            catch (StoreException failure) when (failure.Kind == StoreFailure.Unauthorized)
-            {
-                throw new StoreException(StoreFailure.Failed, failure.Message);
+                StoreAccounts.Drop(client, session.AccountId);
+                throw;
             }
         }
 
         private static string SignOut(IStoreClient client, JsonElement request)
         {
-            StoreDownloads.ForgetPrepared();
+            StoreDownloads.ForgetPrepared(client.Id);
             StoreAccounts.SignOut(client, Text(request, "record"));
             string directory = Text(request, "dir");
             if (!string.IsNullOrEmpty(directory))
@@ -278,12 +376,10 @@ namespace Brovan.Stores
         {
             if (!request.TryGetProperty("game", out JsonElement game) || game.ValueKind != JsonValueKind.Object)
                 throw new StoreException(StoreFailure.Failed, "No game in the request.");
-            string space = Text(game, "namespace");
-            string item = Text(game, "item");
             string app = Text(game, "app");
-            if (string.IsNullOrEmpty(space) || string.IsNullOrEmpty(item) || string.IsNullOrEmpty(app))
+            if (string.IsNullOrEmpty(app))
                 throw new StoreException(StoreFailure.Failed, "The game in the request is incomplete.");
-            return new StoreGame(space, item, app, Text(game, "title") ?? app, "");
+            return new StoreGame(Text(game, "namespace") ?? "", Text(game, "item") ?? "", app, Text(game, "title") ?? app, "");
         }
 
         private static string DownloadKey(IStoreClient client, StoreGame game) => client.Id + ":" + game.AppName;
@@ -572,6 +668,8 @@ namespace Brovan.Stores
                 StoreFailure.Network => "network",
                 StoreFailure.SignedOut or StoreFailure.Unauthorized => "signedOut",
                 StoreFailure.BadCode => "badCode",
+                StoreFailure.BadPassword => "badPassword",
+                StoreFailure.RateLimited => "rateLimited",
                 _ => "failed",
             });
             writer.WriteString("message", message);

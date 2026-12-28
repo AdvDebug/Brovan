@@ -938,6 +938,13 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    private void bindAccount(View view, String store, int row, int summary) {
+        TextView text = view.findViewById(summary);
+        text.setText(accounts.summary(store));
+        view.findViewById(row).setOnClickListener(clicked -> StoreAccounts.accountRow(this, accounts, store,
+                () -> text.setText(accounts.summary(store))));
+    }
+
     private void bindRuntimes(View view) {
         windowsStatus = view.findViewById(R.id.windows_status);
         MaterialButton install = view.findViewById(R.id.windows_install);
@@ -1352,10 +1359,8 @@ public class MainActivity extends AppCompatActivity {
         bindSwitch(view, R.id.developer, settings.developerMode(), settings::setDeveloperMode);
         choice(view, R.id.mode, getResources().getStringArray(R.array.launcher_modes), settings.gamingMode() ? 1 : 0,
                 index -> switchMode(index == 1 ? Settings.MODE_GAMING : Settings.MODE_POWER));
-        TextView epicSummary = view.findViewById(R.id.account_epic_summary);
-        epicSummary.setText(EpicSignIn.summary(this, accounts));
-        view.findViewById(R.id.account_epic).setOnClickListener(row -> EpicSignIn.accountRow(this, accounts,
-                () -> epicSummary.setText(EpicSignIn.summary(this, accounts))));
+        bindAccount(view, StoreAccounts.EPIC, R.id.account_epic, R.id.account_epic_summary);
+        bindAccount(view, StoreAccounts.STEAM, R.id.account_steam, R.id.account_steam_summary);
         view.findViewById(R.id.nav_storage).setOnClickListener(row -> openSubPage(R.id.nav_storage, true));
         view.findViewById(R.id.nav_theme).setOnClickListener(row -> openSubPage(R.id.nav_theme, true));
         view.findViewById(R.id.nav_about).setOnClickListener(row -> openSubPage(R.id.nav_about, true));

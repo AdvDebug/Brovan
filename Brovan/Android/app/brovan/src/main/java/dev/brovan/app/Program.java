@@ -37,6 +37,9 @@ public final class Program {
     boolean storeLaunchKnown() { return values.containsKey(Library.KEY_STORE_LAUNCH); }
     String storeNamespace() { return values.getProperty(Library.KEY_STORE_NAMESPACE, ""); }
     String storeItem() { return values.getProperty(Library.KEY_STORE_ITEM, ""); }
+    boolean storeIdentified() {
+        return StoreAccounts.EPIC.equals(store()) ? !storeItem().isEmpty() && !storeNamespace().isEmpty() : !storeApp().isEmpty();
+    }
     String storeHash() { return values.getProperty(Library.KEY_STORE_HASH, ""); }
     String storeVersion() { return values.getProperty(Library.KEY_STORE_VERSION, ""); }
     String storeOperation() { return values.getProperty(Library.KEY_STORE_OPERATION, ""); }

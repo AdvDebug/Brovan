@@ -189,6 +189,13 @@
                         <TextView android:id="@+id/account_epic_summary" style="@style/SettingsRowSummary" />
                     </LinearLayout>
                 </LinearLayout>
+                <LinearLayout android:id="@+id/account_steam" style="@style/SettingsSwitchRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_person" />
+                    <LinearLayout style="@style/SettingsSwitchText">
+                        <TextView style="@style/SettingsRowTitle" android:text="@string/account_steam" />
+                        <TextView android:id="@+id/account_steam_summary" style="@style/SettingsRowSummary" />
+                    </LinearLayout>
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

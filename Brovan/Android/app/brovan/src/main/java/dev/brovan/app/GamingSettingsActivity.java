@@ -181,10 +181,12 @@ public class GamingSettingsActivity extends AppCompatActivity {
 
     private void showAccounts() {
         LinearLayout list = list();
-        View epic = addRow(list, palette, getString(R.string.account_epic), EpicSignIn.summary(this, accounts));
-        epic.setOnClickListener(row -> EpicSignIn.accountRow(this, accounts, () -> show(section)));
+        View epic = addRow(list, palette, getString(R.string.account_epic), accounts.summary(StoreAccounts.EPIC));
+        epic.setOnClickListener(row -> StoreAccounts.accountRow(this, accounts, StoreAccounts.EPIC, () -> show(section)));
+        View steam = addRow(list, palette, getString(R.string.account_steam), accounts.summary(StoreAccounts.STEAM));
+        steam.setOnClickListener(row -> StoreAccounts.accountRow(this, accounts, StoreAccounts.STEAM, () -> show(section)));
         TextView note = new TextView(this);
-        note.setText(R.string.epic_unofficial);
+        note.setText(getString(R.string.epic_unofficial) + "\n" + getString(R.string.steam_unofficial));
         note.setTextColor(palette.get(Palette.Role.TEXT_SECONDARY));
         note.setTextSize(12);
         note.setPadding(dp(14), dp(8), dp(14), 0);

@@ -94,7 +94,7 @@ final class StoreUpdates {
             if (program == null || !program.directory().getName().equals(entry.directory)) {
                 return;
             }
-            JSONObject folder = folderState(context, program.directory());
+            JSONObject folder = folderState(context, program.store(), program.directory());
             if (folder == null || folder.optBoolean("busy")) {
                 return;
             }
@@ -120,13 +120,13 @@ final class StoreUpdates {
             JSONObject request = new JSONObject();
             request.put("root", program.directory().getAbsolutePath());
             request.put("operation", entry.operation());
-            JSONObject reply = StoreAccounts.callWithoutAccount("installSwitch", request);
+            JSONObject reply = StoreAccounts.callWithoutAccount(entry.store, "installSwitch", request);
             if (reply.optBoolean("ok") && "published".equals(reply.optString("result"))) {
                 leave = Library.STATE_NEEDS_REPAIR;
                 commitPublished(context, library, entry, program.directory(), Library.StoreBuild.from(reply));
                 leave = "";
             } else {
-                JSONObject folder = folderState(context, program.directory());
+                JSONObject folder = folderState(context, program.store(), program.directory());
                 String state = folder == null || folder.optBoolean("busy") ? "unknown" : folder.optString("state");
                 if (!"switching".equals(state) && !"unknown".equals(state) && !state.isEmpty()) {
                     leave = "";
@@ -186,7 +186,7 @@ final class StoreUpdates {
                     complete = false;
                     continue;
                 }
-                JSONObject folder = folderState(context, root);
+                JSONObject folder = folderState(context, entry.store, root);
                 if (folder == null || folder.optBoolean("busy")) {
                     complete = false;
                     continue;
@@ -222,7 +222,7 @@ final class StoreUpdates {
                 if (program.store().isEmpty()) {
                     continue;
                 }
-                JSONObject folder = folderState(context, program.directory());
+                JSONObject folder = folderState(context, program.store(), program.directory());
                 if (folder == null || folder.optBoolean("busy")) {
                     complete = false;
                     continue;
@@ -256,12 +256,12 @@ final class StoreUpdates {
         return complete;
     }
 
-    static JSONObject folderState(Context context, File root) {
+    static JSONObject folderState(Context context, String store, File root) {
         try {
             JSONObject request = new JSONObject();
             request.put("root", root.getAbsolutePath());
             request.put("dir", new StoreAccounts(context).directory().getAbsolutePath());
-            JSONObject reply = StoreAccounts.callWithoutAccount("folderState", request);
+            JSONObject reply = StoreAccounts.callWithoutAccount(store, "folderState", request);
             return reply.optBoolean("ok") ? reply : null;
         } catch (JSONException impossible) {
             return null;
@@ -334,14 +334,14 @@ final class StoreUpdates {
                 return false;
             }
             if (!program.storeLaunchKnown()) {
-                JSONObject folder = folderState(context, program.directory());
+                JSONObject folder = folderState(context, program.store(), program.directory());
                 if (folder != null && folder.optBoolean("launchKnown") && "published".equals(folder.optString("state"))) {
                     library.fillLaunch(id, program.directory().getName(), folder.optString("hash"),
                             folder.optString("launchExe"), folder.optString("launchCommand"));
                     program = library.find(id);
                 }
             }
-            if (program == null || program.storeItem().isEmpty() || program.storeNamespace().isEmpty()) {
+            if (program == null || !program.storeIdentified()) {
                 return false;
             }
             long check = library.beginCheck(id);

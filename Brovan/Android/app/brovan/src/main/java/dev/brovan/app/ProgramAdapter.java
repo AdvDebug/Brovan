@@ -440,7 +440,7 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         boolean failed = !program.lastFailure().isEmpty();
         boolean unprotected = listener.unprotected(program);
         boolean update = program.updateAvailable();
-        boolean store = style != Style.CONSOLE && StoreAccounts.EPIC.equals(program.store());
+        boolean store = style != Style.CONSOLE && !program.store().isEmpty();
         boolean status = failed || unprotected || update || store;
         holder.detail.setVisibility(status ? View.VISIBLE : View.GONE);
         if (holder.source != null) {
@@ -453,7 +453,7 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
             holder.detail.setText(R.string.update_mark);
             holder.detail.setTextColor(palette.get(Palette.Role.ACCENT));
         } else if (store) {
-            holder.detail.setText(R.string.gaming_tab_epic);
+            holder.detail.setText(StoreAccounts.STEAM.equals(program.store()) ? R.string.gaming_tab_steam : R.string.gaming_tab_epic);
             holder.detail.setTextColor(palette.get(Palette.Role.TEXT_SECONDARY));
         }
         if (style == Style.CONSOLE) {
@@ -845,7 +845,8 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         view.setVisibility(glyph == null ? View.GONE : View.VISIBLE);
         view.setImageDrawable(glyph);
         view.setContentDescription(glyph == null ? null : view.getContext().getString(
-                StoreAccounts.EPIC.equals(store) ? R.string.source_epic : R.string.source_manual));
+                store.isEmpty() ? R.string.source_manual
+                        : StoreAccounts.STEAM.equals(store) ? R.string.source_steam : R.string.source_epic));
     }
 
     static final class FocusRing extends RecyclerView.ItemDecoration {

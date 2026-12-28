@@ -56,10 +56,19 @@ namespace Brovan.Stores
                 return Remove(key, digest);
         }
 
-        public static void ForgetPrepared()
+        public static void ForgetPrepared(string store)
         {
+            string prefix = store + ":";
             lock (Gate)
-                Prepared.Clear();
+            {
+                for (LinkedListNode<(string Key, PreparedInstall Install)> node = Prepared.First; node != null;)
+                {
+                    LinkedListNode<(string Key, PreparedInstall Install)> next = node.Next;
+                    if (node.Value.Key.StartsWith(prefix, StringComparison.Ordinal))
+                        Prepared.Remove(node);
+                    node = next;
+                }
+            }
         }
 
         // Called with Gate held.

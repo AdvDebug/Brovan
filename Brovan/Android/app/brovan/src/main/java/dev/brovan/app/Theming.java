@@ -9,6 +9,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -21,6 +22,7 @@ import android.widget.TextView;
 import androidx.appcompat.app.AppCompatDelegate;
 import androidx.appcompat.widget.SwitchCompat;
 import androidx.appcompat.widget.Toolbar;
+import androidx.core.graphics.ColorUtils;
 import androidx.core.graphics.Insets;
 import androidx.core.view.LayoutInflaterCompat;
 import androidx.core.view.ViewCompat;
@@ -213,6 +215,30 @@ final class Theming {
         boolean current = palette.sameAs(colors);
         chip.setStrokeColor(palette.get(current ? Palette.Role.ACCENT : Palette.Role.OUTLINE));
         chip.setStrokeWidth(Math.round((current ? 2 : 1) * chip.getResources().getDisplayMetrics().density));
+    }
+
+    static void showStatus(TextView status, CharSequence text, boolean progress) {
+        Context context = status.getContext();
+        status.setTextColor(progress ? color(context, Palette.Role.TEXT_SECONDARY) : context.getColor(R.color.log_error));
+        status.setText(text);
+        status.setVisibility(View.VISIBLE);
+    }
+
+    static void paintTab(TextView tab, boolean selected, Palette palette) {
+        tab.setTextColor(palette.get(selected ? Palette.Role.ACCENT : Palette.Role.TEXT_SECONDARY));
+        float density = tab.getResources().getDisplayMetrics().density;
+        int fill = selected ? ColorUtils.setAlphaComponent(palette.get(Palette.Role.ACCENT), 0x2E) : 0;
+        GradientDrawable pill = new GradientDrawable();
+        pill.setCornerRadius(16 * density);
+        pill.setColor(fill);
+        GradientDrawable ring = new GradientDrawable();
+        ring.setCornerRadius(16 * density);
+        ring.setColor(fill);
+        ring.setStroke(Math.round(2 * density), palette.get(Palette.Role.ACCENT));
+        StateListDrawable background = new StateListDrawable();
+        background.addState(new int[]{android.R.attr.state_focused}, ring);
+        background.addState(new int[]{}, pill);
+        tab.setBackground(background);
     }
 
     static void bindChoice(View row, TextView value, String[] labels, int selected, IntConsumer onChange,

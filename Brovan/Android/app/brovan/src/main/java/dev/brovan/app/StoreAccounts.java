@@ -7,6 +7,8 @@ import android.security.keystore.KeyProperties;
 import android.util.AtomicFile;
 import android.util.Log;
 
+import androidx.appcompat.app.AppCompatActivity;
+
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -19,6 +21,7 @@ import java.security.KeyStore;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -33,15 +36,19 @@ import dev.brovan.BrovanNative;
 final class StoreAccounts {
 
     static final String EPIC = "epic";
+    static final String STEAM = "steam";
 
     private static final String TAG = "BrovanStores";
     private static final String KEY_ALIAS = "brovan_store_accounts";
     private static final int TAG_BITS = 128;
 
-    // Calls that can rotate an account record run one at a time across the launcher and the download job.
-    private static final Object RECORD_GATE = new Object();
+    // Calls that can rotate a store's account record run one at a time across the launcher and the download job.
+    private static final Map<String, Object> RECORD_GATES = new ConcurrentHashMap<>();
     // An AtomicFile read can discard a pending write.
     private static final Object FILE_GATE = new Object();
+    // Both stores seal their records with the one Keystore key.
+    private static final Object KEY_GATE = new Object();
+    private static final Map<String, Integer> SIGN_OUTS = new ConcurrentHashMap<>();
 
     private final Context context;
     private final Activity activity;
@@ -91,6 +98,34 @@ final class StoreAccounts {
         return accountFile(store).getBaseFile().exists();
     }
 
+    String summary(String store) {
+        String name = accountName(store);
+        return name == null ? context.getString(R.string.account_signed_out)
+                : context.getString(R.string.account_signed_in, name.isEmpty() ? "?" : name);
+    }
+
+    static void showSignIn(AppCompatActivity activity, StoreAccounts accounts, String store, Runnable signedIn) {
+        if (STEAM.equals(store)) {
+            SteamSignIn.show(activity, accounts, signedIn);
+        } else {
+            EpicSignIn.show(activity, accounts, signedIn);
+        }
+    }
+
+    static void accountRow(AppCompatActivity activity, StoreAccounts accounts, String store, Runnable changed) {
+        boolean steam = STEAM.equals(store);
+        if (!accounts.signedIn(store)) {
+            showSignIn(activity, accounts, store, changed);
+            return;
+        }
+        Theming.dialog(activity)
+                .setTitle(steam ? R.string.account_sign_out_steam_title : R.string.account_sign_out_title)
+                .setMessage(R.string.account_sign_out_body)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.account_sign_out, (dialog, which) -> accounts.signOut(store, changed))
+                .show();
+    }
+
     void call(String store, String op, JSONObject extra, Consumer<JSONObject> onReply) {
         post(() -> callNow(store, op, extra), onReply);
     }
@@ -110,9 +145,13 @@ final class StoreAccounts {
         });
     }
 
+    private static Object recordGate(String store) {
+        return RECORD_GATES.computeIfAbsent(store, name -> new Object());
+    }
+
     void signOut(String store, Runnable done) {
         worker.execute(() -> {
-            synchronized (RECORD_GATE) {
+            synchronized (recordGate(store)) {
                 executeLocked(store, "signOut", null);
                 deleteRecord(store);
             }
@@ -124,7 +163,7 @@ final class StoreAccounts {
         });
     }
 
-    // Needs no RECORD_GATE: the store side never refreshes the sign-in for these calls.
+    // Needs no record gate: the store side never refreshes the sign-in for these calls.
     JSONObject callCached(String store, String op, JSONObject extra) {
         try {
             String record = record(store);
@@ -140,9 +179,9 @@ final class StoreAccounts {
         }
     }
 
-    static JSONObject callWithoutAccount(String op, JSONObject extra) {
+    static JSONObject callWithoutAccount(String store, String op, JSONObject extra) {
         try {
-            return invoke(makeRequest(EPIC, op, extra));
+            return invoke(makeRequest(store, op, extra));
         } catch (JSONException failure) {
             return failure("failed", failure.getClass().getSimpleName());
         }
@@ -161,31 +200,33 @@ final class StoreAccounts {
     }
 
     JSONObject callNow(String store, String op, JSONObject extra) {
-        synchronized (RECORD_GATE) {
+        synchronized (recordGate(store)) {
             return executeLocked(store, op, extra);
         }
     }
 
     private JSONObject executeLocked(String store, String op, JSONObject extra) {
         try {
-            JSONObject request = makeRequest(store, op, extra);
-            request.put("dir", directory().getAbsolutePath());
-            request.put("lowMemory", Settings.LOW_MEMORY_LEVELS[new Settings(context).lowMemory()]);
             String record = record(store);
-            if (record != null) {
-                request.put("record", record);
-            }
-
-            JSONObject reply = invoke(request);
+            JSONObject reply = execute(store, op, extra, record);
             String rotated = reply.optString("record", "");
             if (!rotated.isEmpty()) {
                 reply.remove("record");
+                byte[] sealed = null;
                 try {
-                    saveRecord(store, rotated);
+                    sealed = seal(rotated);
+                    writeRecord(store, sealed);
                 } catch (IOException | GeneralSecurityException unsaved) {
                     Log.w(TAG, "store account record not saved: " + unsaved.getClass().getSimpleName());
                     // A refresh that is not saved runs again next time; a new sign-in would be lost.
                     if ("signIn".equals(op)) {
+                        return failure("failed", unsaved.getClass().getSimpleName());
+                    }
+                    if ("done".equals(reply.optString("state"))) {
+                        execute(store, "signOut", null, null);
+                        if (sealed != null) {
+                            deleteRecordIfUnchanged(store, sealed);
+                        }
                         return failure("failed", unsaved.getClass().getSimpleName());
                     }
                 }
@@ -198,6 +239,16 @@ final class StoreAccounts {
             Log.e(TAG, "store call failed: " + failure.getClass().getSimpleName());
             return failure("failed", failure.getClass().getSimpleName());
         }
+    }
+
+    private JSONObject execute(String store, String op, JSONObject extra, String record) throws JSONException {
+        JSONObject request = makeRequest(store, op, extra);
+        request.put("dir", directory().getAbsolutePath());
+        request.put("lowMemory", Settings.LOW_MEMORY_LEVELS[new Settings(context).lowMemory()]);
+        if (record != null) {
+            request.put("record", record);
+        }
+        return invoke(request);
     }
 
     private static JSONObject failure(String error, String message) {
@@ -251,6 +302,7 @@ final class StoreAccounts {
             try {
                 if (Arrays.equals(file.readFully(), sealed)) {
                     file.delete();
+                    SIGN_OUTS.merge(store, 1, Integer::sum);
                 }
             } catch (IOException gone) {
                 Log.w(TAG, "store account record already gone: " + gone.getClass().getSimpleName());
@@ -258,20 +310,32 @@ final class StoreAccounts {
         }
     }
 
+    static int signOuts(String store) {
+        return SIGN_OUTS.getOrDefault(store, 0);
+    }
+
     private void deleteRecord(String store) {
         synchronized (FILE_GATE) {
             accountFile(store).delete();
         }
+        SIGN_OUTS.merge(store, 1, Integer::sum);
     }
 
-    private void saveRecord(String store, String record) throws IOException, GeneralSecurityException {
+    private static byte[] seal(String record) throws IOException, GeneralSecurityException {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key());
         byte[] iv = cipher.getIV();
         byte[] plain = record.getBytes(StandardCharsets.UTF_8);
-        byte[] sealed = cipher.doFinal(plain);
+        byte[] encrypted = cipher.doFinal(plain);
         Arrays.fill(plain, (byte) 0);
+        byte[] sealed = new byte[1 + iv.length + encrypted.length];
+        sealed[0] = (byte) iv.length;
+        System.arraycopy(iv, 0, sealed, 1, iv.length);
+        System.arraycopy(encrypted, 0, sealed, 1 + iv.length, encrypted.length);
+        return sealed;
+    }
 
+    private void writeRecord(String store, byte[] sealed) throws IOException {
         File folder = directory();
         if (!folder.isDirectory() && !folder.mkdirs()) {
             throw new IOException("Could not create " + folder);
@@ -280,32 +344,36 @@ final class StoreAccounts {
         synchronized (FILE_GATE) {
             FileOutputStream out = file.startWrite();
             try {
-                out.write(iv.length);
-                out.write(iv);
                 out.write(sealed);
                 file.finishWrite(out);
             } catch (IOException failure) {
                 file.failWrite(out);
                 throw failure;
             }
+            // AtomicFile.finishWrite logs a failed rename instead of throwing it.
+            if (!Arrays.equals(file.readFully(), sealed)) {
+                throw new IOException("store account record not committed");
+            }
         }
     }
 
     private static SecretKey key() throws GeneralSecurityException, IOException {
-        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
-        store.load(null);
-        KeyStore.Entry entry = store.getEntry(KEY_ALIAS, null);
-        if (entry instanceof KeyStore.SecretKeyEntry) {
-            return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
-        }
+        synchronized (KEY_GATE) {
+            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            KeyStore.Entry entry = store.getEntry(KEY_ALIAS, null);
+            if (entry instanceof KeyStore.SecretKeyEntry) {
+                return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+            }
 
-        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-        generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build());
-        return generator.generateKey();
+            KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build());
+            return generator.generateKey();
+        }
     }
 }

@@ -450,7 +450,7 @@ final class StoreDownloads {
 
     static void stopInstall(Entry entry) {
         JSONObject request = new JSONObject(Collections.singletonMap("key", entry.key()));
-        StoreAccounts.callWithoutAccount("installStop", request);
+        StoreAccounts.callWithoutAccount(null, "installStop", request);
     }
 
     static Object claimRunner() {

@@ -214,7 +214,7 @@ public class GameOptionsActivity extends AppCompatActivity {
             update.setOnClickListener(row -> InstallSheet.showUpdate(this, new StoreAccounts(this, worker), worker, library,
                     program, () -> snack(getString(R.string.downloads_queued))));
         }
-        if (program.storeItem().isEmpty() || program.storeNamespace().isEmpty()) {
+        if (!program.storeIdentified()) {
             return;
         }
         View repair = GamingSettingsActivity.addRow(list, palette, getString(R.string.repair_row),

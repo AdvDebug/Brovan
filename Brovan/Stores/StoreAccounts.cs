@@ -11,10 +11,11 @@ namespace Brovan.Stores
     internal static class StoreAccounts
     {
         private static readonly TimeSpan RefreshMargin = TimeSpan.FromMinutes(5);
-        // Written only under StoreCommands.Gate; read without it by Live.
+        // A store's entry is written only under that store's StoreCommands lock; Live reads without it.
         private static readonly ConcurrentDictionary<string, StoreSession> Sessions = new();
 
-        // Set and taken only under StoreCommands.Gate.
+        // Ops run synchronously on their caller's thread, so each op sees only its own rotation.
+        [ThreadStatic]
         private static StoreSession _rotated;
 
         public static StoreSession TakeRotated()
@@ -26,11 +27,25 @@ namespace Brovan.Stores
 
         public static string AccountOf(string record) => ReadRecord(record)?.AccountId;
 
-        public static void SignIn(IStoreClient client, string code)
+        public static void Adopt(IStoreClient client, StoreSession session)
         {
-            StoreSession session = client.SignIn(code);
-            Sessions[client.Id] = session;
+            Replace(client, session);
+            StoreDownloads.ForgetPrepared(client.Id);
             _rotated = session;
+        }
+
+        private static void Replace(IStoreClient client, StoreSession session)
+        {
+            if (Sessions.TryGetValue(client.Id, out StoreSession previous) && previous.AccountId != session.AccountId)
+                client.Release(previous.AccountId);
+            Sessions[client.Id] = session;
+        }
+
+        public static void Drop(IStoreClient client, string accountId)
+        {
+            if (Sessions.TryGetValue(client.Id, out StoreSession live) && live.AccountId == accountId
+                && Sessions.TryRemove(new KeyValuePair<string, StoreSession>(client.Id, live)))
+                client.Release(accountId);
         }
 
         public static StoreSession Resume(IStoreClient client, string record, bool forceRefresh, out bool changed)
@@ -49,7 +64,7 @@ namespace Brovan.Stores
                 : saved;
             if (source.RefreshExpires <= DateTimeOffset.UtcNow)
             {
-                Sessions.TryRemove(client.Id, out _);
+                Drop(client, saved.AccountId);
                 throw new StoreException(StoreFailure.SignedOut, "The sign-in has expired.");
             }
 
@@ -60,12 +75,13 @@ namespace Brovan.Stores
             }
             catch (StoreException failure) when (failure.Kind == StoreFailure.SignedOut)
             {
-                Sessions.TryRemove(client.Id, out _);
+                Drop(client, saved.AccountId);
                 throw;
             }
 
-            Sessions[client.Id] = refreshed;
-            _rotated = refreshed;
+            Replace(client, refreshed);
+            if (WriteRecord(refreshed) != record)
+                _rotated = refreshed;
             changed = true;
             return refreshed;
         }
@@ -86,8 +102,13 @@ namespace Brovan.Stores
         {
             StoreSession saved = ReadRecord(record);
             Sessions.TryRemove(client.Id, out StoreSession live);
-            if (live != null && saved != null && live.AccountId == saved.AccountId)
-                client.SignOut(live);
+            StoreSession current = live != null && (saved == null || live.AccountId == saved.AccountId) ? live : saved;
+            if (current != null)
+                client.SignOut(current);
+            if (live != null)
+                client.Release(live.AccountId);
+            if (saved != null && saved.AccountId != live?.AccountId)
+                client.Release(saved.AccountId);
         }
 
         public static string WriteRecord(StoreSession session)

@@ -16,6 +16,8 @@ namespace Brovan.Stores
         SignedOut,
         Unauthorized,
         BadCode,
+        BadPassword,
+        RateLimited,
         Failed,
     }
 
@@ -58,6 +60,26 @@ namespace Brovan.Stores
     {
         public static string Text(JsonElement element, string name) =>
             element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+        public static bool WriteAtomic(string path, long maxBytes, Action<Utf8JsonWriter> body)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string temporary = path + ".tmp";
+            using (FileStream file = new(temporary, FileMode.Create, FileAccess.Write))
+            {
+                using (Utf8JsonWriter writer = new(file))
+                    body(writer);
+                file.Flush(true);
+                if (file.Length > maxBytes)
+                {
+                    file.Close();
+                    File.Delete(temporary);
+                    return false;
+                }
+            }
+            File.Move(temporary, path, true);
+            return true;
+        }
     }
 
     internal static class StoreBuffers
@@ -196,24 +218,18 @@ namespace Brovan.Stores
     {
         string Id { get; }
 
-        string SignInUrl { get; }
-
-        StoreSession SignIn(string code);
-
         StoreSession Refresh(StoreSession session);
 
         StoreLibrary CachedLibrary(string accountId, string cacheDirectory);
 
         StoreLibrary Library(StoreSession session, string cacheDirectory, bool force);
 
-        StoreLibrary ResolveLibrary(StoreSession session, string cacheDirectory);
-
         void SignOut(StoreSession session);
+
+        void Release(string accountId);
 
         PrepareOutcome PrepareInstall(StoreSession session, StoreGame game, string cacheDirectory, long manifestLimit,
             CancellationToken cancel);
-
-        LaunchArguments LaunchArguments(StoreSession session, string app, string space, string locale);
 
         IManifestReader Manifests { get; }
 
@@ -222,5 +238,10 @@ namespace Brovan.Stores
         IChunkSource ChunkSource(StoreSession session, StoreGame game);
 
         void Forget(string cacheDirectory);
+    }
+
+    internal interface ILaunchCredentials
+    {
+        LaunchArguments LaunchArguments(StoreSession session, string app, string space, string locale);
     }
 }

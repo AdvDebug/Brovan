@@ -89,6 +89,7 @@ final class StoreGameAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
     private static final int MAX_COVER_FILES = 400;
     private static final int COVER_TRIM_BATCH = 16;
 
+    private final String store;
     private final File coverDirectory;
     private final Palette palette;
     private final Listener listener;
@@ -108,16 +109,19 @@ final class StoreGameAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
     private Map<String, Long> sizes = new HashMap<>();
     private Set<String> installed = new HashSet<>();
     private String query = "";
-    private int coverSlots;
 
-    StoreGameAdapter(File coverDirectory, Palette palette, Listener listener) {
+    // One cover directory per process, shared by every store tab.
+    private static int coverSlots;
+
+    StoreGameAdapter(String store, File coverDirectory, Palette palette, Listener listener) {
+        this.store = store;
         this.coverDirectory = coverDirectory;
         this.palette = palette;
         this.listener = listener;
-        loader.execute(this::trimCovers);
+        loader.execute(() -> trimCovers(coverDirectory));
     }
 
-    private synchronized void trimCovers() {
+    private static synchronized void trimCovers(File coverDirectory) {
         if (coverSlots > 0) {
             coverSlots--;
             return;
@@ -359,7 +363,7 @@ final class StoreGameAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
         Game game = (Game) rows.get(position);
         holder.game = game;
         holder.name.setText(game.title);
-        ProgramAdapter.bindSource(holder.source, StoreAccounts.EPIC, palette);
+        ProgramAdapter.bindSource(holder.source, store, palette);
         bindStatus(holder, game);
         holder.itemView.setOnClickListener(card -> listener.onOpen(game));
         holder.itemView.setOnLongClickListener(card -> {
@@ -433,7 +437,7 @@ final class StoreGameAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
                 if (!temporary.renameTo(file)) {
                     return null;
                 }
-                trimCovers();
+                trimCovers(coverDirectory);
             }
             return decode(Files.readAllBytes(file.toPath()));
         } catch (IOException failure) {
