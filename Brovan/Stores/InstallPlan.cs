@@ -21,6 +21,10 @@ namespace Brovan.Stores
     {
         // Measured on a plan of 157,705 pieces and 212,106 parts: about 440 bytes a piece once parsed.
         public long PlanBytes => ChunkCount * 440L + PartCount * 24L + Files.Count * 300L;
+
+        public string LaunchDirectory { get; init; } = "";
+
+        public bool MayNeedSteam => Files.Exists(file => InstallPlan.IsSteamFile(file.Path));
     }
 
     internal sealed class PartIndex
@@ -94,6 +98,11 @@ namespace Brovan.Stores
         public string LaunchExe { get; }
 
         public string LaunchCommand { get; }
+
+        // Relative to the install folder, spelled as the folder is. Empty means the launch file's folder.
+        public string LaunchDirectory { get; init; } = "";
+
+        public bool MayNeedSteam => Files.Exists(file => IsSteamFile(file.Path));
 
         public List<PlannedChunk> Chunks { get; }
 
@@ -192,7 +201,7 @@ namespace Brovan.Stores
                 files.Add(new InventoryFile(file.Path, file.Size, file.Sha1));
                 parts += file.Parts.Length;
             }
-            return new PlanInventory(files, Chunks.Count, parts, LaunchExe, LaunchCommand);
+            return new PlanInventory(files, Chunks.Count, parts, LaunchExe, LaunchCommand) { LaunchDirectory = LaunchDirectory };
         }
 
         public bool[] Kept(IReadOnlyList<InventoryFile> baseFiles, Func<int, bool> trusted)
@@ -226,6 +235,15 @@ namespace Brovan.Stores
         }
 
         public static string NormalizePath(string path) => path.Replace('\\', '/');
+
+        public static bool IsSteamFile(string path)
+        {
+            ReadOnlySpan<char> name = path.AsSpan(path.LastIndexOf('/') + 1);
+            return name.Equals("steam_api.dll", StringComparison.OrdinalIgnoreCase)
+                   || name.Equals("steam_api64.dll", StringComparison.OrdinalIgnoreCase)
+                   || name.Equals("steamclient.dll", StringComparison.OrdinalIgnoreCase)
+                   || name.Equals("steamclient64.dll", StringComparison.OrdinalIgnoreCase);
+        }
 
         public static bool Matches(PlannedChunk chunk, ReadOnlySpan<byte> data)
         {

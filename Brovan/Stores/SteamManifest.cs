@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -139,6 +140,23 @@ namespace Brovan.Stores
                 length += FieldSize(6, PieceSize(Piece.Read(blob)));
             }
             return length;
+        }
+
+        // Steam's working directory is relative to the install folder. The host compares names by case, so the folder takes
+        // the spelling its files have.
+        private static string LaunchFolder(string directory, IEnumerable<string> files)
+        {
+            string folder = InstallPlan.NormalizePath(directory ?? "").Trim('/');
+            if (folder == ".")
+                return folder;
+            if (folder.Length == 0 || !InstallPlan.IsSafeRelativePath(folder))
+                return "";
+            foreach (string file in files)
+            {
+                if (file.Length > folder.Length && file[folder.Length] == '/' && file.StartsWith(folder, StringComparison.OrdinalIgnoreCase))
+                    return file[..folder.Length];
+            }
+            return "";
         }
 
         private static (ulong, ulong, uint) ChunkId(ReadOnlySpan<byte> sha) =>
@@ -401,7 +419,10 @@ namespace Brovan.Stores
                     files.Add(new PlannedFile(path, (long)size, sha, parts));
                 }
 
-                InstallPlan plan = new(container.Version, launch, chunks, files, container.LaunchArguments);
+                InstallPlan plan = new(container.Version, launch, chunks, files, container.LaunchArguments)
+                {
+                    LaunchDirectory = LaunchFolder(container.LaunchDirectory, files.Select(file => file.Path)),
+                };
                 plan.Validate();
                 return plan;
             }
@@ -435,7 +456,10 @@ namespace Brovan.Stores
                     }
                     files.Add(new InventoryFile(path, (long)size, size == 0 ? EmptySha1 : file.Bytes(5)?.ToArray()));
                 }
-                return new PlanInventory(files, chunks.Count, parts, launch, container.LaunchArguments);
+                return new PlanInventory(files, chunks.Count, parts, launch, container.LaunchArguments)
+                {
+                    LaunchDirectory = LaunchFolder(container.LaunchDirectory, files.Select(file => file.Path)),
+                };
             }
             catch (InvalidDataException failure)
             {

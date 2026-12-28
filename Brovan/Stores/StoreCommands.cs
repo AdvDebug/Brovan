@@ -465,7 +465,12 @@ namespace Brovan.Stores
                 Plan = plan,
                 Manifest = install.Manifest,
                 Generation = new InstallGeneration(Convert.ToHexString(install.PlanDigest), operation, false, install.Version,
-                    plan.LaunchExe, plan.LaunchCommand, game.Namespace, game.CatalogItemId) { BuildKey = install.BuildKey },
+                    plan.LaunchExe, plan.LaunchCommand, game.Namespace, game.CatalogItemId)
+                {
+                    BuildKey = install.BuildKey,
+                    LaunchDirectory = plan.LaunchDirectory,
+                    MayNeedSteam = plan.MayNeedSteam,
+                },
                 Reader = client.Manifests,
                 SavedManifests = saved,
                 Kind = requestKind,
@@ -591,14 +596,18 @@ namespace Brovan.Stores
             });
         }
 
-        private static void WriteGeneration(Utf8JsonWriter writer, InstallGeneration generation, PlanInventory launch = null)
+        private static void WriteGeneration(Utf8JsonWriter writer, InstallGeneration generation, PlanInventory saved = null)
         {
+            PlanInventory launch = generation.Legacy ? saved : null;
             writer.WriteString("hash", generation.BuildKey);
             writer.WriteString("version", generation.Version);
             writer.WriteString("operation", generation.Operation);
             writer.WriteString("launchExe", launch?.LaunchExe ?? generation.LaunchExe);
             writer.WriteString("launchCommand", launch?.LaunchCommand ?? generation.LaunchCommand);
             writer.WriteBoolean("launchKnown", launch != null || !generation.Legacy);
+            writer.WriteString("launchDirectory", generation.MayNeedSteam == null && saved != null ? saved.LaunchDirectory : generation.LaunchDirectory);
+            if ((generation.MayNeedSteam ?? saved?.MayNeedSteam) is { } mayNeedSteam)
+                writer.WriteBoolean("mayNeedSteam", mayNeedSteam);
             writer.WriteString("namespace", generation.Namespace);
             writer.WriteString("item", generation.Item);
             writer.WriteBoolean("legacy", generation.Legacy);
@@ -632,7 +641,7 @@ namespace Brovan.Stores
         private static string FolderStateReply(IStoreClient client, string root, ManifestCache saved)
         {
             FolderState state = StoreInstaller.Inspect(root, out bool busy);
-            PlanInventory launch = state is { Published: true, Generation.Legacy: true }
+            PlanInventory savedFiles = state is { Published: true } && (state.Generation.Legacy || state.Generation.MayNeedSteam == null)
                 ? StoreInstaller.SavedInventory(root, state.Generation.Source, saved, client.Manifests)
                 : null;
             return Reply(writer =>
@@ -645,7 +654,7 @@ namespace Brovan.Stores
                     : state.Generation.Staged ? "downloading"
                     : "unpublished");
                 if (state != null)
-                    WriteGeneration(writer, state.Generation, launch);
+                    WriteGeneration(writer, state.Generation, savedFiles);
             });
         }
 

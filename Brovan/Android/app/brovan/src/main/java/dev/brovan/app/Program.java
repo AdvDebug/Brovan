@@ -34,6 +34,12 @@ public final class Program {
     String store() { return values.getProperty(Library.KEY_STORE, ""); }
     String storeApp() { return values.getProperty(Library.KEY_STORE_APP, ""); }
     String storeArguments() { return values.getProperty(Library.KEY_STORE_ARGUMENTS, ""); }
+    String storeDirectory() { return values.getProperty(Library.KEY_STORE_DIRECTORY, ""); }
+    // Games of other stores can hold Steam's files too.
+    boolean mayNeedSteam() {
+        return StoreAccounts.STEAM.equals(store()) && Boolean.parseBoolean(values.getProperty(Library.KEY_STORE_MAY_NEED_STEAM));
+    }
+    boolean steamNeedKnown() { return !values.getProperty(Library.KEY_STORE_MAY_NEED_STEAM, "").isEmpty(); }
     boolean storeLaunchKnown() { return values.containsKey(Library.KEY_STORE_LAUNCH); }
     String storeNamespace() { return values.getProperty(Library.KEY_STORE_NAMESPACE, ""); }
     String storeItem() { return values.getProperty(Library.KEY_STORE_ITEM, ""); }
@@ -80,6 +86,9 @@ public final class Program {
 
     String startDirectory() throws IOException {
         String value = workingDirectory();
+        if (value.isEmpty() && !storeDirectory().isEmpty()) {
+            return (storeDirectory().equals(".") ? this.directory : Library.child(this.directory, storeDirectory())).getAbsolutePath();
+        }
         File directory = executable().getParentFile();
         if (value.isEmpty() || value.equals(".")) {
             return directory.getAbsolutePath();

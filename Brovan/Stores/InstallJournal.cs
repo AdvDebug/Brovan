@@ -21,6 +21,11 @@ namespace Brovan.Stores
 
         public bool Legacy { get; init; }
 
+        public string LaunchDirectory { get; init; } = "";
+
+        // Null for a generation recorded before the mark existed.
+        public bool? MayNeedSteam { get; init; }
+
         public string BuildKey
         {
             get => _buildKey ?? Source;
@@ -55,6 +60,10 @@ namespace Brovan.Stores
             writer.WriteBoolean("legacy", generation.Legacy);
             if (generation._buildKey != null)
                 writer.WriteString("buildKey", generation._buildKey);
+            if (generation.LaunchDirectory.Length != 0)
+                writer.WriteString("launchDirectory", generation.LaunchDirectory);
+            if (generation.MayNeedSteam is { } mayNeedSteam)
+                writer.WriteBoolean("mayNeedSteam", mayNeedSteam);
             if (generation.Base != null)
             {
                 writer.WritePropertyName("base");
@@ -85,7 +94,11 @@ namespace Brovan.Stores
                 Selection = Text(element, "selection"),
                 Legacy = element.GetProperty("legacy").GetBoolean(),
                 BuildKey = element.TryGetProperty("buildKey", out _) ? Text(element, "buildKey") : null,
+                LaunchDirectory = element.TryGetProperty("launchDirectory", out _) ? Text(element, "launchDirectory") : "",
+                MayNeedSteam = element.TryGetProperty("mayNeedSteam", out JsonElement mark) ? mark.GetBoolean() : null,
             };
+            if (generation.LaunchDirectory is not ("" or ".") && !InstallPlan.IsSafeRelativePath(generation.LaunchDirectory))
+                return null;
             if (!ManifestCache.IsKey(generation.Source) || !ManifestCache.IsKey(generation.BuildKey) || generation.Selection.Length == 0)
                 return null;
             if (outer && element.TryGetProperty("base", out JsonElement baseElement))

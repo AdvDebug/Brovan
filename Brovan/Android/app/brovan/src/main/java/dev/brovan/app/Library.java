@@ -68,6 +68,8 @@ final class Library {
     static final String KEY_STORE_APP = "store_app";
     static final String KEY_STORE_ARGUMENTS = "store_arguments";
     static final String KEY_STORE_LAUNCH = "store_launch";
+    static final String KEY_STORE_DIRECTORY = "store_directory";
+    static final String KEY_STORE_MAY_NEED_STEAM = "store_may_need_steam";
     static final String KEY_STORE_NAMESPACE = "store_namespace";
     static final String KEY_STORE_ITEM = "store_item";
     static final String KEY_STORE_HASH = "store_hash";
@@ -648,6 +650,8 @@ final class Library {
     static final class StoreBuild {
         String executable = "";
         String arguments = "";
+        String directory = "";
+        String mayNeedSteam = "";
         String space = "";
         String item = "";
         String hash = "";
@@ -658,6 +662,8 @@ final class Library {
             StoreBuild build = new StoreBuild();
             build.executable = reply.optString("launchExe");
             build.arguments = reply.optString("launchCommand");
+            build.directory = reply.optString("launchDirectory");
+            build.mayNeedSteam = reply.optString("mayNeedSteam");
             build.space = reply.optString("namespace");
             build.item = reply.optString("item");
             build.hash = reply.optString("hash");
@@ -692,6 +698,8 @@ final class Library {
             values.setProperty(KEY_STORE_APP, app);
             values.setProperty(KEY_STORE_ARGUMENTS, build.arguments);
             values.setProperty(KEY_STORE_LAUNCH, "true");
+            values.setProperty(KEY_STORE_DIRECTORY, build.directory);
+            values.setProperty(KEY_STORE_MAY_NEED_STEAM, build.mayNeedSteam);
             values.setProperty(KEY_STORE_NAMESPACE, build.space.isEmpty() ? space : build.space);
             values.setProperty(KEY_STORE_ITEM, build.item.isEmpty() ? item : build.item);
             if (!build.version.isEmpty() || !build.hash.equalsIgnoreCase(values.getProperty(KEY_STORE_HASH, ""))) {

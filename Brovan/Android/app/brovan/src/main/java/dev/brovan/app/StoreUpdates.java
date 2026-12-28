@@ -228,8 +228,9 @@ final class StoreUpdates {
                     continue;
                 }
                 String shown = folder.optString("state");
+                boolean unmarked = StoreAccounts.STEAM.equals(program.store()) && !program.steamNeedKnown() && folder.has("mayNeedSteam");
                 if ("published".equals(shown) && !folder.optBoolean("legacy")
-                        && !folder.optString("operation").equals(program.storeOperation())) {
+                        && (unmarked || !folder.optString("operation").equals(program.storeOperation()))) {
                     library.commitStoreGame(program.directory(), Library.StoreBuild.from(folder), program.name(),
                             program.store(), program.storeApp(), program.storeNamespace(), program.storeItem());
                 }

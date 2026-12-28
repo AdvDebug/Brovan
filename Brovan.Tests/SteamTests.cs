@@ -377,6 +377,24 @@ namespace Brovan.Tests
                 SteamDepotZip(key, false, 10, 77, ("Game.exe", "MZ"u8.ToArray(), 0, null)), key, 10, 77, 1 << 20));
         }
 
+        [Theory]
+        [InlineData("BIN\\Win64\\", "bin/win64")]
+        [InlineData(".", ".")]
+        [InlineData("", "")]
+        [InlineData("..\\other", "")]
+        [InlineData("missing", "")]
+        public void LaunchFolderIsSpelledAsItsFiles(string steam, string expected)
+        {
+            byte[] key = RandomNumberGenerator.GetBytes(32);
+            byte[] payload = SteamManifests.ReadDepot(SteamDepotZip(key, true, 10, 77, ("bin\\win64\\Game.exe", "MZ"u8.ToArray(), 0, null),
+                ("binary.dat", "x"u8.ToArray(), 0, null), ("bin\\win64\\Steam_API64.dll", "MZ api"u8.ToArray(), 0, null)), key, 10, 77, 1 << 20);
+            byte[] saved = SteamManifests.Write(new("5", "bin\\win64\\Game.exe", "", steam, new() { new SteamDepot(10, 77, payload) }));
+            InstallPlan plan = SteamManifests.Reader.Plan(saved);
+            PlanInventory inventory = SteamManifests.Reader.Inventory(saved);
+            Assert.Equal((expected, expected), (plan.LaunchDirectory, inventory.LaunchDirectory));
+            Assert.True(plan.MayNeedSteam && inventory.MayNeedSteam);
+        }
+
         [Fact]
         public void LaterDepotsOverrideEarlierFilesWhateverTheirCase()
         {
