@@ -105,9 +105,7 @@ namespace Brovan.Core.Emulation.OS.Linux.Process
                     return;
                 }
 
-                Deadline = Instance.EmulatedTickCount64 + TimeoutMilliseconds;
-                if (Deadline < Instance.EmulatedTickCount64)
-                    Deadline = long.MaxValue;
+                Deadline = Instance.CreateEmulatedDeadlineMilliseconds(TimeoutMilliseconds);
             }
 
             State.FutexWaitActive = true;

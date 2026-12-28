@@ -90,7 +90,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Thread.WaitActive)
             {
-                if (Instance.IsEmulatedDeadlineExpired(Thread.WaitDeadline))
+                if (BinaryEmulator.IsDeadlineExpired(Thread.WaitDeadline100ns, Instance.ElapsedPerformanceCounts))
                 {
                     Instance.WinHelper.ClearWaitState(Thread);
                     return ReturnEmpty(Instance, EntriesRemovedPtr, NTSTATUS.STATUS_TIMEOUT);
@@ -98,8 +98,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
             else
             {
-                long Deadline = Instance.WinHelper.ParseRelativeDeadlineMs(Timeout);
-                if (Deadline == Instance.EmulatedTickCount64)
+                long Deadline = Instance.WinHelper.Deadline100ns(Timeout);
+                if (BinaryEmulator.IsDeadlineExpired(Deadline, Instance.ElapsedPerformanceCounts))
                     return ReturnEmpty(Instance, EntriesRemovedPtr, NTSTATUS.STATUS_TIMEOUT);
 
                 State.ResetIoCompletionWait();
@@ -107,7 +107,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 State.IoCompletionInformationPtr = InformationPtr;
                 State.IoCompletionEntriesRemovedPtr = EntriesRemovedPtr;
                 State.IoCompletionMaxEntries = Count;
-                return Instance.WinHelper.ParkUntil(Thread, Deadline, Alertable, WindowsWaitKind.IoCompletion);
+                return Instance.WinHelper.ParkUntil100ns(Thread, Deadline, Alertable, WindowsWaitKind.IoCompletion);
             }
 
             return Instance.WinHelper.ContinueParked(Thread);

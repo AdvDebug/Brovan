@@ -277,9 +277,28 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        /// <returns>The emulated deadline, the current tick for an immediate timeout, or -1 for an infinite wait.</returns>
-        public long ParseRelativeDeadlineMs(long? CapturedTimeout)
-            => CapturedTimeout is long Timeout ? Emulator.CreateEmulatedDeadlineMilliseconds(TimeoutToMilliseconds(Timeout)) : -1;
+        internal long Deadline100ns(long? Timeout) => Deadline100ns(Timeout, ClockInterval100ns);
+
+        internal long Deadline100ns(long? Timeout, uint ClockInterval)
+        {
+            if (Timeout is not long Value)
+                return -1;
+            if (Value >= 0)
+                return Emulator.AbsoluteDeadline100ns(Value);
+
+            long Now = Emulator.ElapsedPerformanceCounts;
+            // NT ends every wait at a clock interrupt, and programs repeat the short ones as fast as they end.
+            return Value > -(long)ClockInterval ? NextClockInterrupt(Now - Value, ClockInterval)
+                : Value == long.MinValue ? long.MaxValue : BinaryEmulator.AddInterval(Now, -Value);
+        }
+
+        internal static long NextClockInterrupt(long Due, long Interval) => (Due + Interval - 1) / Interval * Interval;
+
+        internal const uint LongestClockInterval = (uint)TimeSpan.TicksPerMillisecond;
+
+        internal uint ClockInterval100ns { get; private set; } = LongestClockInterval;
+
+        internal void RequestClockInterval(uint Requested) => ClockInterval100ns = Math.Min(Requested, LongestClockInterval);
 
         internal long TimeoutToMilliseconds(long Timeout)
         {
@@ -319,7 +338,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// </summary>
         public bool TryRetrySyscallAfterSlice(int SliceMilliseconds, WinPendingIo? SyncIo = null)
         {
-            return TryParkForSyscallRetry(Emulator.CreateEmulatedDeadlineMilliseconds(SliceMilliseconds), null, SyncIo);
+            return TryParkForSyscallRetry(Emulator.EmulatedTickCount64 + SliceMilliseconds, null, SyncIo);
         }
 
         // Whatever completes HostWork must bump WakeSignal after it.
@@ -765,7 +784,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // A request that is not complete by the deadline ends with STATUS_TIMEOUT, except a SharedWait, which the home ends.
-        internal void ParkForIoRequest(ParkedIoRequest Request, long Deadline = -1)
+        internal void ParkForIoRequest(ParkedIoRequest Request, long Deadline100ns = -1)
         {
             using RankedLock.Scope SchedulerScope = Emulator.SchedulerLock.EnterScope();
             EmulatedThread Thread = Emulator.CurrentThread;
@@ -776,7 +795,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Thread.WaitActive = true;
             StartWaitSet(Thread, State, WindowsWaitKind.IoRequest);
             Thread.WaitAll = false;
-            Thread.WaitDeadline = Deadline;
+            Thread.WaitDeadline100ns = Deadline100ns;
             State.WaitCompleted = false;
             State.WaitStatus = NTSTATUS.STATUS_PENDING;
             State.WaitResumeRIP = GetSyscallRip();
@@ -796,13 +815,13 @@ namespace Brovan.Core.Emulation.OS.Windows
         /// queued after it finds the parked request.
         /// </summary>
         /// <returns>False when a queued user APC ended the wait. The thread did not park.</returns>
-        internal bool TryParkForIoRequest(ParkedIoRequest Request, bool Alertable, long Deadline = -1)
+        internal bool TryParkForIoRequest(ParkedIoRequest Request, bool Alertable, long Deadline100ns = -1)
         {
             using RankedLock.Scope SchedulerScope = Emulator.SchedulerLock.EnterScope();
             if (TryEndWaitWithUserApc(Emulator.CurrentThread, Alertable))
                 return false;
 
-            ParkForIoRequest(Request, Deadline);
+            ParkForIoRequest(Request, Deadline100ns);
             return true;
         }
 
@@ -822,6 +841,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         internal NTSTATUS ParkUntil(EmulatedThread Thread, long Deadline, bool Alertable, WindowsWaitKind Kind, bool WaitAll = false)
+            => ParkUntil100ns(Thread, BinaryEmulator.DeadlineFromMilliseconds(Deadline), Alertable, Kind, WaitAll);
+
+        internal NTSTATUS ParkUntil100ns(EmulatedThread Thread, long Deadline, bool Alertable, WindowsWaitKind Kind, bool WaitAll = false)
         {
             using RankedLock.Scope SchedulerScope = Emulator.SchedulerLock.EnterScope();
             BeginWait(Thread, WinEmulatedThread.GetState(Thread), Deadline, Alertable, Kind, WaitAll, GetSyscallRip());
@@ -838,7 +860,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             Thread.WaitArrival = Thread.Owner.NextWaitArrival();
             Thread.WaitActive = true;
             Thread.WaitAll = WaitAll;
-            Thread.WaitDeadline = Deadline;
+            Thread.WaitDeadline100ns = Deadline;
             State.WaitCompleted = false;
             State.WaitStatus = NTSTATUS.STATUS_PENDING;
             State.WaitResumeRIP = SyscallRip;

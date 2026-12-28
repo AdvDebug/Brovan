@@ -250,7 +250,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             };
 
             Reply.Deferred.Wait = Wait;
-            Instance.WinHelper.ParkForIoRequest(Wait, Instance.WinHelper.ParseRelativeDeadlineMs(Timeout));
+            Instance.WinHelper.ParkForIoRequest(Wait, Instance.WinHelper.Deadline100ns(Timeout));
             return NTSTATUS.STATUS_PENDING;
         }
 

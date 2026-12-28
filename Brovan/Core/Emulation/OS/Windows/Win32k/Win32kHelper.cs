@@ -8168,7 +8168,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Timer.Proc = Proc;
             Timer.Elapse = Elapse;
-            Timer.Due = Instance.CreateEmulatedDeadlineMilliseconds(Elapse);
+            Timer.Due = Instance.EmulatedTickCount64 + Elapse;
 
             WakeMessageWaiters(Instance);
             return Id;
@@ -8206,7 +8206,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
         internal static void RestartSystemTimer(BinaryEmulator Instance, Win32kTimer Timer)
         {
-            Timer.Due = Instance.CreateEmulatedDeadlineMilliseconds(Timer.Elapse);
+            Timer.Due = Instance.EmulatedTickCount64 + Timer.Elapse;
         }
 
         internal static void StopSystemTimer(BinaryEmulator Instance, Win32kTimer Timer)
@@ -8421,7 +8421,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 if (Timer != null)
                 {
                     Message = SynthesizeMessage(Instance, State, Timer.Hwnd, Timer.Message, Timer.Id, Timer.Proc);
-                    Timer.Due = Instance.CreateEmulatedDeadlineMilliseconds(Timer.Elapse);
+                    Timer.Due = Instance.EmulatedTickCount64 + Timer.Elapse;
                     if (!Remove)
                     {
                         // NT: DoTimer posts the message, and the timer runs on.

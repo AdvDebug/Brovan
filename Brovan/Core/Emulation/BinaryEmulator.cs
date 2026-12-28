@@ -354,6 +354,25 @@ namespace Brovan.Core.Emulation
 
         private long MlfqSchedulerTick;
         private long EarliestWaitDeadline = long.MaxValue;
+
+        private void PublishWaitDeadline(long Deadline)
+        {
+            long Now = ElapsedPerformanceCounts;
+            bool Earlier = Deadline < EarliestWaitDeadline || (EarliestWaitDeadline <= Now && Deadline > Now);
+            EarliestWaitDeadline = Deadline;
+            if (Earlier && SmpEnabled && IdleWorkers != 0 && Deadline - Now < SweepIntervalMs * TimeSpan.TicksPerMillisecond)
+                WakeSignal.KickSweep();
+        }
+
+        private long NextDeadline
+        {
+            get
+            {
+                long Timer = Volatile.Read(ref EarliestWindowsTimerDue);
+                return Timer >= 0 ? Math.Min(EarliestWaitDeadline, Timer) : EarliestWaitDeadline;
+            }
+        }
+
         private long LastFullWakeupScanTick;
         private uint SlicesSinceFullWakeupScan;
 
@@ -581,7 +600,7 @@ namespace Brovan.Core.Emulation
             IdleGaps?.BeginSleep(this, PassEpoch);
 
             // A wait that another worker started since Milliseconds was chosen can end sooner.
-            int Delay = Math.Min(Guest.HostWorkDelayMs(this), HostWorkDelay.Until(EarliestWaitDeadline, EmulatedTickCount64));
+            int Delay = Math.Min(Guest.HostWorkDelayMs(this), DelayMilliseconds(EarliestWaitDeadline - ElapsedPerformanceCounts));
             return Math.Clamp(Delay, SweepIntervalMs, Milliseconds);
         }
 
@@ -593,9 +612,10 @@ namespace Brovan.Core.Emulation
             {
                 // A bump from the pass itself ends one wait, never two in a row. A host bump always ends it.
                 Milliseconds = SleepUntilDue(Milliseconds, PassEpoch);
+                long Left = NextDeadline - ElapsedPerformanceCounts;
                 IdleWaitSkipped = IdleWaitSkipped
-                    ? !WakeSignal.WaitPastHost(PassHostEpoch, Milliseconds)
-                    : !WakeSignal.WaitPast(PassEpoch, Milliseconds);
+                    ? !WakeSignal.WaitPastHost(PassHostEpoch, Milliseconds, Left)
+                    : !WakeSignal.WaitPast(PassEpoch, Milliseconds, Left);
                 return;
             }
 
@@ -631,7 +651,7 @@ namespace Brovan.Core.Emulation
 
                         // Read here, because the pass of another worker can bring a due time nearer without a bump.
                         ParkedSleepMs = SleepUntilDue(Milliseconds, PassEpoch);
-                        WakeSignal.SweepKick.Set();
+                        WakeSignal.KickSweep();
                     }
 
                     SchedulerLock.WaitLeavingOthers(_rankedLocks, IdleWaitBackstopMs);
@@ -894,16 +914,16 @@ namespace Brovan.Core.Emulation
             if (SmpEnabled && Thread.State == EmulatedThreadState.Waiting && Thread.WaitActive)
             {
                 long EarliestDeadline = EarliestWaitDeadline;
-                UpdateMlfqThreadWakeup(Thread, ReadyQueues, InQueue, Levels, SchedulerTick, EmulatedTickCount64, WakeSignal.Current, ref EarliestDeadline);
-                EarliestWaitDeadline = EarliestDeadline;
+                UpdateMlfqThreadWakeup(Thread, ReadyQueues, InQueue, Levels, SchedulerTick, ElapsedPerformanceCounts, WakeSignal.Current, ref EarliestDeadline);
+                PublishWaitDeadline(EarliestDeadline);
             }
 
             if (Thread.State == EmulatedThreadState.Ready || Thread.State == EmulatedThreadState.Exception)
                 EnqueueMlfqThread(Thread, ReadyQueues, InQueue, Levels, SchedulerTick);
 
             if (Thread.State == EmulatedThreadState.Waiting && Thread.WaitActive
-                && Thread.WaitDeadline != -1 && Thread.WaitDeadline < EarliestWaitDeadline)
-                EarliestWaitDeadline = Thread.WaitDeadline;
+                && Thread.WaitDeadline100ns != -1 && Thread.WaitDeadline100ns < EarliestWaitDeadline)
+                PublishWaitDeadline(Thread.WaitDeadline100ns);
         }
 
         // A worker that comes for a long thread in the host's queue is not one for ring 0.
@@ -923,7 +943,7 @@ namespace Brovan.Core.Emulation
         {
             SchedulerLock.AssertHeld(nameof(IdlePassDue));
             long Now = EmulatedTickCount64;
-            if (MlfqQueuedThreads.Count != 0 || GuestThreads is { HasReady: true } || WakeSignal.Current != LastScannedWakeEpoch || Now >= EarliestWaitDeadline
+            if (MlfqQueuedThreads.Count != 0 || GuestThreads is { HasReady: true } || WakeSignal.Current != LastScannedWakeEpoch || ElapsedPerformanceCounts >= EarliestWaitDeadline
                 || _emulator.HasDeferredFrees)
                 return true;
 
@@ -961,9 +981,11 @@ namespace Brovan.Core.Emulation
                 bool AllParked;
                 long Observed;
                 int SleepMs;
+                long Deadline;
+                bool WokeForDeadline;
                 using (SchedulerLock.EnterScope())
                 {
-                    WakeSignal.SweepKick.Reset();
+                    WakeSignal.ResetSweep();
                     bool Kicked = WakeSignal.HostKicks != HostKicksTaken && ComingWorkers == 0;
                     bool Woken = IdleWorkers != 0 && (Kicked || (Pulse && (WasAllParked || KeepsIdleTick || IdlePassDue())));
                     if (Woken)
@@ -972,22 +994,25 @@ namespace Brovan.Core.Emulation
                         ParkedEpoch = WakeSignal.Current;
                     }
 
+                    WokeForDeadline = Woken || ComingWorkers != 0;
                     AllParked = ComingWorkers == 0 && IdleWorkers == SmpWorkerCount;
                     Observed = ParkedEpoch;
                     SleepMs = ParkedSleepMs;
+                    Deadline = IdleWorkers == 0 ? long.MaxValue : NextDeadline;
                 }
 
                 WasAllParked = AllParked;
                 if (AllParked)
                 {
-                    WakeSignal.WaitPast(Observed, SleepMs);
+                    WakeSignal.WaitPast(Observed, SleepMs, Deadline - ElapsedPerformanceCounts);
                     Pulse = true;
                 }
                 else
                 {
                     // NT moves the shared clock page at each clock interrupt, also while a thread computes.
                     Guest.RefreshGuestClock(this);
-                    Pulse = !WakeSignal.SweepKick.Wait(SweepIntervalMs);
+                    long Left = Deadline - ElapsedPerformanceCounts;
+                    Pulse = Left <= 0 && !WokeForDeadline || !WakeSignal.WaitForSweep(SweepIntervalMs, Left > 0 ? Left : long.MaxValue);
                 }
             }
         }
@@ -1212,16 +1237,22 @@ namespace Brovan.Core.Emulation
             return EmulatedSystemTimeBaseFileTimeUtc + Elapsed;
         }
 
-        internal long CreateEmulatedDeadlineMilliseconds(long Milliseconds)
-        {
-            if (Milliseconds <= 0)
-                return EmulatedTickCount64;
+        internal static long DeadlineFromMilliseconds(long Milliseconds) => Milliseconds < 0 ? -1
+            : Milliseconds > long.MaxValue / TimeSpan.TicksPerMillisecond ? long.MaxValue : Milliseconds * TimeSpan.TicksPerMillisecond;
 
-            if (Milliseconds == long.MaxValue || EmulatedTickCount64 > long.MaxValue - Milliseconds)
-                return long.MaxValue;
+        private static int DelayMilliseconds(long Remaining) => Remaining <= 0 ? 0
+            : (int)Math.Min(int.MaxValue, 1 + (Remaining - 1) / TimeSpan.TicksPerMillisecond);
 
-            return EmulatedTickCount64 + Milliseconds;
-        }
+        internal static long AddInterval(long Now, long Interval) =>
+            Interval > long.MaxValue - Now ? long.MaxValue : Now + Interval;
+
+        // The system time that the guest reads moves in milliseconds.
+        internal long AbsoluteDeadline100ns(long FileTime) =>
+            DeadlineFromMilliseconds((Math.Max(0, FileTime - EmulatedSystemTimeBaseFileTimeUtc) + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond);
+
+        // The current tick began before now, so a wait counts from the next one.
+        internal long CreateEmulatedDeadlineMilliseconds(long Milliseconds) => Milliseconds <= 0
+            ? EmulatedTickCount64 : AddInterval((ElapsedPerformanceCounts + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond, Milliseconds);
 
         internal bool IsEmulatedDeadlineExpired(long Deadline)
         {
@@ -2656,7 +2687,7 @@ namespace Brovan.Core.Emulation
         internal bool HasThreadReadyForYield()
         {
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
-            if (SchedulerRefreshRequested || WakeSignal.Current != LastScannedWakeEpoch || EmulatedTickCount64 >= EarliestWaitDeadline
+            if (SchedulerRefreshRequested || WakeSignal.Current != LastScannedWakeEpoch || ElapsedPerformanceCounts >= EarliestWaitDeadline
                 || GuestThreads is { HasReady: true })
                 return true;
 
@@ -3654,11 +3685,11 @@ namespace Brovan.Core.Emulation
 
             if (Thread.HostWorker != -1 && Thread != CurrentThread)
             {
-                TryClaimWait(Thread, EmulatedTickCount64);
+                TryClaimWait(Thread, ElapsedPerformanceCounts);
                 return false;
             }
 
-            if (!TrySatisfyThreadWait(Thread, EmulatedTickCount64))
+            if (!TrySatisfyThreadWait(Thread, ElapsedPerformanceCounts))
                 return false;
 
             CompleteThreadWait(Thread);
@@ -3715,10 +3746,10 @@ namespace Brovan.Core.Emulation
                 bool Check = !CanSkipWaitCheck(Thread, Now);
                 if (Check && TrySatisfyThreadWait(Thread, Now))
                 {
-                    if (IdleGaps != null && !IsDeadlineExpired(Thread.WaitDeadline, Now))
+                    if (IdleGaps != null && !IsDeadlineExpired(Thread.WaitDeadline100ns, Now))
                     {
                         if (WakeScanIterating && ScanHasSeenAll)
-                            IdleGaps.FoundUnannounced(this, LastScannedWakeEpoch, Now - LastFullWakeupScanTick, "wait " + WaitKindOf(Thread));
+                            IdleGaps.FoundUnannounced(this, LastScannedWakeEpoch, Now / TimeSpan.TicksPerMillisecond - LastFullWakeupScanTick, "wait " + WaitKindOf(Thread));
                         else
                             IdleGaps.WaitEnded(this, Worker.Index, WaitKindOf(Thread));
                     }
@@ -3736,8 +3767,8 @@ namespace Brovan.Core.Emulation
                 }
             }
 
-            if (Thread.State == EmulatedThreadState.Waiting && Thread.WaitActive && Thread.WaitDeadline != -1 && Thread.WaitDeadline < EarliestDeadline)
-                EarliestDeadline = Thread.WaitDeadline;
+            if (Thread.State == EmulatedThreadState.Waiting && Thread.WaitActive && Thread.WaitDeadline100ns != -1 && Thread.WaitDeadline100ns < EarliestDeadline)
+                EarliestDeadline = Thread.WaitDeadline100ns;
 
             if (!Changed && WakeScanIterating)
                 CheckReadyAnnounced(Thread, InQueue);
@@ -3778,7 +3809,7 @@ namespace Brovan.Core.Emulation
             using (SchedulerLock.EnterScope())
             {
                 long Mark = HoldMark();
-                long Now = EmulatedTickCount64;
+                long Now = ElapsedPerformanceCounts;
                 long Epoch = WakeSignal.Current;
                 long EarliestDeadline = EarliestWaitDeadline;
                 foreach ((EmulatedThread Thread, long Generation) in Self.DeferredWaits)
@@ -3787,7 +3818,7 @@ namespace Brovan.Core.Emulation
                         UpdateMlfqThreadWakeup(Thread, ReadyQueues, InQueue, Levels, SchedulerTick, Now, Epoch, ref EarliestDeadline);
                 }
 
-                EarliestWaitDeadline = EarliestDeadline;
+                PublishWaitDeadline(EarliestDeadline);
                 DeferredWaitChecks -= Self.DeferredWaits.Count;
                 Self.DeferredWaits.Clear();
                 NoteHold(HoldSite.DeferredWaitCheck, Mark);
@@ -3802,13 +3833,13 @@ namespace Brovan.Core.Emulation
             bool OthersBumped;
             bool Changed = false;
             long EarliestDeadline = long.MaxValue;
-            long Now = EmulatedTickCount64;
+            long Now = ElapsedPerformanceCounts;
 
             IndexNewThreads();
 
             WakeScanIterating = true;
             UnfileWokenWaits(Now);
-            if (Now - LastFiledWaitSweepTick >= FiledWaitSweepIntervalMs)
+            if (Now - LastFiledWaitSweepTick >= FiledWaitSweepIntervalMs * TimeSpan.TicksPerMillisecond)
                 SweepFiledWaits(Now);
 
             (WakeScanWoken, WakeScanRound) = (WakeScanRound, WakeScanWoken);
@@ -3895,7 +3926,7 @@ namespace Brovan.Core.Emulation
                     TriggerDebugMessage($"scheduler: thread order mismatch map={LiveInMap} order={LiveInOrder}");
             }
 
-            EarliestWaitDeadline = Math.Min(EarliestFiledDeadline, EarliestDeadline);
+            PublishWaitDeadline(Math.Min(EarliestFiledDeadline, EarliestDeadline));
             LastScannedWakeEpoch = Served;
             LastFullWakeupScanTick = EmulatedTickCount64;
             SlicesSinceFullWakeupScan = 0;
@@ -4051,7 +4082,7 @@ namespace Brovan.Core.Emulation
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
             SleepMs = 0;
 
-            long Now = EmulatedTickCount64;
+            long Now = ElapsedPerformanceCounts;
             long BestDelta = FiledDeadlineCount != 0 ? EarliestFiledDeadline - Now : long.MaxValue;
             if (BestDelta <= 0)
                 return true;
@@ -4059,10 +4090,10 @@ namespace Brovan.Core.Emulation
             for (int i = 0; i < WakeScanList.Count; i++)
             {
                 EmulatedThread Thread = WakeScanList[i];
-                if (Thread.State != EmulatedThreadState.Waiting || !Thread.WaitActive || Thread.WaitDeadline == -1)
+                if (Thread.State != EmulatedThreadState.Waiting || !Thread.WaitActive || Thread.WaitDeadline100ns == -1)
                     continue;
 
-                long Delta = Thread.WaitDeadline - Now;
+                long Delta = Thread.WaitDeadline100ns - Now;
 
                 if (Delta <= 0)
                     return true;
@@ -4073,7 +4104,7 @@ namespace Brovan.Core.Emulation
 
             if (TryGetNextWindowsTimerSleepMs(out int TimerSleepMs, MaxSleepMs))
             {
-                if (BestDelta == long.MaxValue || TimerSleepMs < BestDelta)
+                if (BestDelta == long.MaxValue || TimerSleepMs < DelayMilliseconds(BestDelta))
                 {
                     SleepMs = TimerSleepMs;
                     return true;
@@ -4083,10 +4114,7 @@ namespace Brovan.Core.Emulation
             if (BestDelta == long.MaxValue)
                 return false;
 
-            long Clamped = BestDelta > MaxSleepMs ? MaxSleepMs : BestDelta;
-            SleepMs = (int)Clamped;
-            if (SleepMs < 1)
-                SleepMs = 1;
+            SleepMs = Math.Clamp(DelayMilliseconds(BestDelta), 1, MaxSleepMs);
 
             return true;
         }
@@ -4262,7 +4290,6 @@ namespace Brovan.Core.Emulation
 
         private const ulong SchedulerRescanInstructions = 1_000_000;
         private const uint FullWakeupScanSliceLimit = 1024;
-        private const long FullWakeupScanIntervalMs = 1;
 
         private void NoteSliceEnd(uint Work, out bool TimedWaitScanDue)
         {
@@ -4278,9 +4305,8 @@ namespace Brovan.Core.Emulation
 
             // A guest whose threads all block early never accumulates instructions, so the fallback sweep is
             // bounded by wall time. The slice count is a second bound that does not depend on the clock.
-            long NowTick = EmulatedTickCount64;
             TimedWaitScanDue = SlicesSinceFullWakeupScan >= FullWakeupScanSliceLimit
-                || (NowTick - LastFullWakeupScanTick >= FullWakeupScanIntervalMs && NowTick >= EarliestWaitDeadline);
+                || ElapsedPerformanceCounts >= EarliestWaitDeadline;
         }
 
         private bool HasLiveMlfqThread()
@@ -4341,6 +4367,7 @@ namespace Brovan.Core.Emulation
 
             try
             {
+                WakeSignal.BeginRun();
                 return RunMlfqSchedulerUntilStop(BaseQuantumInstructions, Levels, MaxTotalInstructions, MaxSlices, AgingThresholdSlices);
             }
             catch
@@ -4350,6 +4377,7 @@ namespace Brovan.Core.Emulation
             }
             finally
             {
+                WakeSignal.EndRun();
                 if (Volatile.Read(ref GuestEnded) != 0 && Interlocked.Exchange(ref GuestEndReported, 1) == 0)
                 {
                     Guest?.OnGuestEnded(this);
@@ -4622,7 +4650,8 @@ namespace Brovan.Core.Emulation
                         KnownThreadOrderCount = ThreadOrder.Count;
                     }
 
-                    ScanDue = !AgingDue && (Self.WakeupScanRequired || SchedulerRefreshRequested || WakeSignal.Current != LastScannedWakeEpoch || HostWorkFinished);
+                    ScanDue = !AgingDue && (Self.WakeupScanRequired || SchedulerRefreshRequested || WakeSignal.Current != LastScannedWakeEpoch || HostWorkFinished
+                        || ElapsedPerformanceCounts >= EarliestWaitDeadline);
                 }
 
                 if (AgingDue)

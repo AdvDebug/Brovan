@@ -105,7 +105,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
 
             Waiters.RemoveAll(static Waiter => !Waiter.IsLive);
             DxgkKeyedMutexWait Wait = new() { Taker = Taker, Key = WantedKey, FenceValuePtr = FenceValuePtr };
-            Instance.WinHelper.ParkForIoRequest(Wait, Instance.WinHelper.ParseRelativeDeadlineMs(Timeout));
+            Instance.WinHelper.ParkForIoRequest(Wait, Instance.WinHelper.Deadline100ns(Timeout));
             Waiters.Add(Wait);
             return NTSTATUS.STATUS_PENDING;
         }

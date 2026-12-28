@@ -443,14 +443,14 @@ namespace Brovan.Core.Emulation
             if (Shared != 0)
                 return SharedObjectClient.Wait(this, Thread, State, WaitAll, Alertable, Timeout, State.WaitObjectCount - Shared, WakeMask);
 
-            long Deadline = WinHelper.ParseRelativeDeadlineMs(Timeout);
-            if (Deadline == EmulatedTickCount64)
+            long Deadline = WinHelper.Deadline100ns(Timeout);
+            if (IsDeadlineExpired(Deadline, ElapsedPerformanceCounts))
             {
                 State.ClearWaitObjects();
                 return NTSTATUS.STATUS_TIMEOUT;
             }
 
-            return WinHelper.ParkUntil(Thread, Deadline, Alertable, WindowsWaitKind.Objects, WaitAll);
+            return WinHelper.ParkUntil100ns(Thread, Deadline, Alertable, WindowsWaitKind.Objects, WaitAll);
         }
 
         // Runs under SchedulerLock. A wait that has its objects and did not mark them yet starts again.
@@ -490,7 +490,7 @@ namespace Brovan.Core.Emulation
                 return WaitStatus;
             }
 
-            if (IsEmulatedDeadlineExpired(Thread.WaitDeadline))
+            if (IsDeadlineExpired(Thread.WaitDeadline100ns, ElapsedPerformanceCounts))
             {
                 WinHelper.ClearWaitState(Thread);
                 return NTSTATUS.STATUS_TIMEOUT;
@@ -568,25 +568,19 @@ namespace Brovan.Core.Emulation
             if (!Timer.Active)
                 return false;
 
-            long Now = EmulatedTickCount64;
-            if (Now < Timer.DueTick)
+            long Now = ElapsedPerformanceCounts;
+            if (Now < Timer.Due100ns)
                 return false;
 
             bool WasSignaled = Timer.Signaled;
             Timer.Signaled = true;
             QueueTimerApc(Timer);
 
-            if (Timer.PeriodMilliseconds > 0)
+            if (Timer.Period100ns > 0)
             {
-                long Period = Timer.PeriodMilliseconds;
-                long Next = Timer.DueTick;
-                do
-                {
-                    Next += Period;
-                }
-                while (Next <= Now);
-
-                Timer.DueTick = Next;
+                long Period = Timer.Period100ns;
+                long Missed = (Now - Timer.Due100ns) % Period;
+                Timer.Due100ns = AddInterval(Now, Period - Missed);
             }
             else
             {
@@ -640,7 +634,7 @@ namespace Brovan.Core.Emulation
 
                 if (Timer.Active)
                 {
-                    NextDue = Math.Min(NextDue, Timer.DueTick);
+                    NextDue = Math.Min(NextDue, Timer.Due100ns);
                     continue;
                 }
 
@@ -675,7 +669,7 @@ namespace Brovan.Core.Emulation
         internal bool IsWindowsTimerDue => WindowsTimerDelayMs == HostWorkDelay.Due;
 
         internal int WindowsTimerDelayMs => Volatile.Read(ref EarliestWindowsTimerDue) is long Due and not long.MaxValue
-            ? HostWorkDelay.Until(Due, EmulatedTickCount64)
+            ? DelayMilliseconds(Due - ElapsedPerformanceCounts)
             : HostWorkDelay.Quiet;
 
         internal bool RefreshWindowsTimersAndWakeWaiters()
@@ -702,7 +696,11 @@ namespace Brovan.Core.Emulation
             using (SchedulerLock.EnterScope())
             {
                 if (TimerDueInvalidations == Invalidations)
+                {
+                    if (NextDue != EarliestWindowsTimerDue && IdleWorkers != 0 && NextDue - ElapsedPerformanceCounts < TimeSpan.TicksPerMillisecond)
+                        WakeSignal.KickSweep();
                     Volatile.Write(ref EarliestWindowsTimerDue, NextDue);
+                }
             }
 
             return WokeThread;
@@ -716,7 +714,7 @@ namespace Brovan.Core.Emulation
             if (WinHelper == null)
                 return false;
 
-            long Now = EmulatedTickCount64;
+            long Now = ElapsedPerformanceCounts;
             long BestDelta = long.MaxValue;
             bool HasCompletionPacketWaiter = false;
 
@@ -752,7 +750,7 @@ namespace Brovan.Core.Emulation
                 if (!Timer.Active)
                     continue;
 
-                long Delta = Timer.DueTick - Now;
+                long Delta = Timer.Due100ns - Now;
                 if (Timer.ApcThread != null)
                     BestDelta = Math.Min(BestDelta, Math.Max(Delta, 1));
                 else if ((HasHandleWaiter || HasWorkerFactoryTimerWaiter) && !Timer.Signaled && Delta > 0 && Delta < BestDelta)
@@ -762,10 +760,7 @@ namespace Brovan.Core.Emulation
             if (BestDelta == long.MaxValue)
                 return false;
 
-            long Clamped = BestDelta > MaxSleepMs ? MaxSleepMs : BestDelta;
-            SleepMs = (int)Clamped;
-            if (SleepMs < 1)
-                SleepMs = 1;
+            SleepMs = Math.Clamp(DelayMilliseconds(BestDelta), 1, MaxSleepMs);
 
             return true;
         }
@@ -963,7 +958,7 @@ namespace Brovan.Core.Emulation
             return Reserved.Count > 0;
         }
 
-        internal bool TrySatisfyThreadWait(EmulatedThread Thread) => TrySatisfyThreadWait(Thread, EmulatedTickCount64);
+        internal bool TrySatisfyThreadWait(EmulatedThread Thread) => TrySatisfyThreadWait(Thread, ElapsedPerformanceCounts);
 
         // A wait that can be filed stays unsatisfiable until an object signals, an alert comes or the deadline passes.
         internal bool CanSkipWaitCheck(EmulatedThread Thread, long Now)
@@ -973,7 +968,7 @@ namespace Brovan.Core.Emulation
             if (State == null || !State.WaitCheckedFileable || State.WaitCheckedGeneration != Thread.WaitGeneration)
                 return false;
 
-            return !IsDeadlineExpired(Thread.WaitDeadline, Now) && !WaitObjectSignalledSince(State, State.WaitCheckedEpoch) && !IsAlerted(State);
+            return !IsDeadlineExpired(Thread.WaitDeadline100ns, Now) && !WaitObjectSignalledSince(State, State.WaitCheckedEpoch) && !IsAlerted(State);
         }
 
         private static bool IsAlerted(WindowsThreadState State) => State.WaitKind == WindowsWaitKind.Alert && State.AlertByThreadIdPending;
@@ -1083,7 +1078,7 @@ namespace Brovan.Core.Emulation
                 return false;
             }
 
-            if (Thread.WaitDeadline != -1)
+            if (Thread.WaitDeadline100ns != -1)
                 AddFiledDeadline(Thread, State);
 
             return true;
@@ -1092,7 +1087,7 @@ namespace Brovan.Core.Emulation
         private bool IsWaitFileable(EmulatedThread Thread, WindowsThreadState State, long Now) =>
             State.WaitCheckedFileable && State.WaitCheckedGeneration == Thread.WaitGeneration
             && Thread.State == EmulatedThreadState.Waiting && Thread.WaitActive && Thread.HostWorker == -1
-            && !IsDeadlineExpired(Thread.WaitDeadline, Now) && !IsAlerted(State) && !Guest.HasPendingGuestWork(this, Thread);
+            && !IsDeadlineExpired(Thread.WaitDeadline100ns, Now) && !IsAlerted(State) && !Guest.HasPendingGuestWork(this, Thread);
 
         internal void UnfileWait(EmulatedThread Thread)
         {
@@ -1151,7 +1146,7 @@ namespace Brovan.Core.Emulation
                 Array.Resize(ref FiledDeadlineHeap, Math.Max(16, FiledDeadlineCount * 2));
 
             int Index = FiledDeadlineCount++;
-            FiledDeadlineHeap[Index] = new FiledDeadline { Deadline = Thread.WaitDeadline, Thread = Thread };
+            FiledDeadlineHeap[Index] = new FiledDeadline { Deadline = Thread.WaitDeadline100ns, Thread = Thread };
             State.FiledDeadlineIndex = Index;
             SiftFiledDeadline(Index);
         }
@@ -1403,7 +1398,7 @@ namespace Brovan.Core.Emulation
                             return false;
                         }
 
-                        if (!IsDeadlineExpired(Thread.WaitDeadline, Now))
+                        if (!IsDeadlineExpired(Thread.WaitDeadline100ns, Now))
                             return false;
 
                         State.IoRequest.Finish(NTSTATUS.STATUS_TIMEOUT);
@@ -1517,7 +1512,7 @@ namespace Brovan.Core.Emulation
 
         private bool TrySatisfyMessageObjects(EmulatedThread Thread, WindowsThreadState State, long Now)
         {
-            if (IsDeadlineExpired(Thread.WaitDeadline, Now) && !IsDeadlineExpired(State.MsgWaitTimeout, Now))
+            if (IsDeadlineExpired(Thread.WaitDeadline100ns, Now) && !IsDeadlineExpired(DeadlineFromMilliseconds(State.MsgWaitTimeout), Now))
                 Thread.WaitDeadline = Win32kHelper.GetMsgWaitDeadline(this, Thread.ThreadId, State.MsgWaitMask, State.MsgWaitTimeout);
 
             bool MessageReady = Win32kHelper.HasQueuedInputEvent(this, State.MsgWaitMask, Thread.ThreadId, DrainHost: false);
@@ -1551,7 +1546,7 @@ namespace Brovan.Core.Emulation
 
         private bool TimedOutBy(EmulatedThread Thread, long Now)
         {
-            if (!IsDeadlineExpired(Thread.WaitDeadline, Now))
+            if (!IsDeadlineExpired(Thread.WaitDeadline100ns, Now))
                 return false;
 
             Thread.WaitTimedOut = true;

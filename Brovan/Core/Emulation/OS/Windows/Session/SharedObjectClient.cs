@@ -824,7 +824,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (HoldsProcess)
                 _processWaits++;
             long NextTimer = WakeMask is uint Mask ? Win32kHelper.GetMsgWaitDeadline(Instance, Thread.ThreadId, Mask, -1) : -1;
-            if (!Instance.WinHelper.TryParkForIoRequest(Parked, Alertable, NextTimer))
+            if (!Instance.WinHelper.TryParkForIoRequest(Parked, Alertable, BinaryEmulator.DeadlineFromMilliseconds(NextTimer)))
             {
                 RemoveWait(Parked);
                 return NTSTATUS.STATUS_USER_APC;

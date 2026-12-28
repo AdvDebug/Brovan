@@ -600,7 +600,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             Connection.ConnectWait = Wait;
             Enqueue(Instance, ConnectionPort, Request);
-            Instance.WinHelper.ParkForIoRequest(Wait, Instance.WinHelper.ParseRelativeDeadlineMs(Timeout));
+            Instance.WinHelper.ParkForIoRequest(Wait, Instance.WinHelper.Deadline100ns(Timeout));
             return NTSTATUS.STATUS_PENDING;
         }
 
@@ -1602,7 +1602,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!WaitsForReply)
                 return NTSTATUS.STATUS_SUCCESS;
 
-            Instance.WinHelper.ParkForIoRequest(Message.ReplyWait, Instance.WinHelper.ParseRelativeDeadlineMs(Timeout));
+            Instance.WinHelper.ParkForIoRequest(Message.ReplyWait, Instance.WinHelper.Deadline100ns(Timeout));
             return NTSTATUS.STATUS_PENDING;
         }
 
@@ -1954,8 +1954,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Queue.CompletionPort != null || WaitSemaphore != null)
                 return NTSTATUS.STATUS_UNSUCCESSFUL;
 
-            long Deadline = Instance.WinHelper.ParseRelativeDeadlineMs(Timeout);
-            if (Deadline == Instance.EmulatedTickCount64)
+            long Deadline = Instance.WinHelper.Deadline100ns(Timeout);
+            if (BinaryEmulator.IsDeadlineExpired(Deadline, Instance.ElapsedPerformanceCounts))
                 return NTSTATUS.STATUS_TIMEOUT;
 
             Queue.Receivers.RemoveAll(Receiver => !Receiver.IsLive);

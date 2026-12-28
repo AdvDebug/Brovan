@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using Brovan.Core.Helpers;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
 namespace Brovan.Core.Emulation
@@ -33,7 +34,26 @@ namespace Brovan.Core.Emulation
 
         // Ends the sweeper's wait for its next tick. Spin count 0, so the wait blocks at once and the tick stays on time while guest
         // processors load the cores.
-        internal readonly ManualResetEventSlim SweepKick = new(false, 0);
+        private readonly ManualResetEventSlim SweepKick = new(false, 0);
+        private volatile HostDeadlineWait? Sleeper;
+
+        internal void BeginRun() => Sleeper = new HostDeadlineWait();
+
+        internal void EndRun()
+        {
+            Sleeper?.Dispose();
+            Sleeper = null;
+        }
+
+        internal void KickSweep()
+        {
+            SweepKick.Set();
+            Sleeper?.Interrupt();
+        }
+
+        internal void ResetSweep() => SweepKick.Reset();
+
+        internal bool WaitForSweep(int Milliseconds, long Left) => Sleeper!.Wait(SweepKick, Left, Milliseconds);
 
         public long Current => Volatile.Read(ref Counter);
 
@@ -61,12 +81,15 @@ namespace Brovan.Core.Emulation
                 if (KicksSweeper)
                 {
                     Interlocked.Increment(ref KickCounter);
-                    SweepKick.Set();
+                    KickSweep();
                 }
             }
 
             if (Volatile.Read(ref Sleeping) != 0)
+            {
                 Gate.Set();
+                Sleeper?.Interrupt();
+            }
 
             return Epoch;
         }
@@ -80,11 +103,11 @@ namespace Brovan.Core.Emulation
         }
 
         // One waiter at a time. False when the counter had already moved.
-        public bool WaitPast(long Observed, int Milliseconds) => WaitWhileUnchanged(ref Counter, Observed, Milliseconds);
+        public bool WaitPast(long Observed, int Milliseconds, long Left = long.MaxValue) => WaitWhileUnchanged(ref Counter, Observed, Milliseconds, Left);
 
-        public bool WaitPastHost(long ObservedHost, int Milliseconds) => WaitWhileUnchanged(ref HostCounter, ObservedHost, Milliseconds);
+        public bool WaitPastHost(long ObservedHost, int Milliseconds, long Left = long.MaxValue) => WaitWhileUnchanged(ref HostCounter, ObservedHost, Milliseconds, Left);
 
-        private bool WaitWhileUnchanged(ref long Count, long Observed, int Milliseconds)
+        private bool WaitWhileUnchanged(ref long Count, long Observed, int Milliseconds, long Left)
         {
             Gate.Reset();
             Interlocked.Exchange(ref Sleeping, 1);
@@ -95,7 +118,8 @@ namespace Brovan.Core.Emulation
                 while (BumpEndedLastWait && !Gate.IsSet && Spinner.Count < SpinsAfterBump)
                     Spinner.SpinOnce(sleep1Threshold: -1);
 
-                BumpEndedLastWait = Gate.Wait(Milliseconds);
+                BumpEndedLastWait = Gate.IsSet || (Left < Milliseconds * TimeSpan.TicksPerMillisecond && Sleeper is HostDeadlineWait Fine
+                    ? Fine.Wait(Gate, Left, Milliseconds) : Gate.Wait(Milliseconds));
             }
 
             Volatile.Write(ref Sleeping, 0);
@@ -218,7 +242,13 @@ namespace Brovan.Core.Emulation
         public void NewWaitGeneration() => WaitGeneration++;
 
         public bool WaitAll;
-        public long WaitDeadline;
+        internal long WaitDeadline100ns;
+        public long WaitDeadline
+        {
+            get => WaitDeadline100ns < 0 || WaitDeadline100ns == long.MaxValue
+                ? WaitDeadline100ns : WaitDeadline100ns / TimeSpan.TicksPerMillisecond;
+            set => WaitDeadline100ns = BinaryEmulator.DeadlineFromMilliseconds(value);
+        }
         public bool WaitTimedOut;
         public int WaitSatisfiedIndex = -1;
         // Satisfied by a waker while another worker ran the thread. That worker completes it.

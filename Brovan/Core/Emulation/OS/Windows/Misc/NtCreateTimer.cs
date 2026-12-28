@@ -61,7 +61,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Period != 0 && Period < NtQueryTimerResolution.FinestResolution)
                 Period = NtQueryTimerResolution.FinestResolution;
 
-            ArmTimer(Instance, Timer, Instance.WinHelper.TimeoutToMilliseconds(Due), WinSysHelper.IntervalToMilliseconds(Period), out _);
+            ArmTimer(Instance, Timer, Due, Period, out _);
             return NTSTATUS.STATUS_SUCCESS;
         }
 
@@ -128,25 +128,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        public static void ArmTimer(BinaryEmulator Instance, WinTimer Timer, long DueMilliseconds, long PeriodMilliseconds, out bool WasSignaled)
+        public static void ArmTimer(BinaryEmulator Instance, WinTimer Timer, long DueTime, long Period100ns, out bool WasSignaled)
         {
             using RankedLock.Scope StateScope = Timer.EnterStateScope();
             WasSignaled = Timer.Signaled;
             Timer.Signaled = false;
             Timer.Active = true;
             ListTimer(Instance, Timer);
-            Timer.DueTick = Instance.CreateEmulatedDeadlineMilliseconds(DueMilliseconds);
-            Timer.PeriodMilliseconds = PeriodMilliseconds;
+            Timer.Due100ns = Timer is WinIRTimer { HasHighResolution: true }
+                ? Instance.WinHelper.Deadline100ns(DueTime, NtQueryTimerResolution.FinestResolution) : Instance.WinHelper.Deadline100ns(DueTime);
+            Timer.Period100ns = Period100ns;
             Instance.InvalidateWindowsTimerDue();
 
-            if (DueMilliseconds == 0)
+            if (Timer.Due100ns <= Instance.ElapsedPerformanceCounts)
             {
                 Timer.Signaled = true;
                 Instance.QueueTimerApc(Timer);
-                if (Timer.PeriodMilliseconds == 0)
+                if (Timer.Period100ns == 0)
                     Timer.Active = false;
                 else
-                    Timer.DueTick = Instance.CreateEmulatedDeadlineMilliseconds(Timer.PeriodMilliseconds);
+                    Timer.Due100ns = BinaryEmulator.AddInterval(Instance.ElapsedPerformanceCounts, Period100ns);
 
                 if (Instance.WakeWaitersForObject(Timer) || Instance.HasWaiters(Timer))
                     Instance.LimitSliceAfterWake();

@@ -4274,8 +4274,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         public uint Attributes;
         public TIMER_TYPE TimerType = TIMER_TYPE.SynchronizationTimer;
         public bool Active;
-        public long DueTick;
-        public long PeriodMilliseconds;
+        public long Due100ns;
+        public long Period100ns;
 
         // On WinSysHelper.ArmedTimers.
         internal bool Listed;
@@ -4325,6 +4325,9 @@ namespace Brovan.Core.Emulation.OS.Windows
     public sealed class WinIRTimer : WinTimer
     {
         public const uint IRTimerAttribute = 2;
+        // CreateWaitableTimerExW gives it for CREATE_WAITABLE_TIMER_HIGH_RESOLUTION.
+        private const uint HighResolutionAttribute = 4;
+        internal bool HasHighResolution => (Attributes & HighResolutionAttribute) != 0;
         public const uint NotificationAttribute = 0x80000000;
     }
 

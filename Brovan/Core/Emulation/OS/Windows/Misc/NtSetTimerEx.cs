@@ -57,9 +57,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             Instance.RefreshTimerState(Timer);
-            long DueMilliseconds = Helper.TimeoutToMilliseconds(DueTime);
             NtTimerHelpers.SetTimerApc(Instance, Timer, ApcRoutine, ApcContext);
-            NtTimerHelpers.ArmTimer(Instance, Timer, DueMilliseconds, Period, out bool WasSignaled);
+            NtTimerHelpers.ArmTimer(Instance, Timer, DueTime, Period * NtTimerHelpers.IntervalsPerMillisecond, out bool WasSignaled);
             return NtTimerHelpers.WritePreviousState(Instance, PreviousStatePtr, WasSignaled);
         }
     }

@@ -136,8 +136,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Removed > 0)
                 return NTSTATUS.STATUS_SUCCESS;
 
-            long Deadline = Factory.Timeout == 0 ? -1 : Instance.WinHelper.ParseRelativeDeadlineMs(Factory.Timeout);
-            if (Factory.Timeout != 0 && Deadline == Instance.EmulatedTickCount64)
+            long Deadline = Factory.Timeout == 0 ? -1 : Instance.WinHelper.Deadline100ns(Factory.Timeout);
+            if (BinaryEmulator.IsDeadlineExpired(Deadline, Instance.ElapsedPerformanceCounts))
                 return NTSTATUS.STATUS_TIMEOUT;
 
             State.WorkerFactoryReservedEntries?.Clear();
@@ -145,7 +145,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             State.WorkerFactoryMiniPackets = MiniPackets;
             State.WorkerFactoryPacketsReturned = PacketsReturnedPtr;
             State.WorkerFactoryMaxPackets = Count;
-            return Instance.WinHelper.ParkUntil(Thread, Deadline, false, WindowsWaitKind.WorkerFactory);
+            return Instance.WinHelper.ParkUntil100ns(Thread, Deadline, false, WindowsWaitKind.WorkerFactory);
         }
     }
 }

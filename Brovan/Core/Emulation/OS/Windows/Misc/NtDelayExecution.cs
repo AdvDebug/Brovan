@@ -35,13 +35,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
             long Interval = unchecked((long)CapturedInterval);
-            long DelayMs = Instance.WinHelper.TimeoutToMilliseconds(Interval);
+            long Deadline = Instance.WinHelper.Deadline100ns(Interval);
 
             using RankedLock.Scope SchedulerScope = Instance.SchedulerLock.EnterScope();
             if (Instance.WinHelper.TryEndWaitWithUserApc(Thread, Alertable))
                 return NTSTATUS.STATUS_USER_APC;
 
-            if (DelayMs <= 0)
+            if (Interval >= 0 && Deadline <= Instance.ElapsedPerformanceCounts)
             {
                 // NT returns the yield's status for a zero interval (KeDelayExecutionThread).
                 NTSTATUS Status = NtYieldExecution.Yield(Instance, Thread);
@@ -51,7 +51,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Instance.WinHelper.HasPendingConnectReplies && Instance.KernelLockCovered)
                 AlpcMessaging.DeliverConnectReplies(Instance, Thread.ThreadId);
 
-            return Instance.WinHelper.ParkUntil(Thread, Instance.CreateEmulatedDeadlineMilliseconds(DelayMs), Alertable, WindowsWaitKind.Timeout);
+            return Instance.WinHelper.ParkUntil100ns(Thread, Deadline, Alertable, WindowsWaitKind.Timeout);
         }
     }
 }

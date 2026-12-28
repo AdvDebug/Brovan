@@ -2569,8 +2569,8 @@ namespace Brovan
                     Console.WriteLine($"TimerId:         {Timer.TimerId}");
                     Console.WriteLine($"Signaled:        {Timer.Signaled}");
                     Console.WriteLine($"Active:          {Timer.Active}");
-                    Console.WriteLine($"DueTick:         {Timer.DueTick}");
-                    Console.WriteLine($"PeriodMs:        {Timer.PeriodMilliseconds}");
+                    Console.WriteLine($"DueMs:           {Timer.Due100ns / (double)TimeSpan.TicksPerMillisecond}");
+                    Console.WriteLine($"PeriodMs:        {Timer.Period100ns / (double)TimeSpan.TicksPerMillisecond}");
                     break;
                 case WinRegKey RegKey:
                     Console.WriteLine($"FullPath:        {RegKey.FullPath}");

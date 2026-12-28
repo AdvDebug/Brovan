@@ -742,7 +742,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Wait == null)
                     return NTSTATUS.STATUS_SUCCESS;
 
-                Instance.WinHelper.ParkForIoRequest(Wait, Instance.WinHelper.ParseRelativeDeadlineMs(Timeout));
+                Instance.WinHelper.ParkForIoRequest(Wait, Instance.WinHelper.Deadline100ns(Timeout));
                 return NTSTATUS.STATUS_PENDING;
             }
             finally
@@ -807,7 +807,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Message.ReplyWait == null)
                 return NTSTATUS.STATUS_SUCCESS;
 
-            Instance.WinHelper.ParkForIoRequest(Message.ReplyWait, Instance.WinHelper.ParseRelativeDeadlineMs(Timeout));
+            Instance.WinHelper.ParkForIoRequest(Message.ReplyWait, Instance.WinHelper.Deadline100ns(Timeout));
             return NTSTATUS.STATUS_PENDING;
         }
 

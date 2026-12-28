@@ -55,8 +55,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Timer.Active)
                 return -(long)Instance.WinHelper.KuserSharedData.CurrentInterruptTime;
 
-            long Milliseconds = Timer.DueTick - Instance.EmulatedTickCount64;
-            return Milliseconds > long.MaxValue / NtTimerHelpers.IntervalsPerMillisecond ? long.MaxValue : Milliseconds * NtTimerHelpers.IntervalsPerMillisecond;
+            return Timer.Due100ns - Instance.ElapsedPerformanceCounts;
         }
     }
 }

@@ -102,7 +102,13 @@ namespace Brovan.Core.Helpers
             if (_event != null)
                 return _event.WaitOne(Milliseconds) ? CrossProcessWakeResult.Woken : CrossProcessWakeResult.TimedOut;
 
-            long End = Stopwatch.GetTimestamp() + Milliseconds * Stopwatch.Frequency / 1000;
+            return WaitForWord(_word, Expected, Milliseconds * Stopwatch.Frequency / 1000, out Error);
+        }
+
+        internal static CrossProcessWakeResult WaitForWord(uint* Word, uint Expected, long Ticks, out string? Error)
+        {
+            Error = null;
+            long End = Stopwatch.GetTimestamp() + Ticks;
             long* Timeout = stackalloc long[2];
             while (true)
             {
@@ -113,7 +119,7 @@ namespace Brovan.Core.Helpers
                 Timeout[0] = Left / Stopwatch.Frequency;
                 Timeout[1] = Left % Stopwatch.Frequency * 1_000_000_000 / Stopwatch.Frequency;
 
-                long Result = NativeUnixImports.Syscall(FutexNumber, (long)_word, FutexWait, Expected, (long)Timeout, 0, 0);
+                long Result = NativeUnixImports.Syscall(FutexNumber, (long)Word, FutexWait, Expected, (long)Timeout, 0, 0);
                 if (Result == 0)
                     return CrossProcessWakeResult.Woken;
 
@@ -152,7 +158,13 @@ namespace Brovan.Core.Helpers
                 }
             }
 
-            if (NativeUnixImports.Syscall(FutexNumber, (long)_word, FutexWake, int.MaxValue, 0, 0, 0) >= 0)
+            return WakeWord(_word, out Error);
+        }
+
+        internal static bool WakeWord(uint* Word, out string? Error)
+        {
+            Error = null;
+            if (NativeUnixImports.Syscall(FutexNumber, (long)Word, FutexWake, int.MaxValue, 0, 0, 0) >= 0)
                 return true;
 
             Error = $"futex wake errno {Marshal.GetLastPInvokeError()}";
