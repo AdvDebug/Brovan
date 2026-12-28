@@ -47,9 +47,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (SemaphoreInformation == 0 || !Instance.IsRegionMapped(SemaphoreInformation, RequiredSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            WinSemaphore Semaphore = Instance.WinHelper.GetSemaphoreByHandle(SemaphoreHandle, AccessMask.SemaphoreQueryState);
-            if (Semaphore == null)
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+            NTSTATUS Status = Instance.WinHelper.ReferenceObjectByHandle(SemaphoreHandle, AccessMask.SemaphoreQueryState, out WinSemaphore Semaphore);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
 
             if (Semaphore.Shared is SharedEventKey Shared)
                 return SharedObjectClient.QuerySemaphore(Instance, Shared, (Count, Maximum) => Write(Instance, SemaphoreInformation, Count, Maximum));

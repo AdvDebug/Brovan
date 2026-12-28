@@ -34,9 +34,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ReturnLength != 0 && !Instance.IsRegionMapped(ReturnLength, 4))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
-            WinMutex Mutex = Instance.WinHelper.GetMutexByHandle(MutantHandle, AccessMask.MutantQueryState);
-            if (Mutex == null)
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+            NTSTATUS Status = Instance.WinHelper.ReferenceObjectByHandle(MutantHandle, AccessMask.MutantQueryState, out WinMutex Mutex);
+            if (Status != NTSTATUS.STATUS_SUCCESS)
+                return Status;
 
             uint RequiredSize;
             if (MutantInformationClass == MUTANT_INFORMATION_CLASS.MutantBasicInformation)
