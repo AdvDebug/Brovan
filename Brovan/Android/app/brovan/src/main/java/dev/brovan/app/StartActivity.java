@@ -285,6 +285,7 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
             case ClientSession.SIGNING_IN:
                 return 1;
             case ClientSession.CHECKING:
+            case ClientSession.PREPARING:
                 return 2;
             case ClientSession.LAUNCHING:
             case ClientSession.RUNNING:
@@ -380,6 +381,8 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
                 return slow ? R.string.start_still_signing_in : R.string.start_signing_in;
             case ClientSession.CHECKING:
                 return slow ? R.string.start_still_checking : R.string.start_checking;
+            case ClientSession.PREPARING:
+                return R.string.start_preparing;
             case ClientSession.LAUNCHING:
             case ClientSession.RUNNING:
                 return hasLogo || bannerOnly ? R.string.start_launching : R.string.start_launching_game;
@@ -393,6 +396,11 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
             return getString(R.string.start_update_line, session.doneKb() >> 10, session.totalKb() >> 10);
         }
         String time = clockText(session.elapsedMs());
+        if (ClientSession.PREPARING.equals(session.step())) {
+            String setup = session.setup();
+            return setup.isEmpty() ? getString(R.string.start_preparing_line, time)
+                    : getString(R.string.start_preparing_named, setup, time);
+        }
         if (slow) {
             return getString(R.string.start_time_slow, time);
         }

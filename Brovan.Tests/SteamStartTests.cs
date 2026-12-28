@@ -114,6 +114,7 @@ namespace Brovan.Tests
             [2026-12-28 00:49:04] GameAction [AppID 977400, ActionID 1] : LaunchApp changed task to ShowInterstitials with ""
             [2026-12-28 00:49:04] GameAction [AppID 977400, ActionID 1] : LaunchApp waiting for user response to ShowInterstitials ""
             """;
+        private const string Preparing = "[2026-12-28 03:03:55] GameAction [AppID 977400, ActionID 1] : LaunchApp changed task to RunningInstallScript with \"\"";
         private const string SavesDiffer = """
             [2026-12-28 00:48:58] GameAction [AppID 977400, ActionID 1] : LaunchApp changed task to SynchronizingCloud with ""
             [2026-12-28 00:48:59] GameAction [AppID 977400, ActionID 1] : LaunchApp waiting for user response to SynchronizingCloud ""
@@ -163,6 +164,8 @@ namespace Brovan.Tests
         {
             Assert.Equal((SteamNotice.None, 5000), (Read(0, connection: SignedIn, console: Checking).Notice, Read(0, connection: SignedIn, console: Checking).AgainMs));
             Assert.Equal(SteamNotice.Question, Read(5000, connection: SignedIn, console: Checking).Notice);
+            Assert.Equal((SteamStep.Checking, 2000), (Read(0, connection: SignedIn, console: Preparing).Step, Read(0, connection: SignedIn, console: Preparing).AgainMs));
+            Assert.Equal((SteamStep.Preparing, SteamNotice.None), (Read(120000, connection: SignedIn, console: Preparing).Step, Read(120000, connection: SignedIn, console: Preparing).Notice));
             Assert.Equal(SteamNotice.Saves, Read(5000, connection: SignedIn, console: SavesDiffer).Notice);
             Assert.Equal(SteamNotice.None, Read(5000, connection: SignedIn, console: Launching).Notice);
             Assert.Equal((SteamNotice.None, 4000), (Read(6000, connection: Up).Notice, Read(6000, connection: Up).AgainMs));
@@ -172,6 +175,11 @@ namespace Brovan.Tests
             Assert.Equal(SteamNotice.SignIn, Read(0, connection: Trying + "\n[..] [Logging On, 4, 3] [U:1:7] RecvMsgClientLogOnResponse() : [U:1:7] 'Invalid Password'").Notice);
             Assert.Equal(SteamNotice.Offline, Read(0, connection: Trying + "\n[..] Connectivity test: result=NoLAN (), prev=Unknown, in progress=0").Notice);
             Assert.Equal(SteamNotice.Slow, Read(60000, connection: SignedIn, console: Launching).Notice);
+            const string Action = "[2026-12-28 00:49:10] GameAction [AppID 977400, ActionID 1] : LaunchApp ";
+            string refused = Launching + "\n" + Action + "failed with AppError_51 with \"\"";
+            Assert.Equal(SteamNotice.Refused, Read(0, connection: SignedIn, console: refused).Notice);
+            Assert.Equal(SteamNotice.Refused, Read(0, connection: SignedIn, console: refused + "\n" + Action + "changed task to Completed with \"\"").Notice);
+            Assert.Equal(SteamNotice.None, Read(0, connection: SignedIn, console: refused + "\n" + Preparing.Replace("ActionID 1", "ActionID 2")).Notice);
             Assert.Equal((SteamNotice.None, 0), (Read(90000, connection: SignedIn, process: Playing).Notice, Read(90000, connection: SignedIn, process: Playing).AgainMs));
         }
 

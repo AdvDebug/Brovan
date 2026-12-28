@@ -17,6 +17,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -34,6 +35,7 @@ final class ClientSession {
     static final String UPDATING = "updating";
     static final String SIGNING_IN = "signingIn";
     static final String CHECKING = "checking";
+    static final String PREPARING = "preparing";
     static final String LAUNCHING = "launching";
     static final String RUNNING = "running";
     private static final String SAVING = "saving";
@@ -58,6 +60,8 @@ final class ClientSession {
     private static final String STEAM_FOLDER = "VirtualFS/C/Program Files (x86)/Steam";
     private static final String FILE = "session";
     private static final String QUIT_FILE = "quit";
+    private static final String SETUP_FILE = "setup";
+    private static final String SETUP_FOLDER = "/_CommonRedist/";
     private static final long ASK_DELAY_MS = 150;
     private static final long GONE_DELAY_MS = 2_000;
     private static final long FIRST_LOOK_MS = 15_000;
@@ -96,6 +100,7 @@ final class ClientSession {
     private boolean asking;
     private boolean askAgain;
     private boolean askedToShow;
+    private boolean prepared;
     private boolean gameEnded;
     private boolean closing;
     private boolean cancelled;
@@ -375,6 +380,7 @@ final class ClientSession {
 
     private void beginRun() throws IOException, JSONException {
         quitFile(context).delete();
+        setupFile(context).delete();
         String session = saved.optString("session");
         String kept = reservation != null ? reservation : library.reserveLaunch(programId);
         saved.put("token", library.beginRun(programId, 0, kept, session));
@@ -398,6 +404,7 @@ final class ClientSession {
         gameEnded = false;
         ClientSaveService.stopWhenDone();
         step = CHECKING;
+        prepared = false;
         notice = "";
         stamp = -1;
         begun = SystemClock.elapsedRealtime();
@@ -539,6 +546,7 @@ final class ClientSession {
             stampSince = SystemClock.elapsedRealtime();
         }
         step = reply.optString("step");
+        prepared |= PREPARING.equals(step);
         notice = reply.optString("notice");
         doneKb = reply.optLong("doneKb");
         totalKb = reply.optLong("totalKb");
@@ -625,11 +633,52 @@ final class ClientSession {
         }
     }
 
+    static void noteSetup(Context context, String session, String image) {
+        int at = image == null ? -1 : image.indexOf(SETUP_FOLDER);
+        if (at < 0 || session == null || !owns(context, session)) {
+            return;
+        }
+        String folder = image.substring(at + SETUP_FOLDER.length()).split("/", 2)[0];
+        try (FileOutputStream out = new FileOutputStream(setupFile(context))) {
+            out.write(setupName(folder).getBytes(StandardCharsets.UTF_8));
+        } catch (IOException unwritable) {
+            Log.w(TAG, "setup not noted: " + unwritable.getMessage());
+        }
+    }
+
+    private static String setupName(String folder) {
+        switch (folder.toLowerCase(Locale.ROOT)) {
+            case "vcredist":
+                return "Visual C++";
+            case "directx":
+                return "DirectX";
+            case "dotnet":
+                return ".NET Framework";
+            default:
+                return folder;
+        }
+    }
+
+    String setup() {
+        try {
+            return new String(Files.readAllBytes(setupFile(context).toPath()), StandardCharsets.UTF_8);
+        } catch (IOException none) {
+            return "";
+        }
+    }
+
+    private static File setupFile(Context context) {
+        return new File(file(context).getParentFile(), SETUP_FILE);
+    }
+
     private static File quitFile(Context context) {
         return new File(file(context).getParentFile(), QUIT_FILE);
     }
 
     void gameShown() {
+        if (prepared) {
+            return;
+        }
         try {
             library.recordClientStart(programId, saved.optString("token"), elapsedMs());
         } catch (IOException unwritable) {
@@ -739,6 +788,7 @@ final class ClientSession {
             main.post(() -> {
                 file(context).delete();
                 quitFile(context).delete();
+                setupFile(context).delete();
                 if (current == this) {
                     current = null;
                 }

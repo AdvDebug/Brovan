@@ -144,6 +144,8 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
                     settings.getIntExtra(PlayerActivity.EXTRA_DEPTH, 1));
         }
 
+        ClientSession.noteSetup(context, session, settings.getStringExtra(PlayerActivity.EXTRA_EXECUTABLE));
+
         BrovanNative.setSpawnHandler((image, arguments, workingDirectory, sessionId, spawnToken, depth) ->
                 GuestSpawner.spawn(context, new Intent().putExtras(spawnSettings), image, arguments, workingDirectory,
                         sessionId, spawnToken, depth));

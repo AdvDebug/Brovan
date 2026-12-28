@@ -12,6 +12,7 @@ namespace Brovan.Stores
         Updating,
         SigningIn,
         Checking,
+        Preparing,
         Launching,
         Running,
         Saving,
@@ -64,6 +65,8 @@ namespace Brovan.Stores
         // A Steam that remembers the player begins to sign in about 20 seconds after its start.
         private const int SyncSignInMs = 90_000;
         private const int SlowMs = 60_000;
+        private const int PreparingMs = 2_000;
+        private const int SlowPreparingMs = 600_000;
         // Steam begins to send a save some seconds after the game has ended.
         private const int CloudBeginsMs = 30_000;
         private const int NoCloudMs = 5_000;
@@ -223,6 +226,10 @@ namespace Brovan.Stores
                 return false;
             }
 
+            // Steam passes this task in every start, and stays in it while the setups of the game run.
+            if (step == SteamStep.Checking && task == "RunningInstallScript" && Reached(PreparingMs))
+                step = SteamStep.Preparing;
+
             if (step != SteamStep.Running)
             {
                 bool offline = step is SteamStep.Starting or SteamStep.Updating ? updateFailed
@@ -235,7 +242,7 @@ namespace Brovan.Stores
                     notice = task == "SynchronizingCloud" ? SteamNotice.Saves : SteamNotice.Question;
                 else if (step == SteamStep.SigningIn && (refused || (!tried && Reached(purpose == SteamPurpose.Sync ? SyncSignInMs : SignInMs))))
                     notice = SteamNotice.SignIn;
-                else if (Reached(SlowMs))
+                else if (Reached(step == SteamStep.Preparing ? SlowPreparingMs : SlowMs))
                     notice = SteamNotice.Slow;
             }
             return new SteamAnswer(step, notice, SteamCloud.None, false, null, done, total, stamp, until == 0 ? 0 : (int)(until - sameMs));

@@ -680,6 +680,9 @@
     <string name="start_still_signing_in">Still signing in</string>
     <string name="start_checking">Checking the game</string>
     <string name="start_still_checking">Still checking the game</string>
+    <string name="start_preparing">Installing what the game needs</string>
+    <string name="start_preparing_line">Only this first time \u00B7 %1$s</string>
+    <string name="start_preparing_named">%1$s \u00B7 only this first time \u00B7 %2$s</string>
     <string name="start_launching">Starting %1$s</string>
     <string name="start_launching_game">Starting the game</string>
     <string name="start_time_of">%1$s of about %2$s</string>
