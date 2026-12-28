@@ -151,7 +151,7 @@ namespace Brovan.Core.Emulation.OS.Windows
     internal static class ProcessInheritance
     {
         private const uint Magic = 0x48495642;
-        private const uint Version = 20;
+        private const uint Version = 21;
         private const int MaxEntries = 4096;
         private const int MaxMounts = 256;
         private const int MaxMountExclusions = 256;
@@ -486,6 +486,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Writer.Write(Magic);
             Writer.Write(Version);
+            WriteMounts(Writer);
             LogonPrivileges.Session.Write(Writer);
             Writer.Write(Std[0]);
             Writer.Write(Std[1]);
@@ -505,7 +506,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.Write(Ticket);
             Writer.Write(Background);
             WriteService(Writer, Service);
-            WriteMounts(Writer);
         }
 
         private static void WriteService(BinaryWriter Writer, ServiceAttempt Service)
@@ -607,6 +607,24 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static bool IsLaunched => GuestSession.SpawnToken != 0;
 
+        // Before the image path is resolved, because the image can lie in a directory that its creator mounted.
+        internal static void ApplyMounts()
+        {
+            if (!IsLaunched)
+                return;
+
+            try
+            {
+                using BinaryReader Reader = new BinaryReader(File.OpenRead(PathFor(GuestSession.SpawnToken)), Encoding.UTF8);
+                if (Reader.ReadUInt32() == Magic && Reader.ReadUInt32() == Version)
+                    ApplyMounts(Reader);
+            }
+            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException or FormatException or ArgumentException)
+            {
+                Utils.LogError($"[ProcessInheritance] Cannot read the mounted directories: {Error.Message}");
+            }
+        }
+
         // Returns the standard handles as the creator wrote them. An object need not have crossed.
         internal static ulong[] Apply(BinaryEmulator Emulator, WinSysHelper Helper, out byte[] Identity, out uint ParentProcessId)
         {
@@ -651,6 +669,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 if (Reader.ReadUInt32() != Magic || Reader.ReadUInt32() != Version)
                 {
                     Utils.LogError("[ProcessInheritance] The launch record has another format.");
+                    return Arrived;
+                }
+
+                if (!ApplyMounts(Reader))
+                {
+                    Utils.LogError("[ProcessInheritance] The mounted directories in the launch record are damaged.");
                     return Arrived;
                 }
 
@@ -700,12 +724,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Helper.RemoteThreads.TryAttach(Helper.RemoteThreads.InitialThread);
                 Helper.Background = Reader.ReadBoolean();
                 Helper.ServiceAttempt = ReadService(Reader);
-
-                if (!ApplyMounts(Reader))
-                {
-                    Utils.LogError("[ProcessInheritance] The mounted directories in the launch record are damaged.");
-                    return Arrived;
-                }
 
                 int Count = Reader.ReadInt32();
                 if (Count < 0 || Count > MaxEntries)

@@ -44,6 +44,7 @@ namespace Brovan.Core.Emulation
             if (Binary.FileFormat != BinaryFormat.PE && Guest is not Guests.WindowsGuest)
                 return Binary.Location;
 
+            ProcessInheritance.ApplyMounts();
             return GeneralHelper.IO.MountWindowsProgramDirectory(Binary.Location, WinSysHelper.CurrentUserProfile);
         }
 

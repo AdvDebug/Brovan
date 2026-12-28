@@ -168,7 +168,6 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
                 return startStatus;
             }
         }
-        // A spawned process resolves its image before its inherited mounts apply, so it mounts the program folder too.
         startStatus = BrovanNative.start(
                 settings.getStringExtra(PlayerActivity.EXTRA_EXECUTABLE),
                 arguments,
