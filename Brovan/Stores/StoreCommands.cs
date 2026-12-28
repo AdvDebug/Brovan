@@ -65,6 +65,21 @@ namespace Brovan.Stores
                     return Local(request, (_, steam) => Reply(writer => writer.WriteBoolean("owns", SteamHandover.IsSteamsOwn(steam, AppOf(request)))));
                 if (op == "clientProgress")
                     return Local(request, (_, steam) => ClientProgress(steam, request));
+                if (op == "clientInstalled")
+                    return Local(request, (_, steam) => Reply(writer => writer.WriteBoolean("installed", SteamHandover.Image(steam) != null)));
+                if (op == "clientPlace")
+                {
+                    return Local(request, (client, root) => Reply(writer => writer.WriteBoolean("installed",
+                        SteamClientFiles.Place(root, ClientFolder(request), SavedManifests(client, request), client.Manifests))));
+                }
+                if (op == "clientDiscard")
+                {
+                    return Local(request, (client, root) =>
+                    {
+                        SteamClientFiles.Discard(root, ClientFolder(request), SavedManifests(client, request), client.Manifests);
+                        return Reply(_ => { });
+                    });
+                }
                 if (op == "clientFinish")
                     return Local(request, (client, root) => FinishClient(client, root, request));
                 IStoreClient store;
@@ -417,6 +432,8 @@ namespace Brovan.Stores
             if (string.IsNullOrEmpty(install.Plan.LaunchExe))
                 return Failure(StoreFailure.Failed, "The store lists no program to start for this game.");
             StoreDownloads.Remember(DownloadKey(client, game), install);
+            bool needsClient = install.Plan.MayNeedSteam && client is SteamClient && Text(request, "client") is { } steam && IsFolder(steam)
+                && SteamHandover.Image(steam) == null;
             string root = Text(request, "root");
             InstallEstimate estimate = IsFolder(root)
                 ? StoreInstaller.Estimate(root, install.Plan, Convert.ToHexString(install.PlanDigest), client.Manifests,
@@ -426,7 +443,8 @@ namespace Brovan.Stores
             {
                 writer.WriteString("version", install.Version);
                 writer.WriteString("hash", install.BuildKey);
-                writer.WriteNumber("installBytes", install.Plan.InstallSize);
+                writer.WriteNumber("installBytes", install.DiskBytes ?? install.Plan.InstallSize);
+                writer.WriteBoolean("needsClient", needsClient);
                 writer.WriteNumber("downloadBytes", estimate?.DownloadBytes ?? install.Plan.DownloadSize);
                 writer.WriteNumber("extraBytes", estimate?.ExtraBytes ?? install.Plan.InstallSize);
                 writer.WriteBoolean("update", estimate?.Update ?? false);
@@ -720,6 +738,7 @@ namespace Brovan.Stores
                     writer.WriteNumber("exitCode", code);
                 writer.WriteNumber("doneKb", answer.DoneKb);
                 writer.WriteNumber("totalKb", answer.TotalKb);
+                writer.WriteBoolean("first", answer.First);
                 writer.WriteNumber("stamp", answer.Stamp);
                 writer.WriteNumber("again", answer.AgainMs);
             });

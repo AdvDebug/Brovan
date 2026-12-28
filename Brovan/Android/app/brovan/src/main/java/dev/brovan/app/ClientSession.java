@@ -18,6 +18,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Collections;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -33,6 +34,7 @@ final class ClientSession {
 
     static final String STARTING = "starting";
     static final String UPDATING = "updating";
+    static final String INSTALLING = "installing";
     static final String SIGNING_IN = "signingIn";
     static final String CHECKING = "checking";
     static final String PREPARING = "preparing";
@@ -95,6 +97,7 @@ final class ClientSession {
     private String reservation;
     private long doneKb;
     private long totalKb;
+    private boolean firstInstall;
     private int stamp = -1;
     private long stampSince = begun;
     private boolean asking;
@@ -284,6 +287,14 @@ final class ClientSession {
         return totalKb;
     }
 
+    boolean prepared() {
+        return prepared;
+    }
+
+    boolean firstInstall() {
+        return firstInstall;
+    }
+
     void listen(Listener value) {
         listener = value;
     }
@@ -305,8 +316,17 @@ final class ClientSession {
         }
     }
 
+    static boolean steamInstalled(Context context) {
+        try {
+            JSONObject request = new JSONObject(Collections.singletonMap("root", clientFolder(context).getAbsolutePath()));
+            return StoreAccounts.callWithoutAccount(StoreAccounts.STEAM, "clientInstalled", request).optBoolean("installed");
+        } catch (IOException unreadable) {
+            return false;
+        }
+    }
+
     // Android names the files folder through a link. The guest knows only the path behind it as its drive.
-    private static File clientFolder(Context context) throws IOException {
+    static File clientFolder(Context context) throws IOException {
         return new File(context.getFilesDir(), STEAM_FOLDER).getCanonicalFile();
     }
 
@@ -546,10 +566,11 @@ final class ClientSession {
             stampSince = SystemClock.elapsedRealtime();
         }
         step = reply.optString("step");
-        prepared |= PREPARING.equals(step);
+        prepared |= PREPARING.equals(step) || INSTALLING.equals(step);
         notice = reply.optString("notice");
         doneKb = reply.optLong("doneKb");
         totalKb = reply.optLong("totalKb");
+        firstInstall = reply.optBoolean("first");
         main.removeCallbacks(askLater);
         if (reply.optInt("again") > 0) {
             main.postDelayed(askLater, reply.optInt("again") + 1);

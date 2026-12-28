@@ -632,6 +632,16 @@
     <string name="install_no_space">Not enough space. Free up %1$s, then try again.</string>
     <string name="install_wifi_only">Wi-Fi only</string>
     <string name="install_note">Stored inside Brovan. Uninstalling Brovan removes the game.</string>
+    <string name="install_button_size">Install \u00B7 %1$s</string>
+    <string name="install_parts_game">Game</string>
+    <string name="install_parts_download">Download</string>
+    <string name="install_parts_steam_note">Installed once, for every game that needs it</string>
+    <string name="install_parts_total">%1$s once installed \u00B7 %2$s free</string>
+    <string name="install_agreement">By installing Steam you accept the\n%1$s</string>
+    <string name="install_agreement_name">Steam Subscriber Agreement</string>
+    <string name="steam_agreement_url" translatable="false">https://store.steampowered.com/subscriber_agreement/</string>
+    <string name="install_steam_note">Stored inside Brovan. Uninstalling Brovan removes Steam.</string>
+    <string name="install_steam_reason">%1$s starts through Steam. Steam is installed once, for every game that needs it.</string>
     <string name="install_untested">Not tested with Brovan yet.</string>
     <string name="downloads_finishing">Adding to your library…</string>
     <string name="store_launch_no_network">This game needs Full network access to sign in to Epic.</string>
@@ -676,6 +686,10 @@
     <string name="start_still_starting">Still starting Steam</string>
     <string name="start_updating">Steam is updating</string>
     <string name="start_update_line">%1$d of %2$d MB, then your game starts</string>
+    <string name="start_installing">Setting up Steam</string>
+    <string name="start_client_loading">This game starts through Steam, and Steam is still downloading.</string>
+    <string name="start_client_stopped">This game starts through Steam, and Steam did not finish downloading. Look in Downloads.</string>
+    <string name="start_client_missing">This game needs Steam. Start it once from Brovan to install Steam.</string>
     <string name="start_signing_in">Signing in</string>
     <string name="start_still_signing_in">Still signing in</string>
     <string name="start_checking">Checking the game</string>

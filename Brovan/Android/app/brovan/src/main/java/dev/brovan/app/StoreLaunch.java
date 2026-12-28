@@ -17,6 +17,8 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.widget.Toast;
 
+import androidx.appcompat.app.AppCompatActivity;
+
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -148,11 +150,25 @@ final class StoreLaunch {
             failed.accept(activity.getString(R.string.start_update_first));
         } else if (!fullNetwork(player)) {
             failed.accept(activity.getString(R.string.start_no_network));
+        } else if (!ClientSession.steamInstalled(activity)) {
+            offerClient(activity, program, failed);
         } else {
             ready.accept(StartActivity.intentFor(activity, program, player));
             return true;
         }
         return false;
+    }
+
+    private static void offerClient(Activity activity, Program program, Consumer<String> failed) {
+        StoreDownloads.Entry loading = StoreDownloads.findSteam(activity);
+        if (loading != null) {
+            failed.accept(activity.getString(loading.runnable() ? R.string.start_client_loading : R.string.start_client_stopped));
+        } else if (activity instanceof AppCompatActivity) {
+            InstallSheet.showSteam((AppCompatActivity) activity, new StoreAccounts(activity, WORKER), WORKER, new Library(activity),
+                    program.name(), () -> activity.startActivity(new Intent(activity, DownloadsActivity.class)));
+        } else {
+            failed.accept(activity.getString(R.string.start_client_missing));
+        }
     }
 
     static IBinder detach(Intent settings) {

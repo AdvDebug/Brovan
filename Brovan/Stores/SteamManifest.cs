@@ -30,9 +30,11 @@ namespace Brovan.Stores
 
         private sealed class ContainerReader : IManifestReader
         {
-            public InstallPlan Plan(byte[] manifest) => SteamManifests.Plan(Read(manifest));
+            public InstallPlan Plan(byte[] manifest) =>
+                SteamClientFiles.IsList(manifest) ? SteamClientFiles.Plan(manifest) : SteamManifests.Plan(Read(manifest));
 
-            public PlanInventory Inventory(byte[] manifest) => SteamManifests.Inventory(Read(manifest));
+            public PlanInventory Inventory(byte[] manifest) =>
+                SteamClientFiles.IsList(manifest) ? SteamClientFiles.Plan(manifest).Inventory() : SteamManifests.Inventory(Read(manifest));
         }
 
         private static StoreException Bad(string what) => new(StoreFailure.Failed, "The game's file list is damaged: " + what);
@@ -540,14 +542,29 @@ namespace Brovan.Stores
             }
         }
 
+        public static byte[] UnpackLzma(ReadOnlySpan<byte> data, int limit)
+        {
+            int size = data.Length < 22 ? -1 : BinaryPrimitives.ReadInt32LittleEndian(data[^6..]);
+            if (size < 0 || size > limit)
+                throw new InvalidDataException("An LZMA file has a bad size.");
+            byte[] output = new byte[size];
+            UnpackLzma(data, output);
+            return output;
+        }
+
+        private static void UnpackLzma(ReadOnlySpan<byte> data, Span<byte> output)
+        {
+            if (data.Length < 22 || !data.EndsWith("zv"u8) || BinaryPrimitives.ReadInt32LittleEndian(data[^6..]) != output.Length)
+                throw new InvalidDataException("An LZMA piece has a bad frame.");
+            LzmaDecoder.Decode(data.Slice(7, 5), data[12..^10], output);
+        }
+
         private static void Unpack(Memory<byte> stored, Span<byte> output)
         {
             ReadOnlySpan<byte> data = stored.Span;
             if (data.StartsWith("VZa"u8))
             {
-                if (data.Length < 22 || !data.EndsWith("zv"u8) || BinaryPrimitives.ReadInt32LittleEndian(data[^6..]) != output.Length)
-                    throw new InvalidDataException("An LZMA piece has a bad frame.");
-                LzmaDecoder.Decode(data.Slice(7, 5), data[12..^10], output);
+                UnpackLzma(data, output);
             }
             else if (data.StartsWith("VSZa"u8))
             {

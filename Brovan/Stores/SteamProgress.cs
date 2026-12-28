@@ -10,6 +10,7 @@ namespace Brovan.Stores
     {
         Starting,
         Updating,
+        Installing,
         SigningIn,
         Checking,
         Preparing,
@@ -53,7 +54,7 @@ namespace Brovan.Stores
 
     // Stamp changes with every line that says something new. AgainMs is when to ask again if no log changes, 0 for never.
     internal sealed record SteamAnswer(SteamStep Step, SteamNotice Notice, SteamCloud Cloud, bool Close, int? ExitCode, long DoneKb, long TotalKb,
-        int Stamp, int AgainMs);
+        int Stamp, int AgainMs, bool First = false);
 
     // Steam documents none of these lines. A line that is missing leaves the answer at the last step that was logged.
     internal static class SteamProgress
@@ -66,7 +67,8 @@ namespace Brovan.Stores
         private const int SyncSignInMs = 90_000;
         private const int SlowMs = 60_000;
         private const int PreparingMs = 2_000;
-        private const int SlowPreparingMs = 600_000;
+        // Steam writes nothing while it unpacks and while setups run.
+        private const int SlowInstallMs = 600_000;
         // Steam begins to send a save some seconds after the game has ended.
         private const int CloudBeginsMs = 30_000;
         private const int NoCloudMs = 5_000;
@@ -100,11 +102,27 @@ namespace Brovan.Stores
             long done = 0;
             long total = 0;
             bool updateFailed = false;
+            bool installing = false;
+            bool first = false;
             foreach (string line in logs.Bootstrap)
             {
                 if (line.Contains("] Startup - Steam Client launched", StringComparison.Ordinal))
                 {
-                    (done, total, updateFailed) = (0, 0, false);
+                    (done, total, updateFailed, installing) = (0, 0, false, false);
+                    stamp++;
+                }
+                else if (line.Contains("] Downloaded new manifest", StringComparison.Ordinal))
+                {
+                    first = line.Contains(" installed version 0,", StringComparison.Ordinal);
+                }
+                else if (line.Contains("] Extracting package", StringComparison.Ordinal) || line.Contains("] Installing update", StringComparison.Ordinal))
+                {
+                    installing = true;
+                    stamp++;
+                }
+                else if (line.Contains("] Update complete", StringComparison.Ordinal))
+                {
+                    (done, total, installing) = (0, 0, false);
                     stamp++;
                 }
                 else if (TryReadDownload(line, out long have, out long all))
@@ -214,6 +232,7 @@ namespace Brovan.Stores
                 : task is "CreatingProcess" or "WaitingGameWindow" or "Completed" ? SteamStep.Launching
                 : task != null || signedIn ? SteamStep.Checking
                 : up ? SteamStep.SigningIn
+                : installing ? SteamStep.Installing
                 : total > 0 ? SteamStep.Updating
                 : SteamStep.Starting;
             SteamNotice notice = SteamNotice.None;
@@ -232,7 +251,7 @@ namespace Brovan.Stores
 
             if (step != SteamStep.Running)
             {
-                bool offline = step is SteamStep.Starting or SteamStep.Updating ? updateFailed
+                bool offline = step is SteamStep.Starting or SteamStep.Updating or SteamStep.Installing ? updateFailed
                     : step == SteamStep.SigningIn && (noNetwork || failures >= ConnectFailures);
                 if (offline)
                     notice = SteamNotice.Offline;
@@ -242,10 +261,10 @@ namespace Brovan.Stores
                     notice = task == "SynchronizingCloud" ? SteamNotice.Saves : SteamNotice.Question;
                 else if (step == SteamStep.SigningIn && (refused || (!tried && Reached(purpose == SteamPurpose.Sync ? SyncSignInMs : SignInMs))))
                     notice = SteamNotice.SignIn;
-                else if (Reached(step == SteamStep.Preparing ? SlowPreparingMs : SlowMs))
+                else if (Reached(step is SteamStep.Preparing or SteamStep.Installing ? SlowInstallMs : SlowMs))
                     notice = SteamNotice.Slow;
             }
-            return new SteamAnswer(step, notice, SteamCloud.None, false, null, done, total, stamp, until == 0 ? 0 : (int)(until - sameMs));
+            return new SteamAnswer(step, notice, SteamCloud.None, false, null, done, total, stamp, until == 0 ? 0 : (int)(until - sameMs), first);
         }
 
         // Steam compares its saves with the cloud after every sign-in and sends what is newer here.

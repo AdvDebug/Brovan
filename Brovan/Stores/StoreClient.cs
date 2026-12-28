@@ -107,6 +107,9 @@ namespace Brovan.Stores
     {
         private readonly string _buildKey;
 
+        // What the installed files take, when that is not the size of the plan's files.
+        public long? DiskBytes { get; init; }
+
         public string BuildKey
         {
             get => _buildKey ?? Convert.ToHexString(PlanDigest);

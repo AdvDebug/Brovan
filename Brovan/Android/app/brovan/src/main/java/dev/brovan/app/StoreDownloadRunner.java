@@ -163,7 +163,11 @@ final class StoreDownloadRunner {
         }
         File root;
         try {
-            root = entry.root(library);
+            File folder = entry.root(library);
+            root = folder;
+            if (entry.isClient() && StoreUpdates.onLocal(() -> StoreUpdates.placeClient(context, entry, folder))) {
+                return;
+            }
             if (Library.filesChanging(root) || entry.changesInPlace() && !admit(entry)) {
                 retryAt.put(entry.id, SystemClock.elapsedRealtime() + ADMISSION_RETRY_MS);
                 StoreDownloads.advance(context, entry, StoreDownloads.QUEUED, context.getString(R.string.download_close_game));
@@ -343,6 +347,7 @@ final class StoreDownloadRunner {
             leave = "";
         } catch (IOException failure) {
             Log.e(TAG, "installed game not added: " + failure.getClass().getSimpleName());
+            retryAt.put(entry.id, SystemClock.elapsedRealtime() + FIRST_RETRY_MS);
         } finally {
             releaseClaim(leave);
         }
@@ -385,7 +390,7 @@ final class StoreDownloadRunner {
             if (folder == null || folder.optBoolean("busy")) {
                 return false;
             }
-            if ("published".equals(folder.optString("state")) && entry.operation().equals(folder.optString("operation"))) {
+            if (!entry.isClient() && "published".equals(folder.optString("state")) && entry.operation().equals(folder.optString("operation"))) {
                 StoreUpdates.commitPublished(context, library, entry, directory, Library.StoreBuild.from(folder));
                 return !StoreDownloads.saveFailing();
             }
@@ -399,6 +404,9 @@ final class StoreDownloadRunner {
         try {
             Program installed = library.findStoreGame(entry.store, entry.app);
             if (installed == null || !installed.directory().getCanonicalFile().equals(directory.getCanonicalFile())) {
+                if (entry.isClient()) {
+                    StoreUpdates.discardClient(context, entry, directory);
+                }
                 Library.delete(directory);
                 if (directory.exists()) {
                     throw new IOException("files left behind");

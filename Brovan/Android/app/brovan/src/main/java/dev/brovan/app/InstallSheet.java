@@ -1,12 +1,17 @@
 package dev.brovan.app;
 
 import android.Manifest;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
+import android.net.Uri;
 import android.os.Build;
 import android.text.SpannableStringBuilder;
+import android.text.TextUtils;
+import android.text.style.TypefaceSpan;
 import android.text.Spanned;
 import android.text.format.Formatter;
 import android.text.style.ForegroundColorSpan;
@@ -14,6 +19,7 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
@@ -26,6 +32,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -57,6 +66,20 @@ final class InstallSheet {
         open(activity, accounts, worker, library, entry, cover, null, queued);
     }
 
+    static void showSteam(AppCompatActivity activity, StoreAccounts accounts, ExecutorService worker, Library library,
+                          String game, Runnable queued) {
+        StoreDownloads.Entry entry = StoreDownloads.Entry.steam(activity);
+        View content = open(activity, accounts, worker, library, entry, null, null, queued);
+        SpannableStringBuilder note = new SpannableStringBuilder(activity.getString(R.string.install_steam_reason, game));
+        note.setSpan(new ForegroundColorSpan(new Settings(activity).palette().get(Palette.Role.TEXT_PRIMARY)), 0, note.length(),
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        note.append("\n\n").append(activity.getString(R.string.install_steam_note));
+        ((TextView) content.findViewById(R.id.install_note)).setText(note);
+        ((TextView) content.findViewById(R.id.install_parts_steam_name)).setText(R.string.install_parts_download);
+        content.findViewById(R.id.install_parts_reason).setVisibility(View.GONE);
+        content.findViewById(R.id.install_parts_game).setVisibility(View.GONE);
+    }
+
     static void showUpdate(AppCompatActivity activity, StoreAccounts accounts, ExecutorService worker, Library library,
                            Program program, Runnable queued) {
         StoreDownloads.Entry entry = StoreDownloads.Entry.fromProgram(program);
@@ -64,7 +87,7 @@ final class InstallSheet {
         open(activity, accounts, worker, library, entry, null, program, queued);
     }
 
-    private static void open(AppCompatActivity activity, StoreAccounts accounts, ExecutorService worker, Library library,
+    private static View open(AppCompatActivity activity, StoreAccounts accounts, ExecutorService worker, Library library,
                              StoreDownloads.Entry entry, Bitmap cover, Program updating, Runnable queued) {
         View content = LayoutInflater.from(activity).inflate(R.layout.dialog_store_install, null, false);
         Palette palette = new Settings(activity).palette();
@@ -88,6 +111,8 @@ final class InstallSheet {
         TextView sizes = content.findViewById(R.id.install_sizes);
         TextView status = content.findViewById(R.id.install_status);
         MaterialButton check = content.findViewById(R.id.install_check);
+        ((TextView) content.findViewById(R.id.install_agreement_text)).setText(agreementText(activity, palette));
+        content.findViewById(R.id.install_agreement).setOnClickListener(row -> openAgreement(activity));
         int text = palette.get(Palette.Role.TEXT_PRIMARY);
         check.setStrokeColor(ColorStateList.valueOf((text & 0x00FFFFFF) | 0x66000000));
         SwitchCompat wifi = content.findViewById(R.id.install_wifi);
@@ -102,12 +127,30 @@ final class InstallSheet {
                 .setView(content)
                 .create();
         Sheet sheet = new Sheet(activity, accounts, worker, library, dialog, entry, updating, version, sizes, status,
-                check, wifi, install, queued);
+                check, wifi, install, content, queued);
         install.setOnClickListener(button -> sheet.install());
         cancel.setOnClickListener(button -> dialog.dismiss());
         check.setOnClickListener(view -> sheet.check());
         dialog.show();
         sheet.start(cover == null ? coverView : null);
+        return content;
+    }
+
+    private static CharSequence agreementText(Context context, Palette palette) {
+        String name = context.getString(R.string.install_agreement_name);
+        SpannableStringBuilder text = new SpannableStringBuilder(context.getString(R.string.install_agreement, name));
+        int start = TextUtils.indexOf(text, name);
+        text.setSpan(new ForegroundColorSpan(palette.get(Palette.Role.ACCENT)), start, start + name.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new TypefaceSpan("sans-serif-medium"), start, start + name.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return text;
+    }
+
+    private static void openAgreement(Context context) {
+        try {
+            context.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(context.getString(R.string.steam_agreement_url))));
+        } catch (ActivityNotFoundException none) {
+            Toast.makeText(context, R.string.steam_agreement_url, Toast.LENGTH_LONG).show();
+        }
     }
 
     private static final Pattern EPIC_BUILD =
@@ -141,7 +184,9 @@ final class InstallSheet {
         private final MaterialButton check;
         private final SwitchCompat wifi;
         private final MaterialButton install;
+        private final View content;
         private final Runnable queued;
+        private StoreDownloads.Entry steam;
         private boolean checking;
         private boolean costShown;
         private boolean fits;
@@ -150,7 +195,7 @@ final class InstallSheet {
 
         Sheet(AppCompatActivity activity, StoreAccounts accounts, ExecutorService worker, Library library, AlertDialog dialog,
               StoreDownloads.Entry entry, Program updating, TextView version, TextView sizes, TextView status,
-              MaterialButton check, SwitchCompat wifi, MaterialButton install, Runnable queued) {
+              MaterialButton check, SwitchCompat wifi, MaterialButton install, View content, Runnable queued) {
             this.activity = activity;
             this.accounts = accounts;
             this.worker = worker;
@@ -164,6 +209,7 @@ final class InstallSheet {
             this.check = check;
             this.wifi = wifi;
             this.install = install;
+            this.content = content;
             this.queued = queued;
         }
 
@@ -203,12 +249,18 @@ final class InstallSheet {
 
         private void enqueue() {
             entry.wifiOnly = wifi.isChecked();
+            List<StoreDownloads.Entry> entries = new ArrayList<>();
+            if (steam != null) {
+                steam.wifiOnly = entry.wifiOnly;
+                entries.add(steam);
+            }
+            entries.add(entry);
             askForNotifications(activity);
             install.setEnabled(false);
             worker.execute(() -> {
                 activity.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit()
                         .putBoolean(KEY_WIFI_ONLY, entry.wifiOnly).apply();
-                int problem = StoreDownloads.enqueue(activity, entry);
+                int problem = StoreDownloads.enqueue(activity, entries);
                 activity.runOnUiThread(() -> {
                     if (!dialog.isShowing() || activity.isDestroyed()) {
                         return;
@@ -238,7 +290,10 @@ final class InstallSheet {
                 if (capped) {
                     request.put("limit", CHECK_LIMIT);
                 }
-            } catch (JSONException impossible) {
+                if (updating == null && StoreAccounts.STEAM.equals(entry.store) && !entry.isClient()) {
+                    request.put("client", ClientSession.clientFolder(activity).getAbsolutePath());
+                }
+            } catch (JSONException | IOException impossible) {
                 return;
             }
             checking = true;
@@ -306,6 +361,51 @@ final class InstallSheet {
                         ? activity.getString(R.string.update_installed_build) : installed));
                 status.setVisibility(View.VISIBLE);
             }
+            if (reply.optBoolean("needsClient") && StoreDownloads.findSteam(activity) == null) {
+                prepareSteam(needed);
+            } else {
+                measure(needed, update);
+            }
+        }
+
+        private void prepareSteam(long needed) {
+            StoreDownloads.Entry wanted = StoreDownloads.Entry.steam(activity);
+            JSONObject request = new JSONObject();
+            try {
+                request.put("game", wanted.game());
+            } catch (JSONException impossible) {
+                return;
+            }
+            checking = true;
+            accounts.call(wanted.store, "prepare", request, reply -> {
+                if (!reply.optBoolean("ok")) {
+                    prepared(reply);
+                    return;
+                }
+                checking = false;
+                wanted.downloadBytes = reply.optLong("downloadBytes");
+                wanted.target = reply.optString("hash");
+                steam = wanted;
+                // The agreement was not on the screen when Install was pressed.
+                installWhenChecked = false;
+                measure(needed + reply.optLong("installBytes"), false);
+            });
+        }
+
+        private void showParts(long needed, long free) {
+            boolean alone = entry.isClient();
+            version.setVisibility(View.GONE);
+            sizes.setVisibility(View.GONE);
+            content.findViewById(R.id.install_parts).setVisibility(View.VISIBLE);
+            ((TextView) content.findViewById(R.id.install_parts_game_size)).setText(size(activity, entry.downloadBytes));
+            ((TextView) content.findViewById(R.id.install_parts_steam_size)).setText(size(activity, alone ? entry.downloadBytes : steam.downloadBytes));
+            ((TextView) content.findViewById(R.id.install_parts_total)).setText(
+                    activity.getString(R.string.install_parts_total, size(activity, needed), size(activity, free)));
+            install.setText(activity.getString(R.string.install_button_size,
+                    size(activity, entry.downloadBytes + (alone ? 0 : steam.downloadBytes))));
+        }
+
+        private void measure(long needed, boolean update) {
             worker.execute(() -> {
                 long free = usableSpace(root == null ? library.storeDirectory(entry.store, entry.app, "new") : root);
                 long present = root == null || update ? 0 : Library.folderBytes(root);
@@ -317,8 +417,12 @@ final class InstallSheet {
             if (!dialog.isShowing()) {
                 return;
             }
-            sizes.setText(activity.getString(R.string.install_sizes,
-                    size(activity, entry.downloadBytes), size(activity, needed), size(activity, free)));
+            if (steam != null || entry.isClient()) {
+                showParts(needed, free);
+            } else {
+                sizes.setText(activity.getString(R.string.install_sizes,
+                        size(activity, entry.downloadBytes), size(activity, needed), size(activity, free)));
+            }
             long missing = Math.max(0, needed - present) + SPACE_MARGIN - free;
             if (missing > 0) {
                 installWhenChecked = false;

@@ -18,6 +18,7 @@ namespace Brovan.Stores
         public const string CloseArguments = "-shutdown";
         public const string OpenArguments = "steam://open/main";
         public const string AppsFolder = "steamapps";
+        public const string Program = "steam.exe";
 
         private const string QuietArguments = "-silent -nofriendsui -cef-disable-gpu";
         private const string HandedFile = ".brovan-handed";
@@ -85,8 +86,8 @@ namespace Brovan.Stores
         }
 
         // The host can tell names apart by case and Steam's own updater spells this one both ways.
-        private static string Image(string steam) => Directory.Exists(steam)
-            ? Directory.EnumerateFiles(steam).FirstOrDefault(file => Path.GetFileName(file).Equals("steam.exe", StringComparison.OrdinalIgnoreCase))
+        internal static string Image(string steam) => Directory.Exists(steam)
+            ? Directory.EnumerateFiles(steam).FirstOrDefault(file => Path.GetFileName(file).Equals(Program, StringComparison.OrdinalIgnoreCase))
             : null;
 
         private static string ManifestPath(string apps, uint app) =>

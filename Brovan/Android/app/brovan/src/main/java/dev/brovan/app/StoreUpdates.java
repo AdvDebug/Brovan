@@ -11,6 +11,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -183,6 +184,16 @@ final class StoreUpdates {
     static void commitPublished(Context context, Library library, StoreDownloads.Entry entry, File root,
                                 Library.StoreBuild build) throws IOException {
         StoreDownloads.advance(context, entry, StoreDownloads.FINISHING, "");
+        if (entry.isClient()) {
+            if (!onLocal(() -> placeClient(context, entry, root))) {
+                entry.state = StoreDownloads.FINISHING;
+                if (StoreDownloads.FINISHING.equals(StoreDownloads.state(context, entry.id))) {
+                    StoreDownloads.advance(context, entry, StoreDownloads.QUEUED, "");
+                }
+                throw new IOException("Steam is not in its place");
+            }
+            return;
+        }
         try {
             Program program = library.commitStoreGame(root, build, entry.title, entry.store, entry.app, entry.space, entry.item);
             library.clearState(program.id(), entry.operation());
@@ -202,6 +213,41 @@ final class StoreUpdates {
         }
     }
 
+    private static JSONObject callClient(Context context, StoreDownloads.Entry entry, File root, String operation) throws IOException {
+        JSONObject request = new JSONObject();
+        try {
+            request.put("root", root.getAbsolutePath());
+            request.put("client", ClientSession.clientFolder(context).getAbsolutePath());
+            request.put("dir", new StoreAccounts(context).directory().getAbsolutePath());
+        } catch (JSONException impossible) {
+            throw new IOException(impossible);
+        }
+        return StoreAccounts.callWithoutAccount(entry.store, operation, request);
+    }
+
+    static void discardClient(Context context, StoreDownloads.Entry entry, File root) throws IOException {
+        JSONObject reply = callClient(context, entry, root, "clientDiscard");
+        if (!reply.optBoolean("ok")) {
+            throw new IOException(reply.optString("message"));
+        }
+    }
+
+    // On the thread of onLocal only.
+    static boolean placeClient(Context context, StoreDownloads.Entry entry, File root) throws IOException {
+        JSONObject reply = callClient(context, entry, root, "clientPlace");
+        if (reply.optBoolean("installed")) {
+            StoreDownloads.remove(context, entry.id);
+            return true;
+        }
+        if (!reply.optBoolean("ok")) {
+            entry.message = reply.optString("message");
+            if (StoreDownloads.advance(context, entry, StoreDownloads.FAILED, entry.message)) {
+                StoreDownloads.notifyFailed(context, entry);
+            }
+        }
+        return false;
+    }
+
     private static boolean recoverQueue(Context context, Library library) {
         boolean complete = true;
         for (StoreDownloads.Entry entry : StoreDownloads.entries(context)) {
@@ -212,6 +258,13 @@ final class StoreUpdates {
                 File root = entry.root(library);
                 if (Library.filesChanging(root)) {
                     complete = false;
+                    continue;
+                }
+                if (entry.isClient()) {
+                    if (!StoreDownloads.CANCELED.equals(entry.state) && !placeClient(context, entry, root)
+                            && StoreDownloads.FINISHING.equals(StoreDownloads.state(context, entry.id))) {
+                        StoreDownloads.advance(context, entry, StoreDownloads.QUEUED, "");
+                    }
                     continue;
                 }
                 JSONObject folder = folderState(context, entry.store, root);
@@ -400,6 +453,6 @@ final class StoreUpdates {
         entry.wifiOnly = InstallSheet.savedWifiOnly(context);
         entry.kind = StoreDownloads.KIND_REPAIR;
         entry.target = program.storeHash();
-        return StoreDownloads.enqueue(context, entry);
+        return StoreDownloads.enqueue(context, Collections.singletonList(entry));
     }
 }

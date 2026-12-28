@@ -361,6 +361,14 @@ public final class DownloadsActivity extends AppCompatActivity {
     }
 
     private void bindCover(Row row, StoreDownloads.Entry entry) {
+        row.cover.setScaleType(entry.isClient() ? ImageView.ScaleType.CENTER : ImageView.ScaleType.CENTER_CROP);
+        if (entry.isClient()) {
+            row.key = null;
+            row.cover.setImageResource(R.drawable.ic_download_small);
+            row.cover.setImageTintList(ColorStateList.valueOf(palette.get(Palette.Role.TEXT_SECONDARY)));
+            return;
+        }
+        row.cover.setImageTintList(null);
         if (entry.cover.equals(row.key) && row.cover.getDrawable() != null) {
             return;
         }

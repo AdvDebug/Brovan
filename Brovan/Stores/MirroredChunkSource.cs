@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -80,7 +81,7 @@ namespace Brovan.Stores
                 try
                 {
                     (stored, int length) = await DownloadAsync(_bases[index] + chunk.Location, _format.StoredLimit(chunk), _buffers,
-                        cancel).ConfigureAwait(false);
+                        cancel, start: chunk.Start).ConfigureAwait(false);
                     int size = _format.Decode(stored.AsMemory(0, length), chunk, destination.Span);
                     if (!InstallPlan.Matches(chunk, destination.Span[..size]))
                         throw new StoreException(StoreFailure.Failed, "A piece of the game failed its check.");
@@ -174,13 +175,16 @@ namespace Brovan.Stores
 
         // ResponseHeadersRead needs a separate body timeout.
         private static async Task<(byte[] Buffer, int Length)> DownloadAsync(string url, int limit, StoreBuffers buffers,
-            CancellationToken cancel, bool ownBuffer = false)
+            CancellationToken cancel, bool ownBuffer = false, long start = -1)
         {
             using CancellationTokenSource idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             idle.CancelAfter(TransferTimeout);
             try
             {
-                using HttpResponseMessage response = await Cdn.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, idle.Token)
+                using HttpRequestMessage request = new(HttpMethod.Get, url) { Version = HttpVersion.Version11, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+                if (start >= 0)
+                    request.Headers.Range = new RangeHeaderValue(start, start + limit - 1);
+                using HttpResponseMessage response = await Cdn.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, idle.Token)
                     .ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
@@ -188,6 +192,8 @@ namespace Brovan.Stores
                     bool transient = code >= 500 || code == 408 || code == 429;
                     throw new StoreException(transient ? StoreFailure.Network : StoreFailure.Failed, $"HTTP {code}");
                 }
+                if (start >= 0 && (response.StatusCode != HttpStatusCode.PartialContent || response.Content.Headers.ContentRange?.From != start))
+                    throw new StoreException(StoreFailure.Failed, "The server sent another part of the file.");
                 long? declared = response.Content.Headers.ContentLength;
                 if (declared > limit)
                     throw new DownloadTooLargeException(declared.Value);

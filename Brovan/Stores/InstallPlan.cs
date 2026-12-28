@@ -5,8 +5,12 @@ using System.Security.Cryptography;
 
 namespace Brovan.Stores
 {
+    // Without a Sha1 only the hash of its file vouches for the bytes, and the key has to name the file and the place in it.
     internal sealed record PlannedChunk(string Key, byte[] Sha1, int Size, string Location, long StoredSize = 0)
     {
+        // The first byte of the piece at its location, or -1 when it is all of it.
+        public long Start { get; init; } = -1;
+
         public long DownloadBytes => StoredSize > 0 ? StoredSize : Size;
     }
 
@@ -148,7 +152,7 @@ namespace Brovan.Stores
 
             foreach (PlannedChunk chunk in Chunks)
             {
-                if (chunk.Size <= 0 || chunk.Size > MaxChunkSize || chunk.Sha1 is not { Length: 20 })
+                if (chunk.Size <= 0 || chunk.Size > MaxChunkSize || chunk.Sha1 is not (null or { Length: 20 }))
                     throw new StoreException(StoreFailure.Failed, "The game's file list has an invalid piece.");
             }
 
@@ -247,6 +251,8 @@ namespace Brovan.Stores
 
         public static bool Matches(PlannedChunk chunk, ReadOnlySpan<byte> data)
         {
+            if (chunk.Sha1 == null)
+                return data.Length == chunk.Size;
             Span<byte> hash = stackalloc byte[20];
             SHA1.HashData(data, hash);
             return data.Length == chunk.Size && hash.SequenceEqual(chunk.Sha1);

@@ -184,6 +184,23 @@ namespace Brovan.Tests
         }
 
         [Fact]
+        public void SteamInstallsItselfWithoutBecomingSlow()
+        {
+            const string Begun = """
+                [2026-12-28 06:12:24] Startup - Steam Client launched with: C:\Steam\steam.exe -silent
+                [2026-12-28 06:12:25] Downloaded new manifest: /steam_client_win64 version 1797911173, installed version 0, existing pending version 0
+                [2026-12-28 06:12:25] Download Complete.
+                [2026-12-28 06:12:26] Extracting package...
+                """;
+            SteamAnswer answer = Read(120_000, bootstrap: Begun);
+            Assert.Equal((SteamStep.Installing, SteamNotice.None, true), (answer.Step, answer.Notice, answer.First));
+            Assert.Equal(SteamNotice.Slow, Read(600_000, bootstrap: Begun).Notice);
+            Assert.Equal(SteamStep.Installing, Read(0, bootstrap: Begun + "\n[2026-12-28 06:13:34] Installing update...").Step);
+            Assert.False(Read(0, bootstrap: Begun.Replace("installed version 0", "installed version 1769731672")).First);
+            Assert.Equal(SteamStep.Starting, Read(0, bootstrap: Begun + "\n[2026-12-28 06:15:40] Update complete, launching Steam...").Step);
+        }
+
+        [Fact]
         public void TheSaveEndsWhenSteamSaysSo()
         {
             const string Earlier = "[2026-12-28 00:48:53] [AppID 977400] Upload complete, result OK\n";

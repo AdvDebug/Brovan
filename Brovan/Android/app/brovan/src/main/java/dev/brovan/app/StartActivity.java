@@ -377,6 +377,8 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
         switch (session.step()) {
             case ClientSession.UPDATING:
                 return R.string.start_updating;
+            case ClientSession.INSTALLING:
+                return session.firstInstall() ? R.string.start_installing : R.string.start_updating;
             case ClientSession.SIGNING_IN:
                 return slow ? R.string.start_still_signing_in : R.string.start_signing_in;
             case ClientSession.CHECKING:
@@ -396,6 +398,9 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
             return getString(R.string.start_update_line, session.doneKb() >> 10, session.totalKb() >> 10);
         }
         String time = clockText(session.elapsedMs());
+        if (ClientSession.INSTALLING.equals(session.step())) {
+            return session.firstInstall() ? getString(R.string.start_preparing_line, time) : time;
+        }
         if (ClientSession.PREPARING.equals(session.step())) {
             String setup = session.setup();
             return setup.isEmpty() ? getString(R.string.start_preparing_line, time)
@@ -403,6 +408,9 @@ public final class StartActivity extends AppCompatActivity implements ClientSess
         }
         if (slow) {
             return getString(R.string.start_time_slow, time);
+        }
+        if (session.prepared()) {
+            return time;
         }
         if (session.elapsedMs() >= usualMs + LATE_MS) {
             return getString(R.string.start_time_late, time);

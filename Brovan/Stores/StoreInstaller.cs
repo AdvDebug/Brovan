@@ -474,7 +474,7 @@ namespace Brovan.Stores
             _journal.MarkKept(kept);
         }
 
-        private static bool HashMatches(string path, long size, byte[] sha1, CancellationToken cancel)
+        internal static bool HashMatches(string path, long size, byte[] sha1, CancellationToken cancel)
         {
             byte[] block = ArrayPool<byte>.Shared.Rent(VerifyBlock);
             try
@@ -1161,17 +1161,34 @@ namespace Brovan.Stores
 
         public static FolderState Inspect(string root, out bool busy)
         {
+            using IDisposable folder = Hold(root, out FolderState state, out busy);
+            return state;
+        }
+
+        // Null when another call is in it, or when nothing was installed there.
+        public static IDisposable Hold(string root, out FolderState folder, out bool busy)
+        {
+            folder = null;
             busy = false;
             string state = Path.Combine(root, StateDirectory);
             if (!Directory.Exists(state))
                 return null;
-            using FolderLock folder = FolderLock.TryTake(state);
-            if (folder == null)
+            FolderLock held = FolderLock.TryTake(state);
+            if (held == null)
             {
                 busy = true;
                 return null;
             }
-            return InstallJournal.Scan(Path.Combine(state, JournalFile));
+            try
+            {
+                folder = InstallJournal.Scan(Path.Combine(state, JournalFile));
+                return held;
+            }
+            catch
+            {
+                held.Dispose();
+                throw;
+            }
         }
 
         public static InstallEstimate Estimate(string root, InstallPlan target, string targetSource, IManifestReader reader,

@@ -45,6 +45,8 @@ final class StoreDownloads {
     static final String STAGED = "staged";
     static final String DONE = "done";
 
+    private static final String CLIENT_APP = "client";
+
     static final String KIND_INSTALL = "install";
     static final String KIND_UPDATE = "update";
     static final String KIND_REPAIR = "repair";
@@ -102,6 +104,20 @@ final class StoreDownloads {
             entry.title = program.name();
             entry.directory = program.directory().getName();
             return entry;
+        }
+
+        static Entry steam(Context context) {
+            Entry entry = new Entry();
+            entry.store = StoreAccounts.STEAM;
+            entry.app = CLIENT_APP;
+            entry.space = "";
+            entry.item = "";
+            entry.title = StoreAccounts.label(context, StoreAccounts.STEAM);
+            return entry;
+        }
+
+        boolean isClient() {
+            return StoreAccounts.STEAM.equals(store) && CLIENT_APP.equals(app);
         }
 
         int permille() {
@@ -245,6 +261,10 @@ final class StoreDownloads {
         }
     }
 
+    static Entry findSteam(Context context) {
+        return find(context, StoreAccounts.STEAM, CLIENT_APP);
+    }
+
     static String state(Context context, String id) {
         synchronized (GATE) {
             Entry entry = byId(load(context), id);
@@ -260,29 +280,31 @@ final class StoreDownloads {
     }
 
     // Android schedules a user-initiated transfer only while the app is visible.
-    static int enqueue(Context context, Entry added) {
-        boolean addedToQueue;
+    static int enqueue(Context context, List<Entry> added) {
+        boolean addedToQueue = false;
         boolean schedule;
         synchronized (GATE) {
-            List<Entry> entries = load(context);
-            Entry previous = null;
-            for (Entry entry : entries) {
-                if (entry.store.equals(added.store) && entry.app.equals(added.app) && !CANCELED.equals(entry.state)) {
-                    if (entry.finishing()) {
-                        return R.string.update_finish_first;
+            List<Entry> entries = new ArrayList<>(load(context));
+            for (Entry one : added) {
+                Entry previous = null;
+                for (Entry entry : entries) {
+                    if (entry.store.equals(one.store) && entry.app.equals(one.app) && !CANCELED.equals(entry.state)) {
+                        if (entry.finishing()) {
+                            return R.string.update_finish_first;
+                        }
+                        previous = entry;
                     }
-                    previous = entry;
                 }
-            }
-            addedToQueue = previous == null || !previous.runnable();
-            if (addedToQueue) {
+                if (previous != null && previous.runnable()) {
+                    continue;
+                }
                 boolean unfinished = previous != null && previous.holdsRoot();
-                boolean resume = unfinished && previous.kind.equals(added.kind)
-                        && (KIND_INSTALL.equals(added.kind) || previous.target.equalsIgnoreCase(added.target));
+                boolean resume = unfinished && previous.kind.equals(one.kind)
+                        && (KIND_INSTALL.equals(one.kind) || previous.target.equalsIgnoreCase(one.target));
                 if (unfinished && !resume && previous.inPlace && KIND_UPDATE.equals(previous.kind)) {
                     return R.string.update_finish_first;
                 }
-                Entry entry = added.copy();
+                Entry entry = one.copy();
                 entry.id = resume ? previous.id : UUID.randomUUID().toString();
                 if (resume && previous.inPlace) {
                     entry.inPlace = true;
@@ -296,9 +318,13 @@ final class StoreDownloads {
                     entries.remove(previous);
                 }
                 entries.add(entry);
+                addedToQueue = true;
+            }
+            if (addedToQueue) {
                 if (!save(context, entries)) {
                     return R.string.downloads_not_saved;
                 }
+                cache = entries;
             }
             schedule = runnerOwner == null;
         }

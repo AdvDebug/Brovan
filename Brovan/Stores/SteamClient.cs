@@ -140,6 +140,11 @@ namespace Brovan.Stores
         public PrepareOutcome PrepareInstall(StoreSession session, StoreGame game, string cacheDirectory, long manifestLimit,
             CancellationToken cancel)
         {
+            if (game.AppName == SteamClientFiles.App)
+            {
+                PreparedInstall client = SteamClientFiles.Prepare(cacheDirectory, Id, cancel);
+                return new PrepareOutcome(client, client.Version, client.Manifest.Length);
+            }
             uint app = AppId(game);
             SteamConnection connection = Acquire(session);
             try
@@ -207,6 +212,8 @@ namespace Brovan.Stores
 
         public IChunkSource ChunkSource(StoreSession session, StoreGame game, PreparedInstall prepared)
         {
+            if (game.AppName == SteamClientFiles.App)
+                return SteamClientFiles.Source();
             uint app = AppId(game);
             SteamContainer container = SteamManifests.Read(prepared.Manifest);
             SteamConnection connection = Acquire(session);
