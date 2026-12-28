@@ -5349,6 +5349,13 @@ namespace Brovan.Core.Emulation
 
         internal bool HasEndedForGood => Volatile.Read(ref GuestEndReported) != 0 && Guest is { StaysEnded: true };
 
+        internal void TakeThreadsBack()
+        {
+            using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
+            foreach (EmulatedThread Thread in Threads.Values)
+                GuestThreads?.TakeBack(Thread);
+        }
+
         public bool StopEmulation()
         {
             SchedulerRefreshRequested = true;
@@ -5356,6 +5363,7 @@ namespace Brovan.Core.Emulation
                 TriggerDebugMessage($"emu: stop requested threads={Threads.Count}");
             using (SchedulerLock.EnterScope())
             {
+                TakeThreadsBack();
                 // A stop is not a thread end. A debugger pause restores these states, waits included.
                 foreach (EmulatedThread EmuThread in Threads.Values)
                     EmuThread.State = EmulatedThreadState.Terminated;

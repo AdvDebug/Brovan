@@ -1321,6 +1321,8 @@ namespace Brovan
             DebuggerPausedThreadExitCodes.Clear();
             DebuggerPausedThreadOrder.Clear();
             DebuggerPausedThreadOrder.AddRange(Emulator.ThreadOrder);
+            // Guest ring 0 can end a wait that the state here still shows.
+            Emulator.TakeThreadsBack();
 
             foreach (EmulatedThread Thread in Emulator.Threads.Values)
             {
