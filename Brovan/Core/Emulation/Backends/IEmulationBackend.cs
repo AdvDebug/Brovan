@@ -873,6 +873,9 @@ namespace Brovan.Core.Emulation
                 throw new InvalidOperationException("User memory is touched only between BeginUserAccess and EndUserAccess.");
         }
 
+        // Before the commit, because a call that is stopped after it returns this. A call that sets nothing returns success.
+        internal void SetResult(uint status) => GuestSyscallStub.StoreResult(Asm, _spillAddress, status);
+
         // Code before the swap must be safe to run again, because an abort hands the whole call to the host. If the code
         // after it is stopped, the host runs the call's finish.
         public void Commit(AssemblerMemoryOperand target, AssemblerRegister64 newValue, Label lost)
@@ -924,7 +927,8 @@ namespace Brovan.Core.Emulation
         public const int SavedSlots = 6;
         private const int CounterSlot = SavedSlot + SavedSlots;
 
-        // Behind the counters and before the record of GuestThreadSwitch. GuestProcessor.Number and OwnNumber.
+        // Behind the counters and before the record of GuestThreadSwitch.
+        private const int ResultSlot = 247;
         public const int ProcessorNumberSlot = 248;
 
         private const int FastReturnSlots = 1 << RaxSlot | 1 << RcxSlot | 1 << RdxSlot | 1 << RspSlot | 1 << R8Slot | 1 << R9Slot
@@ -975,6 +979,11 @@ namespace Brovan.Core.Emulation
         public bool IsServedStop(ulong offset) => Array.IndexOf(_servedStops, offset) >= 0;
 
         private const int CountersPerCall = 3;
+
+        public static unsafe uint ResultOf(IntPtr spill) => ((uint*)spill)[ResultSlot * 2];
+
+        internal static void StoreResult(Assembler a, ulong spillAddress, uint status)
+            => a.AddInstruction(Instruction.Create(Code.Mov_rm32_imm32, new MemoryOperand(Register.RIP, (long)SlotAddress(spillAddress, ResultSlot), 8), (int)status));
 
         public static int ServedSlot(int call) => CounterSlot + call * CountersPerCall;
 
@@ -1088,7 +1097,7 @@ namespace Brovan.Core.Emulation
                     // A WOW64 system call changes only EAX.
                     Lea(a, rsp, SlotAddress(spillAddress, FrameSlot));
                     LoadSlotsExcept(a, spillAddress, 1 << RaxSlot | 1 << RspSlot);
-                    a.xor(eax, eax);
+                    LoadResult(a, spillAddress);
                     a.iretq();
                 }
                 else
@@ -1107,7 +1116,7 @@ namespace Brovan.Core.Emulation
                     a.xor(edx, edx);
                     a.xor(r9d, r9d);
                     a.xor(r10d, r10d);
-                    a.xor(eax, eax);
+                    LoadResult(a, spillAddress);
                     a.iretq();
                 }
 
@@ -1125,6 +1134,7 @@ namespace Brovan.Core.Emulation
                     bodies[i] = a.CreateLabel();
 
                     a.Label(ref bodies[i]);
+                    StoreResult(a, spillAddress, 0);
                     GuestKernelCallBuilder builder = new GuestKernelCallBuilder(a, i, aborts[i], declines[i], pick, spillAddress, userEnd, smap, entry);
                     if (gate)
                         EmitGateRegisterArguments(a, spillAddress, aborts[i], userEnd, smap);
@@ -1283,6 +1293,9 @@ namespace Brovan.Core.Emulation
 
         private static void Load(Assembler a, ulong spillAddress, int slot, AssemblerRegister64 register)
             => a.AddInstruction(Instruction.Create(Code.Mov_r64_rm64, register.Value, At(SlotAddress(spillAddress, slot))));
+
+        private static void LoadResult(Assembler a, ulong spillAddress)
+            => a.AddInstruction(Instruction.Create(Code.Mov_r32_rm32, Register.EAX, At(SlotAddress(spillAddress, ResultSlot))));
 
         internal static void Store(Assembler a, ulong spillAddress, int slot, AssemblerRegister64 register)
             => a.AddInstruction(Instruction.Create(Code.Mov_rm64_r64, At(SlotAddress(spillAddress, slot)), register.Value));

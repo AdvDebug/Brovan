@@ -65,7 +65,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (SharedObjectClient.TryCollectFirst(Instance, Thread, State))
                 return NTSTATUS.STATUS_PENDING;
 
-            if (Instance.WinHelper.KernelObjects?.OfferWait(Thread, Handle, State.WaitObjects[0].Waitable, Timeout == null) == true)
+            if (Instance.WinHelper.KernelObjects?.OfferWait(Thread, Handle, State.WaitObjects[0].Waitable, Timeout) == true)
             {
                 State.ClearWaitObjects();
                 return Instance.WinHelper.TryRetrySyscallAfterSlice(0) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;

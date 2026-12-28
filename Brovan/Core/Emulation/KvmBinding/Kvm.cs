@@ -4035,7 +4035,7 @@ namespace Brovan.Core.Emulation
             {
                 regs.Rip = regs.Rcx;
                 regs.Rflags = regs.R11;
-                regs.Rax = 0;
+                regs.Rax = GuestSyscallStub.ResultOf(vp.SyscallSpill);
                 SetSyscallReturnVolatiles(ref regs);
                 ReturnThroughSyscallTrapPage(vp);
                 resumed = true;

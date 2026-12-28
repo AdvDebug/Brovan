@@ -9,6 +9,10 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         private const GuestWaitClient Client = GuestWaitClient.Objects;
 
+        // R11D in a wait. No time limit is 0.
+        private const int OnlyLooks = 1;
+        private const int HasLimit = 2;
+
         private static readonly bool Off = Environment.GetEnvironmentVariable("BROVAN_NO_GUEST_OBJECTS") == "1";
 
         private readonly BinaryEmulator Emulator;
@@ -60,22 +64,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Rights != KernelHandleRights.None && Cells.Offer(Object, Handle, Rights);
         }
 
-        // True when the wait has to start again, because ring 0 can park the thread now.
-        internal bool OfferWait(EmulatedThread Thread, ulong Handle, WaitableHandleObject? Object, bool Forever)
+        // True when the wait has to start again, because ring 0 can serve it now.
+        internal bool OfferWait(EmulatedThread Thread, ulong Handle, WaitableHandleObject? Object, long? Timeout)
         {
             if (Object is not (WinEvent or WinSemaphore) || (Object is WinEvent Event && !Event.TryMarkUsedLocally()))
                 return false;
 
             using RankedLock.Scope SchedulerScope = Emulator.SchedulerLock.EnterScope();
-            bool Parks = Forever && Table.CanPark(Thread) && !Object.IsSignaledFor(Emulator, Thread);
-            return (Parks || Object.IsLent) && Offer(Handle, Object) && Parks;
+            bool Serves = Timeout == 0 || (Timeout == null && Table.CanPark(Thread) && !Object.IsSignaledFor(Emulator, Thread));
+            return (Serves || Object.IsLent) && Offer(Handle, Object) && Serves;
         }
 
-        // NtWaitForSingleObject(Handle, Alertable, Timeout). Only the host keeps time.
+        // NtWaitForSingleObject(Handle, Alertable, Timeout). Only the host keeps time, but a time limit of zero needs none.
         private void EmitWait(GuestKernelCallBuilder B)
         {
             Assembler a = B.Asm;
-            Label Look = a.CreateLabel(), Park = a.CreateLabel(), None = a.CreateLabel(), Taken = a.CreateLabel(), Forever = a.CreateLabel(), Served = a.CreateLabel();
+            Label Look = a.CreateLabel(), Park = a.CreateLabel(), None = a.CreateLabel(), Taken = a.CreateLabel(), Forever = a.CreateLabel(), Served = a.CreateLabel(), Waits = a.CreateLabel();
             Threads.EmitOpening(B, Client);
 
             // NT looks for an APC before it looks at the object. A thread with one is for the host.
@@ -85,8 +89,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             a.jz(Forever);
             B.CheckUserRange(r11, sizeof(long), rax);
             B.BeginUserAccess();
-            a.mov(rax, __qword_ptr[r11]);
+            a.cmp(__qword_ptr[r11], 1);
             B.EndUserAccess();
+            a.mov(r11d, HasLimit);
+            a.sbb(r11d, 0);
             a.Label(ref Forever);
             Cells.EmitFind(B, KernelHandleRights.Wait, r8, r9, r10);
 
@@ -105,8 +111,23 @@ namespace Brovan.Core.Emulation.OS.Windows
             B.EndSwitchWithoutReturn();
 
             a.Label(ref Park);
-            a.test(r11, r11);
-            a.jnz(B.Decline);
+            a.cmp(r11d, OnlyLooks);
+            a.jb(Waits);
+            a.ja(B.Decline);
+
+            // A wait is a full barrier in NT, and what the thread wrote before it has to be visible before the state is read. No
+            // lock, so in this order: the cell has the state, the state, the handle still names the cell.
+            a.mfence();
+            a.cmp(__dword_ptr[r8 + KernelWaitCellData.HostOwnedField], 0);
+            a.jne(B.Abort);
+            a.cmp(__dword_ptr[r8 + KernelWaitCellData.CountField], 0);
+            a.jne(Look);
+            a.cmp(__qword_ptr[r9], r10);
+            a.jne(B.Abort);
+            B.SetResult((uint)NTSTATUS.STATUS_TIMEOUT);
+            a.jmp(Served);
+
+            a.Label(ref Waits);
             KernelWaitCells.EmitParkArgument(B, rsi, r10, dl);
             Threads.EmitPark(B, Client, 0, (uint)NTSTATUS.STATUS_SUCCESS, rsi, new GuestParkSteps(
                 Decide: () =>

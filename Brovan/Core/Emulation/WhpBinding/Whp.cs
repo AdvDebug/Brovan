@@ -3884,7 +3884,7 @@ namespace Brovan.Core.Emulation
                 // A WOW64 system call changes only EAX.
                 if (state == GuestKernelCallState.Committed)
                 {
-                    regs.Rax = 0;
+                    regs.Rax = GuestSyscallStub.ResultOf(vp.SyscallSpill);
                     ReturnToGateFrame(vp, FrameCopied: true);
                     resumed = true;
                     return true;
@@ -3898,7 +3898,7 @@ namespace Brovan.Core.Emulation
             {
                 regs.Rip = regs.Rcx;
                 regs.Rflags = regs.R11;
-                regs.Rax = 0;
+                regs.Rax = GuestSyscallStub.ResultOf(vp.SyscallSpill);
                 SetSyscallReturnVolatiles(ref regs);
                 vp.RegsDirty = true;
                 QueueCsSs(vp, _userCodeSegment, _userDataSegment);
