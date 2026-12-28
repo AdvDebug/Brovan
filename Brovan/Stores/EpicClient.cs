@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -287,7 +286,10 @@ namespace Brovan.Stores
             public PlanInventory Inventory(byte[] manifest) => EpicManifest.ReadInventory(manifest);
         }
 
-        public IChunkSource ChunkSource(StoreSession session, StoreGame game) => new EpicChunkSource(AssetReply(session, game).Mirrors);
+        public IChunkSource ChunkSource(StoreSession session, StoreGame game, PreparedInstall prepared) =>
+            new MirroredChunkSource("Epic", prepared.Mirrors ?? ChunkBases(AssetReply(session, game).Mirrors), EpicChunks.Instance);
+
+        private static List<string> ChunkBases(List<EpicMirror> mirrors) => mirrors.ConvertAll(mirror => mirror.ChunkBase);
 
         public (string Version, string Hash) LatestBuild(StoreSession session, StoreGame game)
         {
@@ -310,7 +312,7 @@ namespace Brovan.Stores
         {
             (string build, string hash, List<EpicMirror> mirrors) = AssetReply(session, game);
 
-            ManifestCache saved = new(cacheDirectory, MemoryBudget.StoreManifestDirectoryBytes);
+            ManifestCache saved = new(cacheDirectory, Id, MemoryBudget.StoreManifestDirectoryBytes);
             bool knownHash = ManifestCache.IsKey(hash);
             byte[] kept = saved.Read(hash);
             if (kept != null)
@@ -323,7 +325,7 @@ namespace Brovan.Stores
                 byte[] manifest;
                 try
                 {
-                    manifest = EpicChunkSource.DownloadManifest(mirror, manifestLimit, cancel);
+                    manifest = MirroredChunkSource.DownloadOwned(mirror.Manifest + mirror.Query, manifestLimit, cancel);
                 }
                 catch (DownloadTooLargeException large) when (manifestLimit < long.MaxValue)
                 {
@@ -365,7 +367,7 @@ namespace Brovan.Stores
         }
 
         private static PrepareOutcome Prepared(string build, byte[] manifest, byte[] digest, List<EpicMirror> mirrors) =>
-            new(new PreparedInstall(build, EpicManifest.Parse(manifest, build), digest, new EpicChunkSource(mirrors), manifest),
+            new(new PreparedInstall(build, EpicManifest.Parse(manifest, build), digest, ChunkBases(mirrors), manifest),
                 build, manifest.Length);
 
         internal static (string Build, string Hash, List<EpicMirror> Mirrors) ParseBuild(string body)
@@ -411,7 +413,7 @@ namespace Brovan.Stores
         public void Forget(string cacheDirectory)
         {
             _heldBack.Clear();
-            ManifestCache.Forget(cacheDirectory);
+            ManifestCache.Forget(cacheDirectory, Id);
             string path = Path.Combine(cacheDirectory, CacheFile);
             if (File.Exists(path))
                 File.Delete(path);
@@ -724,252 +726,14 @@ namespace Brovan.Stores
     // The query signs the manifest request only; chunk requests go to the same base without it.
     internal sealed record EpicMirror(string Manifest, string ChunkBase, string Query);
 
-    // Separate HTTP/1.1 connections avoid stalls on lossy links.
-    internal sealed class EpicChunkSource : IChunkSource
+    internal sealed class EpicChunks : IChunkFormat
     {
-        private const int MaxStoredChunk = InstallPlan.MaxChunkSize + 4096;
-        private const int UnknownLengthStart = 1 << 20;
-        private static readonly TimeSpan TransferTimeout = TimeSpan.FromSeconds(60);
+        public static readonly EpicChunks Instance = new();
 
-        private static readonly HttpClient Cdn = new(new SocketsHttpHandler
-        {
-            AutomaticDecompression = DecompressionMethods.None,
-            AllowAutoRedirect = false,
-            ConnectTimeout = TimeSpan.FromSeconds(15),
-            MaxConnectionsPerServer = 32,
-            MaxResponseDrainSize = 0,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
-        })
-        {
-            DefaultRequestVersion = HttpVersion.Version11,
-            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
-            Timeout = Timeout.InfiniteTimeSpan,
-        };
+        public int StoredLimit(PlannedChunk chunk) =>
+            (int)Math.Min((chunk.StoredSize > 0 ? chunk.StoredSize : chunk.Size) + 4096, InstallPlan.MaxChunkSize + 4096);
 
-        private sealed class MirrorSpeed
-        {
-            public double BytesPerSecond;
-            public int Samples;
-            public int Probing;
-            public int Failures;
-        }
-
-        private readonly EpicMirror[] _mirrors;
-        private readonly MirrorSpeed[] _speed;
-
-        public EpicChunkSource(List<EpicMirror> mirrors)
-        {
-            _mirrors = mirrors.ToArray();
-            _speed = new MirrorSpeed[_mirrors.Length];
-            for (int i = 0; i < _speed.Length; i++)
-                _speed[i] = new MirrorSpeed();
-        }
-
-        internal static byte[] DownloadManifest(EpicMirror mirror, long limit, CancellationToken cancel)
-        {
-            try
-            {
-                int maxBytes = (int)Math.Min(limit, InstallPlan.MaxManifestBytes);
-                return DownloadAsync(mirror.Manifest + mirror.Query, maxBytes, cancel, ownBuffer: true)
-                    .GetAwaiter().GetResult().Buffer;
-            }
-            catch (Exception failure) when (failure is HttpRequestException or IOException or TimeoutException
-                                                || failure is StoreException { Kind: StoreFailure.Network })
-            {
-                return null;
-            }
-        }
-
-        public async Task<int> FetchAsync(PlannedChunk chunk, Memory<byte> destination, CancellationToken cancel)
-        {
-            Exception last = null;
-            int first = PickMirror();
-            for (int i = 0; i < _mirrors.Length; i++)
-            {
-                int index = (first + i) % _mirrors.Length;
-                long started = Stopwatch.GetTimestamp();
-                byte[] stored = null;
-                try
-                {
-                    (stored, int length) = await DownloadAsync(_mirrors[index].ChunkBase + chunk.Location, MaxStoredChunk, cancel)
-                        .ConfigureAwait(false);
-                    int size = EpicManifest.DecodeChunk(stored.AsSpan(0, length), chunk, destination.Span);
-                    if (!InstallPlan.Matches(chunk, destination.Span[..size]))
-                        throw new StoreException(StoreFailure.Failed, "A piece of the game failed its check.");
-                    Record(index, length, Stopwatch.GetElapsedTime(started).TotalSeconds, false);
-                    return length;
-                }
-                catch (Exception failure) when (!cancel.IsCancellationRequested
-                                                && failure is HttpRequestException or IOException or TimeoutException
-                                                    or StoreException)
-                {
-                    last = failure;
-                    Record(index, 0, 0, true);
-                }
-                finally
-                {
-                    if (stored != null)
-                        StoreBuffers.Return(stored);
-                }
-            }
-            throw new StoreException(last is StoreException { Kind: StoreFailure.Failed } ? StoreFailure.Failed : StoreFailure.Network,
-                "No Epic mirror served a good piece of the game (" + last?.Message + ").");
-        }
-
-        private int PickMirror()
-        {
-            lock (_speed)
-            {
-                int best = -1;
-                double bestScore = -1;
-                int fewestProbes = 0;
-                for (int i = 0; i < _speed.Length; i++)
-                {
-                    MirrorSpeed speed = _speed[i];
-                    if (speed.Samples == 0 && speed.Failures == 0 && speed.Probing == 0)
-                    {
-                        speed.Probing++;
-                        return i;
-                    }
-                    double score = speed.Samples == 0 ? 0 : speed.BytesPerSecond / (1 + speed.Failures);
-                    if (score > bestScore)
-                    {
-                        best = i;
-                        bestScore = score;
-                    }
-                    if (_speed[i].Probing < _speed[fewestProbes].Probing)
-                        fewestProbes = i;
-                }
-                if (bestScore > 0)
-                    return best;
-                _speed[fewestProbes].Probing++;
-                return fewestProbes;
-            }
-        }
-
-        private void Record(int mirror, int bytes, double seconds, bool failed)
-        {
-            lock (_speed)
-            {
-                MirrorSpeed speed = _speed[mirror];
-                if (speed.Probing > 0)
-                    speed.Probing--;
-                if (failed)
-                {
-                    speed.Failures++;
-                    return;
-                }
-                double rate = bytes / Math.Max(seconds, 0.001);
-                speed.BytesPerSecond = speed.Samples == 0 ? rate : speed.BytesPerSecond * 0.8 + rate * 0.2;
-                speed.Samples++;
-                if (speed.Failures > 0 && speed.Samples % 8 == 0)
-                    speed.Failures--;
-            }
-        }
-
-        // ResponseHeadersRead needs a separate body timeout.
-        private static async Task<(byte[] Buffer, int Length)> DownloadAsync(string url, int limit, CancellationToken cancel,
-            bool ownBuffer = false)
-        {
-            using CancellationTokenSource idle = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-            idle.CancelAfter(TransferTimeout);
-            try
-            {
-                using HttpResponseMessage response = await Cdn.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, idle.Token)
-                    .ConfigureAwait(false);
-                if (!response.IsSuccessStatusCode)
-                {
-                    int code = (int)response.StatusCode;
-                    bool transient = code >= 500 || code == 408 || code == 429;
-                    throw new StoreException(transient ? StoreFailure.Network : StoreFailure.Failed, $"HTTP {code}");
-                }
-                long? declared = response.Content.Headers.ContentLength;
-                if (declared > limit)
-                    throw new DownloadTooLargeException(declared.Value);
-
-                await using Stream body = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
-                if (declared is > 0)
-                    return await ReadExactAsync(body, (int)declared.Value, idle, ownBuffer).ConfigureAwait(false);
-
-                (byte[] buffer, int length) = await ReadUnknownLengthAsync(body, limit, idle).ConfigureAwait(false);
-                if (!ownBuffer)
-                    return (buffer, length);
-                try
-                {
-                    return (buffer.AsSpan(0, length).ToArray(), length);
-                }
-                finally
-                {
-                    StoreBuffers.Return(buffer);
-                }
-            }
-            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
-            {
-                throw new TimeoutException("A download stalled.");
-            }
-        }
-
-        private static async Task<(byte[] Buffer, int Length)> ReadExactAsync(Stream body, int length,
-            CancellationTokenSource idle, bool ownBuffer)
-        {
-            byte[] buffer = ownBuffer ? new byte[length] : StoreBuffers.Rent(length);
-            try
-            {
-                for (int done = 0; done < length;)
-                {
-                    idle.CancelAfter(TransferTimeout);
-                    int read = await body.ReadAsync(buffer.AsMemory(done, length - done), idle.Token).ConfigureAwait(false);
-                    if (read == 0)
-                        throw new EndOfStreamException();
-                    done += read;
-                }
-                return (buffer, length);
-            }
-            catch
-            {
-                if (!ownBuffer)
-                    StoreBuffers.Return(buffer);
-                throw;
-            }
-        }
-
-        private static async Task<(byte[] Buffer, int Length)> ReadUnknownLengthAsync(Stream body, int limit, CancellationTokenSource idle)
-        {
-            CancellationToken cancel = idle.Token;
-            int capacity = Math.Min(UnknownLengthStart, limit);
-            byte[] buffer = StoreBuffers.Rent(capacity);
-            int length = 0;
-            try
-            {
-                while (true)
-                {
-                    if (length == capacity)
-                    {
-                        if (capacity == limit)
-                        {
-                            byte[] probe = new byte[1];
-                            if (await body.ReadAsync(probe, cancel).ConfigureAwait(false) != 0)
-                                throw new DownloadTooLargeException(-1);
-                            return (buffer, length);
-                        }
-                        capacity = (int)Math.Min((long)capacity * 2, limit);
-                        byte[] larger = StoreBuffers.Rent(capacity);
-                        buffer.AsSpan(0, length).CopyTo(larger);
-                        StoreBuffers.Return(buffer);
-                        buffer = larger;
-                    }
-                    idle.CancelAfter(TransferTimeout);
-                    int read = await body.ReadAsync(buffer.AsMemory(length, capacity - length), cancel).ConfigureAwait(false);
-                    if (read == 0)
-                        return (buffer, length);
-                    length += read;
-                }
-            }
-            catch
-            {
-                StoreBuffers.Return(buffer);
-                throw;
-            }
-        }
+        public int Decode(Memory<byte> stored, PlannedChunk chunk, Span<byte> destination) =>
+            EpicManifest.DecodeChunk(stored.Span, chunk, destination);
     }
 }

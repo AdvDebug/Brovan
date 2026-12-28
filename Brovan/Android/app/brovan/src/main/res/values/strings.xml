@@ -577,7 +577,6 @@
     <string name="steam_empty">No Windows games in this Steam account yet.</string>
     <string name="steam_incomplete">Steam did not answer for your games. Brovan tries again when you open this tab.</string>
     <string name="steam_signed_out_again">Your Steam sign-in has expired. Sign in again to see your games.</string>
-    <string name="steam_downloads_later">Steam downloads come in the next update.</string>
     <string name="steam_tab_password">Password</string>
     <string name="steam_tab_qr">QR code</string>
     <string name="steam_account_hint">Steam account name</string>
@@ -626,8 +625,8 @@
     <string name="install_check_cost">Size not checked yet. Checking it downloads %1$s of file lists.</string>
     <string name="install_check_cost_unknown">Size not checked yet. Checking it downloads the game\'s file list.</string>
     <string name="install_check_size">Check size</string>
-    <string name="install_version">Epic · version %1$s</string>
-    <string name="install_release">Epic · %1$s\n%2$s</string>
+    <string name="install_version">%1$s · version %2$s</string>
+    <string name="install_release">%1$s · %2$s\n%3$s</string>
     <string name="install_sizes">Download %1$s\nNeeds %2$s · %3$s free</string>
     <string name="install_no_space">Not enough space. Free up %1$s, then try again.</string>
     <string name="install_wifi_only">Wi-Fi only</string>
@@ -645,7 +644,7 @@
     <string name="download_ready">%1$s is ready to play</string>
     <string name="download_failed">%1$s did not finish downloading</string>
     <string name="download_failed_unknown">Something went wrong. Try again.</string>
-    <string name="download_signed_out">Your Epic sign-in has expired. Sign in again to continue.</string>
+    <string name="download_signed_out">Your %1$s sign-in has expired. Sign in again to continue.</string>
     <string name="download_waiting_network">Waiting for a connection</string>
     <string name="download_no_launch">The game downloaded, but Brovan could not find how to start it.</string>
     <string name="download_close_game">Close the game to continue</string>
@@ -655,7 +654,7 @@
     <string name="update_playable">You can play %1$s until the update finishes. Game files the update changes replace any edits you made to them.</string>
     <string name="update_installed_build">the installed version</string>
     <string name="update_older">Installed by an older Brovan. Updating checks every file, replaces game files that differ, and the game can\'t be played until it finishes.</string>
-    <string name="update_changed">Epic has a newer version. Check the update again.</string>
+    <string name="update_changed">%1$s has a newer version. Check the update again.</string>
     <string name="update_finish_first">Finish or cancel the downloaded update first.</string>
     <string name="update_mark">Update</string>
     <string name="update_available">Update available: %1$s</string>

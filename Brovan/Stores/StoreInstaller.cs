@@ -20,6 +20,9 @@ namespace Brovan.Stores
     {
         // Verify the chunk before returning its network byte count.
         Task<int> FetchAsync(PlannedChunk chunk, Memory<byte> destination, CancellationToken cancel);
+
+        // Bytes the source holds for one chunk while it fetches and decodes it into the destination.
+        long Cost(PlannedChunk chunk);
     }
 
     internal interface IManifestReader
@@ -79,7 +82,7 @@ namespace Brovan.Stores
 
         public IManifestReader Reader { get; init; }
 
-        public string CacheDirectory { get; init; }
+        public ManifestCache SavedManifests { get; init; }
 
         public InstallKind Kind { get; init; }
 
@@ -102,6 +105,7 @@ namespace Brovan.Stores
 
         private readonly InstallPlan _plan;
         private IChunkSource _source;
+        private readonly StoreBuffers _buffers = new();
         private readonly string _root;
         private readonly string _stage;
         private readonly bool _stagedMode;
@@ -248,7 +252,13 @@ namespace Brovan.Stores
             {
                 if (current.Generation.Base != null && !current.Published)
                 {
-                    baseManifest = ReadManifest(state, current.Generation.Base.Source, null);
+                    string baseSource = current.Generation.Base.Source;
+                    baseManifest = ReadFolderManifest(state, baseSource);
+                    if (baseManifest == null && job.SavedManifests?.Read(baseSource) is { } cached)
+                    {
+                        WriteManifest(state, baseSource, cached);
+                        baseManifest = cached;
+                    }
                     baseInventory = ReadInventory(job.Reader, baseManifest);
                     if (baseInventory == null && current.Generation.Staged)
                         throw new StoreException(StoreFailure.Failed, "The installed version's file list is missing. Repair the game.");
@@ -263,6 +273,8 @@ namespace Brovan.Stores
             InstallGeneration baseGeneration = null;
             Func<int, bool> trusted = _ => false;
             bool staged = false;
+            bool skipped = false;
+            bool pendingRemoval = current is { Published: false, Removed: false, Generation: { Staged: false, Base: not null } };
             if (current != null && !repair)
             {
                 if (current.Published)
@@ -277,11 +289,24 @@ namespace Brovan.Stores
                     staged = true;
                     trusted = _ => true;
                 }
+                else if (pendingRemoval)
+                {
+                    baseGeneration = current.Generation.Base;
+                    skipped = true;
+                }
                 else
                 {
                     baseGeneration = current.Generation;
                 }
-                baseManifest = ReadManifest(state, baseGeneration.Source, job.CacheDirectory);
+            }
+            else if (repair && pendingRemoval)
+            {
+                baseGeneration = current.Generation.Base;
+                skipped = true;
+            }
+            if (baseGeneration != null)
+            {
+                baseManifest = ReadManifest(state, baseGeneration.Source, job.SavedManifests);
                 baseInventory = ReadInventory(job.Reader, baseManifest);
                 if (baseInventory == null)
                 {
@@ -289,7 +314,7 @@ namespace Brovan.Stores
                         throw new StoreException(StoreFailure.Failed, "The installed version's file list is missing.");
                     staged = false;
                 }
-                else if (!staged)
+                else if (!staged && !skipped)
                 {
                     System.Collections.BitArray verified;
                     using (InstallJournal old = InstallJournal.Open(journalPath, baseInventory.ChunkCount, baseInventory.Files.Count))
@@ -302,6 +327,8 @@ namespace Brovan.Stores
                 throw new StoreException(StoreFailure.Failed, InPlaceNeeded);
             if (!staged && baseInventory != null)
                 CheckBlockers(root, target.Inventory().Files, baseInventory.Files, FolderNames(state));
+            else if (!staged && (baseGeneration != null || job.Kind != InstallKind.Install))
+                CheckShapes(root, target.Files);
             if (job.Manifest != null)
                 WriteManifest(state, wanted.Source, job.Manifest);
             if (baseManifest != null)
@@ -349,6 +376,7 @@ namespace Brovan.Stores
                     List<InventoryFile> target = _plan.Inventory().Files;
                     StringComparer names = FolderNames(state);
                     CheckBlockers(_root, target, _baseInventory.Files, names);
+                    // The base manifest defines which paths the installer manages.
                     List<string> remove = InstallPlan.RemovedPaths(target, _baseInventory.Files, names);
                     RemoveFiles(_root, remove, _baseInventory.Files);
                     AddPurge(state, remove);
@@ -633,11 +661,11 @@ namespace Brovan.Stores
         private async ValueTask ApplyChunkAsync(int index, CancellationToken cancel)
         {
             PlannedChunk chunk = _plan.Chunks[index];
-            long charge = (long)chunk.Size * 2 + 4096;
+            long charge = _buffers.Capacity(chunk.Size) + _source.Cost(chunk);
             int units = (int)Math.Min(_budgetUnits, (charge + BudgetUnit - 1) / BudgetUnit);
             await TakeBudgetAsync(units, cancel).ConfigureAwait(false);
 
-            byte[] data = StoreBuffers.Rent(chunk.Size);
+            byte[] data = _buffers.Rent(chunk.Size);
             try
             {
                 int downloaded = await FetchAsync(chunk, data.AsMemory(0, chunk.Size), cancel).ConfigureAwait(false);
@@ -646,7 +674,7 @@ namespace Brovan.Stores
             }
             finally
             {
-                StoreBuffers.Return(data);
+                _buffers.Return(data);
                 _budget.Release(units);
             }
 
@@ -998,6 +1026,27 @@ namespace Brovan.Stores
                 throw new StoreException(StoreFailure.Failed, $"{blocker} is in the way of the update.");
         }
 
+        // Without the base's list any existing file may be the game's, so only a wrong file or folder shape blocks.
+        private static void CheckShapes(string root, List<PlannedFile> target)
+        {
+            string previous = "";
+            foreach (PlannedFile file in target)
+            {
+                string path = file.Path;
+                for (int slash = path.IndexOf('/'); slash > 0; slash = path.IndexOf('/', slash + 1))
+                {
+                    if (previous.Length > slash && previous[slash] == '/' && previous.AsSpan(0, slash).SequenceEqual(path.AsSpan(0, slash)))
+                        continue;
+                    string prefix = path[..slash];
+                    if (File.Exists(InstallPlan.HostPath(root, prefix)))
+                        throw new StoreException(StoreFailure.Failed, $"{prefix} is in the way of the game's files.");
+                }
+                if (Directory.Exists(InstallPlan.HostPath(root, path)))
+                    throw new StoreException(StoreFailure.Failed, $"{path} is in the way of the game's files.");
+                previous = path;
+            }
+        }
+
         private static string FindBlocker(string root, List<InventoryFile> target, List<InventoryFile> baseFiles,
             StringComparer names)
         {
@@ -1126,7 +1175,7 @@ namespace Brovan.Stores
         }
 
         public static InstallEstimate Estimate(string root, InstallPlan target, string targetSource, IManifestReader reader,
-            string cacheDirectory)
+            ManifestCache saved)
         {
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
                 return new InstallEstimate(false, false, target.DownloadSize, target.InstallSize);
@@ -1138,7 +1187,7 @@ namespace Brovan.Stores
                 : current is { Generation.Staged: true } ? current.Generation.Base : null;
             if (installed != null && installed.Source.Equals(targetSource, StringComparison.OrdinalIgnoreCase))
                 return new InstallEstimate(false, false, target.DownloadSize, target.InstallSize);
-            byte[] baseManifest = installed == null ? null : ReadManifest(state, installed.Source, cacheDirectory);
+            byte[] baseManifest = installed == null ? null : ReadManifest(state, installed.Source, saved);
             PlanInventory baseFiles = ReadInventory(reader, baseManifest);
             if (baseFiles == null)
             {
@@ -1258,16 +1307,19 @@ namespace Brovan.Stores
             }
         }
 
-        public static byte[] SavedManifest(string root, string source, string cacheDirectory) =>
-            ReadManifest(Path.Combine(root, StateDirectory), source, cacheDirectory);
+        public static byte[] SavedManifest(string root, string source, ManifestCache saved) =>
+            ReadManifest(Path.Combine(root, StateDirectory), source, saved);
 
-        public static PlanInventory SavedInventory(string root, string source, string cacheDirectory, IManifestReader reader) =>
-            ReadInventory(reader, SavedManifest(root, source, cacheDirectory));
+        public static PlanInventory SavedInventory(string root, string source, ManifestCache saved, IManifestReader reader) =>
+            ReadInventory(reader, SavedManifest(root, source, saved));
 
         private static string ManifestPath(string state, string source) =>
             Path.Combine(state, source.ToUpperInvariant() + ".manifest");
 
-        private static byte[] ReadManifest(string state, string source, string cacheDirectory)
+        private static byte[] ReadManifest(string state, string source, ManifestCache saved) =>
+            ReadFolderManifest(state, source) ?? (ManifestCache.IsKey(source) ? saved?.Read(source) : null);
+
+        private static byte[] ReadFolderManifest(string state, string source)
         {
             if (!ManifestCache.IsKey(source))
                 return null;
@@ -1286,7 +1338,7 @@ namespace Brovan.Stores
             {
                 Brovan.Core.Helpers.Utils.LogError("store manifest read failed: " + failure.Message);
             }
-            return new ManifestCache(cacheDirectory, MemoryBudget.StoreManifestDirectoryBytes).Read(source);
+            return null;
         }
 
         private static void WriteManifest(string state, string source, byte[] manifest)
@@ -1445,6 +1497,8 @@ namespace Brovan.Stores
                 plan.ChunkCount * 96L + (parse ? plan.PlanBytes + PartIndex.Bytes(plan.ChunkCount, plan.PartCount) : 0);
 
             public bool Covers(PlannedChunk chunk) => Parts(chunk) != null;
+
+            public long Cost(PlannedChunk chunk) => _network.Cost(chunk);
 
             public async Task<int> FetchAsync(PlannedChunk chunk, Memory<byte> destination, CancellationToken cancel)
             {

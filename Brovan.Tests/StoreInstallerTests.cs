@@ -55,6 +55,8 @@ namespace Brovan.Tests
                     throw new StoreException(StoreFailure.Failed, "bad piece");
                 return Task.FromResult(Data[index].Length);
             }
+
+            public long Cost(PlannedChunk chunk) => (long)chunk.Size * 2 + 4096;
         }
 
         private static void AddFile(byte[][] data, List<PlannedFile> files, Dictionary<string, byte[]> expected,
@@ -321,14 +323,15 @@ namespace Brovan.Tests
                 journal.MarkSwitching();
             File.Delete(Path.Combine(_root, StoreInstaller.StateDirectory, "stage", "3"));
             FakeSource source = new(update.Data);
-            PreparedInstall pinned = StoreCommands.ResolveInstall(InstallKind.Update, "2:update", _root, null, Digest,
-                update.Reader, () => source, () => throw new InvalidOperationException("Unexpected Live request"));
+            PreparedInstall pinned = StoreCommands.ResolveInstall(InstallKind.Update, "2:update", _root, null, Convert.ToHexString(Digest),
+                update.Reader, () => throw new InvalidOperationException("Unexpected Live request"));
             Assert.Equal(update.ManifestB, pinned.Manifest);
+            Assert.Null(pinned.Mirrors);
             await Assert.ThrowsAsync<StoreException>(() => StoreInstaller.RunAsync(
-                Job(update.Reader, pinned.Plan, pinned.Manifest, "2:update", false), pinned.Source, _root, Options(),
+                Job(update.Reader, pinned.Plan, pinned.Manifest, "2:update", false), source, _root, Options(),
                 CancellationToken.None));
             Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(
-                Job(update.Reader, pinned.Plan, pinned.Manifest, "2:update"), pinned.Source, _root, Options(), CancellationToken.None));
+                Job(update.Reader, pinned.Plan, pinned.Manifest, "2:update"), source, _root, Options(), CancellationToken.None));
             Assert.Contains(13, source.Requested);
             AssertFolder(update.ExpectedB, "Data/Deep/Notes.txt");
         }
@@ -343,9 +346,9 @@ namespace Brovan.Tests
             await StoreInstaller.RunAsync(Job(setup.Plan, digest), new FakeSource(setup.Data), _root, Options(),
                 CancellationToken.None);
 
-            PreparedInstall current = new("latest", setup.Plan, digest, new FakeSource(setup.Data), manifest);
-            PreparedInstall repair = StoreCommands.ResolveInstall(InstallKind.Repair, "2:repair", _root, null, digest,
-                reader, () => throw new InvalidOperationException("Unexpected chunk source request"), () => current);
+            PreparedInstall current = new("latest", setup.Plan, digest, new[] { "https://mirror/" }, manifest);
+            PreparedInstall repair = StoreCommands.ResolveInstall(InstallKind.Repair, "2:repair", _root, null, Convert.ToHexString(digest),
+                reader, () => current);
             Assert.Equal(current with { Version = setup.Plan.Build }, repair);
         }
 
@@ -362,10 +365,11 @@ namespace Brovan.Tests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
                 Job(reader, setup.Plan, manifest, "2:repair"), new FakeSource(setup.Data) { CancelAfter = 0, Cancel = cancel },
                 _root, Options(), cancel.Token));
-            PreparedInstall pinned = StoreCommands.ResolveInstall(InstallKind.Repair, "2:repair", _root, null, Digest,
-                reader, () => new FakeSource(setup.Data), () => throw new InvalidOperationException("Unexpected Live request"));
+            PreparedInstall pinned = StoreCommands.ResolveInstall(InstallKind.Repair, "2:repair", _root, null, Convert.ToHexString(Digest),
+                reader, () => throw new InvalidOperationException("Unexpected Live request"));
             Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(
-                Job(reader, pinned.Plan, pinned.Manifest, "2:repair"), pinned.Source, _root, Options(), CancellationToken.None));
+                Job(reader, pinned.Plan, pinned.Manifest, "2:repair"), new FakeSource(setup.Data), _root, Options(),
+                CancellationToken.None));
             AssertInstalled(setup.Expected);
         }
 
@@ -668,7 +672,8 @@ namespace Brovan.Tests
         public async Task BackgroundInstallReportsItsProgressAndEnd()
         {
             (InstallPlan plan, byte[][] data, Dictionary<string, byte[]> expected) = MakePlan();
-            Assert.True(StoreDownloads.Start("test:game", Job(plan), new FakeSource(data), _root, 2));
+            Assert.True(StoreDownloads.Start("test:game", Job(plan), new FakeSource(data), _root, 2, out bool taken));
+            Assert.True(taken);
             DownloadStatus status = await WaitForDownloadAsync();
             Assert.Equal(DownloadState.Done, status.State);
             Assert.Equal("test:game", status.Key);
@@ -676,20 +681,29 @@ namespace Brovan.Tests
             AssertInstalled(expected);
         }
 
-        private sealed class BrokenSource : IChunkSource
+        private sealed class BrokenSource : IChunkSource, IDisposable
         {
+            public volatile bool Disposed;
+
             public Task<int> FetchAsync(PlannedChunk chunk, Memory<byte> destination, CancellationToken cancel) =>
                 throw new InvalidOperationException("broken source");
+
+            public long Cost(PlannedChunk chunk) => chunk.Size;
+
+            public void Dispose() => Disposed = true;
         }
 
         [Fact]
         public async Task BackgroundInstallThatThrowsEndsAsFailed()
         {
             (InstallPlan plan, _, _) = MakePlan();
-            Assert.True(StoreDownloads.Start("test:broken", Job(plan), new BrokenSource(), _root, 2));
+            BrokenSource source = new();
+            Assert.True(StoreDownloads.Start("test:broken", Job(plan), source, _root, 2, out bool taken));
+            Assert.True(taken);
             DownloadStatus status = await WaitForDownloadAsync();
             Assert.Equal(DownloadState.Failed, status.State);
             Assert.Contains("broken source", status.Message);
+            Assert.True(source.Disposed);
         }
 
         [Fact]
@@ -1078,6 +1092,408 @@ namespace Brovan.Tests
             writer.Write((uint)data.Length);
             writer.Write(stored);
             return file.ToArray();
+        }
+
+        private sealed class UnreadableReader : IManifestReader
+        {
+            private readonly byte[] _unreadable;
+
+            public UnreadableReader(byte[] unreadable)
+            {
+                _unreadable = unreadable;
+            }
+
+            public InstallPlan Plan(byte[] manifest) => manifest.AsSpan().SequenceEqual(_unreadable)
+                ? throw new StoreException(StoreFailure.Failed, "unreadable")
+                : SteamManifests.Reader.Plan(manifest);
+
+            public PlanInventory Inventory(byte[] manifest) => Plan(manifest).Inventory();
+        }
+
+        private sealed class KeyedSource : IChunkSource
+        {
+            private readonly Dictionary<string, byte[]> _data;
+            private int _served;
+            public int CancelAfter = int.MaxValue;
+            public CancellationTokenSource Cancel;
+
+            public KeyedSource(Dictionary<string, byte[]> data)
+            {
+                _data = data;
+            }
+
+            public Task<int> FetchAsync(PlannedChunk chunk, Memory<byte> destination, CancellationToken cancel)
+            {
+                if (Interlocked.Increment(ref _served) > CancelAfter)
+                {
+                    Cancel.Cancel();
+                    throw new OperationCanceledException(Cancel.Token);
+                }
+                _data[chunk.Key].CopyTo(destination);
+                return Task.FromResult(chunk.Size);
+            }
+
+            public long Cost(PlannedChunk chunk) => chunk.Size;
+        }
+
+        private static byte[] SteamPayload(Dictionary<string, byte[]> data, params (string Name, int Seed)[] files)
+        {
+            ProtoWriter payload = new();
+            foreach ((string name, int seed) in files)
+            {
+                byte[] content = new byte[3000 + seed];
+                new Random(seed).NextBytes(content);
+                ProtoWriter file = new ProtoWriter().String(1, name).UInt(2, (ulong)content.Length).Bytes(5, SHA1.HashData(content));
+                for (int offset = 0; offset < content.Length; offset += 1024)
+                {
+                    byte[] piece = content.AsSpan(offset, Math.Min(1024, content.Length - offset)).ToArray();
+                    data[Convert.ToHexStringLower(SHA1.HashData(piece))] = piece;
+                    file.Message(6, new ProtoWriter().Bytes(1, SHA1.HashData(piece)).UInt(3, (ulong)offset)
+                        .UInt(4, (ulong)piece.Length).UInt(5, (ulong)piece.Length + 40));
+                }
+                payload.Message(1, file);
+            }
+            return payload.Written.ToArray();
+        }
+
+        private static InstallJob SteamJob(byte[] container, string operation, InstallKind kind)
+        {
+            InstallPlan plan = SteamManifests.Reader.Plan(container);
+            return new InstallJob
+            {
+                Plan = plan,
+                Manifest = container,
+                Generation = new InstallGeneration(Convert.ToHexString(SHA1.HashData(container)), operation, false, plan.Build,
+                    plan.LaunchExe, plan.LaunchCommand, "", "") { BuildKey = SteamManifests.BuildKey(SteamManifests.Read(container)) },
+                Reader = SteamManifests.Reader,
+                Kind = kind,
+                AllowInPlace = true,
+            };
+        }
+
+        [Fact]
+        public async Task SteamUpdateResumeKeepsItsPinnedDepotsWhateverSteamSelectsNow()
+        {
+            Dictionary<string, byte[]> data = new();
+            byte[] game = SteamPayload(data, ("Game.exe", 1), ("Data\\a.bin", 2));
+            byte[] english = SteamPayload(data, ("Data\\b.bin", 3));
+            byte[] englishB = SteamPayload(data, ("Data\\b.bin", 4), ("Data\\c.bin", 5));
+            byte[] installed = SteamManifests.Write(new SteamContainer("100", "Game.exe", "", "",
+                new() { new SteamDepot(1, 10, game), new SteamDepot(2, 20, english) }));
+            byte[] update = SteamManifests.Write(new SteamContainer("101", "Game.exe", "", "",
+                new() { new SteamDepot(1, 10, game), new SteamDepot(2, 21, englishB) }));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(installed, "1:install", InstallKind.Install),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+
+            using CancellationTokenSource cancel = new();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                SteamJob(update, "2:update", InstallKind.Update), new KeyedSource(data) { CancelAfter = 1, Cancel = cancel },
+                _root, Options(), cancel.Token));
+
+            string updateKey = SteamManifests.BuildKey(SteamManifests.Read(update));
+            PreparedInstall pinned = StoreCommands.ResolveInstall(InstallKind.Update, "2:update", _root, null, updateKey,
+                SteamManifests.Reader, () => throw new InvalidOperationException("Unexpected Live request"));
+            Assert.Equal(update, pinned.Manifest);
+            Assert.Equal(updateKey, pinned.BuildKey);
+            Assert.Equal(InstallOutcome.Staged, await StoreInstaller.RunAsync(SteamJob(pinned.Manifest, "2:update", InstallKind.Update),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            Assert.Equal(SwitchOutcome.Published, StoreInstaller.Switch(_root, SteamManifests.Reader, "2:update"));
+
+            FolderState state = StoreInstaller.Inspect(_root, out _);
+            Assert.True(state.Published);
+            Assert.Equal(updateKey, state.Generation.BuildKey);
+            Assert.NotEqual(state.Generation.Source, state.Generation.BuildKey);
+            Assert.True(File.Exists(Path.Combine(_root, "Data", "c.bin")));
+        }
+
+        [Fact]
+        public async Task SteamRepairWithoutASavedListTakesALiveBuildWithTheSameKey()
+        {
+            Dictionary<string, byte[]> data = new();
+            byte[] game = SteamPayload(data, ("Game.exe", 1), ("Data\\a.bin", 2));
+            byte[] installed = SteamManifests.Write(new SteamContainer("100", "Game.exe", "", "", new() { new SteamDepot(1, 10, game) }));
+            byte[] renumbered = SteamManifests.Write(new SteamContainer("101", "Game.exe", "", "", new() { new SteamDepot(1, 10, game) }));
+            byte[] changed = SteamManifests.Write(new SteamContainer("102", "Game.exe", "", "", new() { new SteamDepot(1, 11, game) }));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(installed, "1:install", InstallKind.Install),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            PreparedInstall Live(byte[] container) => new(SteamManifests.Read(container).Version, SteamManifests.Reader.Plan(container),
+                SHA1.HashData(container), null, container) { BuildKey = SteamManifests.BuildKey(SteamManifests.Read(container)) };
+            Assert.Equal(installed, StoreCommands.ResolveInstall(InstallKind.Repair, "2:repair", _root, null, null,
+                SteamManifests.Reader, () => throw new InvalidOperationException("Unexpected Live request")).Manifest);
+            Assert.Equal(renumbered, StoreCommands.ResolveInstall(InstallKind.Repair, "2:repair", _root, null, null,
+                new UnreadableReader(installed), () => Live(renumbered)).Manifest);
+            File.Delete(Path.Combine(_root, StoreInstaller.StateDirectory, Convert.ToHexString(SHA1.HashData(installed)) + ".manifest"));
+            PreparedInstall repair = StoreCommands.ResolveInstall(InstallKind.Repair, "2:repair", _root, null, null,
+                SteamManifests.Reader, () => Live(renumbered));
+            Assert.Equal(renumbered, repair.Manifest);
+            Assert.Equal("101", repair.Version);
+            Assert.Throws<StoreException>(() => StoreCommands.ResolveInstall(InstallKind.Repair, "2:repair", _root, null, null,
+                SteamManifests.Reader, () => Live(changed)));
+
+            File.Delete(Path.Combine(_root, "Data", "a.bin"));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(repair.Manifest, "2:repair", InstallKind.Repair),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            Assert.True(File.Exists(Path.Combine(_root, "Data", "a.bin")));
+        }
+
+        [Fact]
+        public async Task RetargetingAnUnfinishedChangeStillRemovesItsBaseLeftovers()
+        {
+            Dictionary<string, byte[]> data = new();
+            byte[] a = SteamManifests.Write(new SteamContainer("1", "Game.exe", "", "",
+                new() { new SteamDepot(1, 10, SteamPayload(data, ("Old.dll", 2), ("Game.exe", 1))) }));
+            byte[] b = SteamManifests.Write(new SteamContainer("2", "Game.exe", "", "",
+                new() { new SteamDepot(1, 11, SteamPayload(data, ("Game.exe", 1), ("New.dll", 3))) }));
+            byte[] c = SteamManifests.Write(new SteamContainer("3", "Game.exe", "", "",
+                new() { new SteamDepot(1, 12, SteamPayload(data, ("Game.exe", 1), ("New.dll", 4))) }));
+
+            InstallOptions single = Options();
+            single.Downloads = 1;
+            using (CancellationTokenSource first = new())
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                    SteamJob(a, "1:install", InstallKind.Install), new KeyedSource(data) { CancelAfter = 1, Cancel = first },
+                    _root, single, first.Token));
+            }
+            Assert.True(File.Exists(Path.Combine(_root, "Old.dll")));
+
+            using (CancellationTokenSource second = new())
+            {
+                second.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                    SteamJob(b, "1:install", InstallKind.Install), new KeyedSource(data), _root, Options(), second.Token));
+            }
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(c, "1:install", InstallKind.Install),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            Assert.False(File.Exists(Path.Combine(_root, "Old.dll")));
+            Assert.True(File.Exists(Path.Combine(_root, "New.dll")));
+        }
+
+        [Fact]
+        public async Task SteamPausedInstallKeepsItsPlanWhenOnlyTheVersionChanged()
+        {
+            Dictionary<string, byte[]> data = new();
+            byte[] game = SteamPayload(data, ("Game.exe", 1), ("Data\\a.bin", 2), ("Data\\b.bin", 3));
+            byte[] paused = SteamManifests.Write(new SteamContainer("100", "Game.exe", "", "", new() { new SteamDepot(1, 10, game) }));
+            byte[] renumbered = SteamManifests.Write(new SteamContainer("101", "Game.exe", "", "", new() { new SteamDepot(1, 10, game) }));
+            using (CancellationTokenSource cancel = new())
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                    SteamJob(paused, "1:install", InstallKind.Install), new KeyedSource(data) { CancelAfter = 2, Cancel = cancel },
+                    _root, Options(), cancel.Token));
+            }
+
+            PreparedInstall live = new("101", SteamManifests.Reader.Plan(renumbered), SHA1.HashData(renumbered), null, renumbered)
+            {
+                BuildKey = SteamManifests.BuildKey(SteamManifests.Read(renumbered)),
+            };
+            PreparedInstall resumed = StoreCommands.ResolveInstall(InstallKind.Install, "1:install", _root, null, live.BuildKey,
+                SteamManifests.Reader, () => live);
+            Assert.Equal(paused, resumed.Manifest);
+            Assert.Equal("100", resumed.Version);
+            Assert.Equal(live.BuildKey, resumed.BuildKey);
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(resumed.Manifest, "1:install", InstallKind.Install),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task RetargetingAfterTheRemovalStepKeepsTheNewerBase()
+        {
+            Dictionary<string, byte[]> data = new();
+            byte[] a = SteamManifests.Write(new SteamContainer("1", "Game.exe", "", "",
+                new() { new SteamDepot(1, 10, SteamPayload(data, ("Old.dll", 2), ("Game.exe", 1))) }));
+            byte[] b = SteamManifests.Write(new SteamContainer("2", "Game.exe", "", "",
+                new() { new SteamDepot(1, 11, SteamPayload(data, ("New.dll", 3), ("Game.exe", 1))) }));
+            byte[] c = SteamManifests.Write(new SteamContainer("3", "Game.exe", "", "",
+                new() { new SteamDepot(1, 12, SteamPayload(data, ("Game.exe", 1), ("New.dll", 4))) }));
+            InstallOptions single = Options();
+            single.Downloads = 1;
+            using (CancellationTokenSource first = new())
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                    SteamJob(a, "1:install", InstallKind.Install), new KeyedSource(data) { CancelAfter = 1, Cancel = first },
+                    _root, single, first.Token));
+            }
+            Assert.True(File.Exists(Path.Combine(_root, "Old.dll")));
+            using (CancellationTokenSource second = new())
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                    SteamJob(b, "1:install", InstallKind.Install), new KeyedSource(data) { CancelAfter = 1, Cancel = second },
+                    _root, single, second.Token));
+            }
+            Assert.False(File.Exists(Path.Combine(_root, "Old.dll")));
+            Assert.True(File.Exists(Path.Combine(_root, "New.dll")));
+
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(c, "1:install", InstallKind.Install),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            InstallPlan planC = SteamManifests.Reader.Plan(c);
+            Assert.Equal(planC.Files.Find(file => file.Path == "New.dll").Sha1,
+                SHA1.HashData(File.ReadAllBytes(Path.Combine(_root, "New.dll"))));
+        }
+
+        [Fact]
+        public async Task RepairOfAnUnfinishedInPlaceUpdateStillRemovesItsBaseLeftovers()
+        {
+            Dictionary<string, byte[]> data = new();
+            byte[] a = SteamManifests.Write(new SteamContainer("1", "Game.exe", "", "",
+                new() { new SteamDepot(1, 10, SteamPayload(data, ("Game.exe", 1), ("Old.dll", 2))) }));
+            byte[] b = SteamManifests.Write(new SteamContainer("2", "Game.exe", "", "",
+                new() { new SteamDepot(1, 11, SteamPayload(data, ("Game.exe", 1), ("New.dll", 3))) }));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(a, "1:install", InstallKind.Install),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            string baseList = Path.Combine(_root, StoreInstaller.StateDirectory, Convert.ToHexString(SHA1.HashData(a)) + ".manifest");
+            File.Delete(baseList);
+            using (CancellationTokenSource second = new())
+            {
+                second.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                    SteamJob(b, "2:update", InstallKind.Update), new KeyedSource(data), _root, Options(), second.Token));
+            }
+            Assert.True(File.Exists(Path.Combine(_root, "Old.dll")));
+            Assert.False(StoreInstaller.Inspect(_root, out _).Removed);
+            File.WriteAllBytes(baseList, a);
+
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(b, "3:repair", InstallKind.Repair),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            Assert.False(File.Exists(Path.Combine(_root, "Old.dll")));
+            Assert.True(File.Exists(Path.Combine(_root, "New.dll")));
+        }
+
+        [Fact]
+        public async Task RetargetingWithoutTheBaseListRemovesNothing()
+        {
+            Dictionary<string, byte[]> data = new();
+            byte[] a = SteamManifests.Write(new SteamContainer("1", "Game.exe", "", "",
+                new() { new SteamDepot(1, 10, SteamPayload(data, ("Game.exe", 1))) }));
+            byte[] b = SteamManifests.Write(new SteamContainer("2", "Game.exe", "", "",
+                new() { new SteamDepot(1, 11, SteamPayload(data, ("Game.exe", 1), ("config.ini", 2))) }));
+            byte[] c = SteamManifests.Write(new SteamContainer("3", "Game.exe", "", "",
+                new() { new SteamDepot(1, 12, SteamPayload(data, ("Game.exe", 1), ("New.dll", 3))) }));
+            using (CancellationTokenSource first = new())
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                    SteamJob(a, "1:install", InstallKind.Install), new KeyedSource(data) { CancelAfter = 1, Cancel = first },
+                    _root, Options(), first.Token));
+            }
+            string state = Path.Combine(_root, StoreInstaller.StateDirectory);
+            File.Delete(Path.Combine(state, Convert.ToHexString(SHA1.HashData(a)) + ".manifest"));
+            byte[] mine = Encoding.UTF8.GetBytes("user settings");
+            File.WriteAllBytes(Path.Combine(_root, "config.ini"), mine);
+            using (CancellationTokenSource second = new())
+            {
+                second.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                    SteamJob(b, "1:install", InstallKind.Install), new KeyedSource(data), _root, Options(), second.Token));
+            }
+            Assert.False(StoreInstaller.Inspect(_root, out _).Removed);
+
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(c, "1:install", InstallKind.Install),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            Assert.Equal(mine, File.ReadAllBytes(Path.Combine(_root, "config.ini")));
+        }
+
+        [Fact]
+        public async Task StagedResumeRestoresABaseListFoundOnlyInTheCache()
+        {
+            Dictionary<string, byte[]> data = new();
+            byte[] installed = SteamManifests.Write(new SteamContainer("100", "Game.exe", "", "",
+                new() { new SteamDepot(1, 10, SteamPayload(data, ("Game.exe", 1), ("Data\\a.bin", 2))) }));
+            byte[] update = SteamManifests.Write(new SteamContainer("101", "Game.exe", "", "",
+                new() { new SteamDepot(1, 11, SteamPayload(data, ("Game.exe", 1), ("Data\\b.bin", 3))) }));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(installed, "1:install", InstallKind.Install),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            using (CancellationTokenSource cancel = new())
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => StoreInstaller.RunAsync(
+                    SteamJob(update, "2:update", InstallKind.Update), new KeyedSource(data) { CancelAfter = 1, Cancel = cancel },
+                    _root, Options(), cancel.Token));
+            }
+
+            string installedHash = Convert.ToHexString(SHA1.HashData(installed));
+            string stores = _root + "-stores";
+            ManifestCache cache = new(stores, "steam", 1 << 20);
+            cache.Write(installedHash, installed);
+            File.Delete(Path.Combine(_root, StoreInstaller.StateDirectory, installedHash + ".manifest"));
+            InstallJob staged = SteamJob(update, "2:update", InstallKind.Update);
+            InstallJob resumed = new()
+            {
+                Plan = staged.Plan,
+                Manifest = staged.Manifest,
+                Generation = staged.Generation,
+                Reader = staged.Reader,
+                Kind = staged.Kind,
+                AllowInPlace = true,
+                SavedManifests = cache,
+            };
+            try
+            {
+                Assert.Equal(InstallOutcome.Staged, await StoreInstaller.RunAsync(resumed, new KeyedSource(data), _root, Options(),
+                    CancellationToken.None));
+            }
+            finally
+            {
+                Directory.Delete(stores, true);
+            }
+            Assert.Equal(SwitchOutcome.Published, StoreInstaller.Switch(_root, SteamManifests.Reader, "2:update"));
+            Assert.True(File.Exists(Path.Combine(_root, "Data", "b.bin")));
+            Assert.False(File.Exists(Path.Combine(_root, "Data", "a.bin")));
+        }
+
+        [Fact]
+        public async Task UpdateWithoutTheBaseListRefusesAFileWhereItNeedsAFolder()
+        {
+            Dictionary<string, byte[]> data = new();
+            byte[] a = SteamManifests.Write(new SteamContainer("1", "Game.exe", "", "",
+                new() { new SteamDepot(1, 10, SteamPayload(data, ("Game.exe", 1), ("Data", 2))) }));
+            byte[] b = SteamManifests.Write(new SteamContainer("2", "Game.exe", "", "",
+                new() { new SteamDepot(1, 11, SteamPayload(data, ("Game.exe", 1), ("Data\\game.bin", 3))) }));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(a, "1:install", InstallKind.Install),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            File.Delete(Path.Combine(_root, StoreInstaller.StateDirectory, Convert.ToHexString(SHA1.HashData(a)) + ".manifest"));
+
+            StoreException blocked = await Assert.ThrowsAsync<StoreException>(() => StoreInstaller.RunAsync(
+                SteamJob(b, "2:update", InstallKind.Update), new KeyedSource(data), _root, Options(), CancellationToken.None));
+            Assert.Contains("Data", blocked.Message);
+            FolderState state = StoreInstaller.Inspect(_root, out _);
+            Assert.True(state.Published);
+            Assert.Equal("1:install", state.Generation.Operation);
+        }
+
+        [Fact]
+        public async Task UpdateWithoutAJournalRefusesAFileWhereItNeedsAFolder()
+        {
+            Dictionary<string, byte[]> data = new();
+            byte[] a = SteamManifests.Write(new SteamContainer("1", "Game.exe", "", "",
+                new() { new SteamDepot(1, 10, SteamPayload(data, ("Game.exe", 1), ("Data", 2))) }));
+            byte[] b = SteamManifests.Write(new SteamContainer("2", "Game.exe", "", "",
+                new() { new SteamDepot(1, 11, SteamPayload(data, ("Game.exe", 1), ("Data\\game.bin", 3))) }));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(a, "1:install", InstallKind.Install),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            File.Delete(JournalPath);
+
+            StoreException blocked = await Assert.ThrowsAsync<StoreException>(() => StoreInstaller.RunAsync(
+                SteamJob(b, "2:update", InstallKind.Update), new KeyedSource(data), _root, Options(), CancellationToken.None));
+            Assert.Contains("Data", blocked.Message);
+            Assert.False(File.Exists(JournalPath));
+        }
+
+        [Fact]
+        public async Task RepairRefusesAFolderWhereAGameFileBelongs()
+        {
+            Dictionary<string, byte[]> data = new();
+            byte[] a = SteamManifests.Write(new SteamContainer("1", "Game.exe", "", "",
+                new() { new SteamDepot(1, 10, SteamPayload(data, ("Game.exe", 1), ("Data.bin", 2))) }));
+            Assert.Equal(InstallOutcome.Published, await StoreInstaller.RunAsync(SteamJob(a, "1:install", InstallKind.Install),
+                new KeyedSource(data), _root, Options(), CancellationToken.None));
+            File.Delete(Path.Combine(_root, "Data.bin"));
+            Directory.CreateDirectory(Path.Combine(_root, "Data.bin", "inside"));
+
+            StoreException blocked = await Assert.ThrowsAsync<StoreException>(() => StoreInstaller.RunAsync(
+                SteamJob(a, "2:repair", InstallKind.Repair), new KeyedSource(data), _root, Options(), CancellationToken.None));
+            Assert.Contains("Data.bin", blocked.Message);
+            FolderState state = StoreInstaller.Inspect(_root, out _);
+            Assert.True(state.Published);
+            Assert.Equal("1:install", state.Generation.Operation);
         }
     }
 }

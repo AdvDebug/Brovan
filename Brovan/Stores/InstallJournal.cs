@@ -13,12 +13,19 @@ namespace Brovan.Stores
     {
         public const string AllContent = "all";
         private const int MaxText = 8192;
+        private readonly string _buildKey;
 
         public string Selection { get; init; } = AllContent;
 
         public InstallGeneration Base { get; init; }
 
         public bool Legacy { get; init; }
+
+        public string BuildKey
+        {
+            get => _buildKey ?? Source;
+            init => _buildKey = value == Source ? null : value;
+        }
 
         public string Identity => Source + ":" + Selection;
 
@@ -46,6 +53,8 @@ namespace Brovan.Stores
             writer.WriteString("namespace", generation.Namespace);
             writer.WriteString("item", generation.Item);
             writer.WriteBoolean("legacy", generation.Legacy);
+            if (generation._buildKey != null)
+                writer.WriteString("buildKey", generation._buildKey);
             if (generation.Base != null)
             {
                 writer.WritePropertyName("base");
@@ -75,8 +84,9 @@ namespace Brovan.Stores
             {
                 Selection = Text(element, "selection"),
                 Legacy = element.GetProperty("legacy").GetBoolean(),
+                BuildKey = element.TryGetProperty("buildKey", out _) ? Text(element, "buildKey") : null,
             };
-            if (!ManifestCache.IsKey(generation.Source) || generation.Selection.Length == 0)
+            if (!ManifestCache.IsKey(generation.Source) || !ManifestCache.IsKey(generation.BuildKey) || generation.Selection.Length == 0)
                 return null;
             if (outer && element.TryGetProperty("base", out JsonElement baseElement))
             {
@@ -97,7 +107,7 @@ namespace Brovan.Stores
         }
     }
 
-    internal sealed record FolderState(InstallGeneration Generation, bool Published, bool Staged, bool Switching);
+    internal sealed record FolderState(InstallGeneration Generation, bool Published, bool Staged, bool Switching, bool Removed);
 
     // A torn record ends replay.
     internal sealed class InstallJournal : IDisposable
@@ -166,7 +176,7 @@ namespace Brovan.Stores
             using (file)
             {
                 InstallGeneration generation = null;
-                bool published = false, staged = false, switching = false;
+                bool published = false, staged = false, switching = false, removed = false;
                 foreach (byte[] payload in Records(file))
                 {
                     if (generation == null)
@@ -176,6 +186,8 @@ namespace Brovan.Stores
                             return null;
                         continue;
                     }
+                    if (!WellFormed(payload))
+                        break;
                     switch (payload[0])
                     {
                         case RecordOperation: generation = WithOperation(generation, payload); break;
@@ -184,9 +196,10 @@ namespace Brovan.Stores
                         case RecordStaged: staged = true; break;
                         case RecordSwitching: switching = true; break;
                         case RecordFilesUnverified: staged = false; break;
+                        case RecordRemoved: removed = true; break;
                     }
                 }
-                return generation == null ? null : new FolderState(generation, published, staged, switching);
+                return generation == null ? null : new FolderState(generation, published, staged, switching, removed);
             }
         }
 
@@ -293,8 +306,33 @@ namespace Brovan.Stores
             }
         }
 
+        private static bool WellFormed(byte[] payload)
+        {
+            switch (payload[0])
+            {
+                case RecordOperation:
+                    return true;
+                case RecordPublished or RecordUnpublished or RecordStaged or RecordSwitching or RecordChecked or RecordRemoved:
+                    return payload.Length == 1;
+                case RecordChunksApplied or RecordChunksReset or RecordFilesVerified or RecordFilesUnverified or RecordFilesKept
+                    or RecordFilesUnkept:
+                    if (payload.Length == 1 || (payload.Length - 1) % 4 != 0)
+                        return false;
+                    for (int offset = 1; offset < payload.Length; offset += 4)
+                    {
+                        if (BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(offset)) < 0)
+                            return false;
+                    }
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         private bool Apply(byte[] payload)
         {
+            if (!WellFormed(payload))
+                return false;
             byte type = payload[0];
             if (type == RecordOperation)
             {
@@ -303,8 +341,6 @@ namespace Brovan.Stores
             }
             if (type is RecordPublished or RecordUnpublished or RecordStaged or RecordSwitching or RecordChecked or RecordRemoved)
             {
-                if (payload.Length != 1)
-                    return false;
                 switch (type)
                 {
                     case RecordPublished: Published = true; Staged = false; Switching = false; break;
@@ -329,12 +365,9 @@ namespace Brovan.Stores
                 case RecordFilesUnkept: target = Kept; value = false; break;
                 default: return false;
             }
-            if ((payload.Length - 1) % 4 != 0)
-                return false;
             for (int offset = 1; offset < payload.Length; offset += 4)
             {
-                int index = BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(offset));
-                if (index < 0 || index >= target.Length)
+                if (BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(offset)) >= target.Length)
                     return false;
             }
             for (int offset = 1; offset < payload.Length; offset += 4)

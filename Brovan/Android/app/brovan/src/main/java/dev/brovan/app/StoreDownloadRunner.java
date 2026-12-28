@@ -198,7 +198,7 @@ final class StoreDownloadRunner {
             return;
         }
         if (reply.optBoolean("changed")) {
-            entry.message = context.getString(R.string.update_changed);
+            entry.message = context.getString(R.string.update_changed, StoreAccounts.label(context, entry.store));
             StoreDownloads.advance(context, entry, StoreDownloads.FAILED, entry.message);
             return;
         }
@@ -356,7 +356,8 @@ final class StoreDownloadRunner {
             StoreDownloads.advance(context, entry, StoreDownloads.QUEUED, context.getString(R.string.download_waiting_network));
             return;
         }
-        entry.message = "signedOut".equals(error) ? context.getString(R.string.download_signed_out)
+        entry.message = "signedOut".equals(error)
+                ? context.getString(R.string.download_signed_out, StoreAccounts.label(context, entry.store))
                 : message == null || message.isEmpty() ? context.getString(R.string.download_failed_unknown) : message;
         if (StoreDownloads.advance(context, entry, StoreDownloads.FAILED, entry.message)) {
             StoreDownloads.notifyFailed(context, entry);

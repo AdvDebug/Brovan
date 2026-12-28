@@ -613,11 +613,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             startActivity(new Intent(this, DownloadsActivity.class));
             return;
         }
-        if (StoreAccounts.STEAM.equals(page.store)) {
-            snack(getString(R.string.steam_downloads_later));
-            return;
-        }
-        InstallSheet.show(this, accounts, worker, library, game, page.adapter.cover(game), this::showDownloads);
+        InstallSheet.show(this, accounts, worker, library, page.store, game, page.adapter.cover(game), this::showDownloads);
     }
 
     private void showEmptyState() {
@@ -751,7 +747,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
             page.adapter.submit(new ArrayList<>());
             snack(getString(steam ? R.string.steam_signed_out_again : R.string.epic_signed_out_again));
         } else if (page.adapter.isEmpty()) {
-            snack(steam ? SteamSignIn.message(this, reply) : EpicSignIn.message(this, reply));
+            snack(StoreAccounts.message(this, page.store, reply));
         }
         page.loading = false;
         showEmptyState();

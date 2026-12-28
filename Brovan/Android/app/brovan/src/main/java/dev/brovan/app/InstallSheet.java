@@ -46,9 +46,9 @@ final class InstallSheet {
     }
 
     static void show(AppCompatActivity activity, StoreAccounts accounts, ExecutorService worker, Library library,
-                     StoreGameAdapter.Game game, Bitmap cover, Runnable queued) {
+                     String store, StoreGameAdapter.Game game, Bitmap cover, Runnable queued) {
         StoreDownloads.Entry entry = new StoreDownloads.Entry();
-        entry.store = StoreAccounts.EPIC;
+        entry.store = store;
         entry.app = game.app;
         entry.space = game.space;
         entry.item = game.item;
@@ -113,16 +113,16 @@ final class InstallSheet {
     private static final Pattern EPIC_BUILD =
             Pattern.compile("\\+\\+[^+]+\\+([A-Za-z]+)-([0-9][0-9.]*)-CL-([0-9]+)-([A-Za-z0-9]+)");
 
-    private static String versionLabel(Context context, String version, boolean withStore) {
+    private static String versionLabel(Context context, String store, String version, boolean withStore) {
         Matcher build = EPIC_BUILD.matcher(version);
         if (build.matches()) {
             String release = build.group(1) + "\u00A0" + build.group(2);
             String details = "CL\u00A0" + build.group(3) + " \u00B7 " + build.group(4);
-            return withStore ? context.getString(R.string.install_release, release, details)
+            return withStore ? context.getString(R.string.install_release, StoreAccounts.label(context, store), release, details)
                     : release + " \u00B7 " + details;
         }
         String label = version.replace("-", "\u2011").replace("+", "+\u200B");
-        return withStore ? context.getString(R.string.install_version, label) : label;
+        return withStore ? context.getString(R.string.install_version, StoreAccounts.label(context, store), label) : label;
     }
 
     // Main thread only.
@@ -247,7 +247,7 @@ final class InstallSheet {
             status.setVisibility(View.GONE);
             sizes.setVisibility(View.VISIBLE);
             sizes.setText(R.string.install_checking);
-            accounts.call(StoreAccounts.EPIC, "prepare", request, this::prepared);
+            accounts.call(entry.store, "prepare", request, this::prepared);
         }
 
         void check() {
@@ -272,15 +272,17 @@ final class InstallSheet {
                 installWhenChecked = false;
                 sizes.setVisibility(View.GONE);
                 boolean signedOut = "signedOut".equals(reply.optString("error"));
-                status.setText(signedOut ? activity.getString(R.string.download_signed_out) : EpicSignIn.message(activity, reply));
+                status.setText(signedOut
+                        ? activity.getString(R.string.download_signed_out, StoreAccounts.label(activity, entry.store))
+                        : StoreAccounts.failure(activity, entry.store, reply));
                 status.setVisibility(View.VISIBLE);
                 check.setVisibility(signedOut ? View.GONE : View.VISIBLE);
                 return;
             }
             String installed = updating == null ? "" : updating.storeVersion();
-            String latest = versionLabel(activity, reply.optString("version"), installed.isEmpty());
+            String latest = versionLabel(activity, entry.store, reply.optString("version"), installed.isEmpty());
             version.setText(installed.isEmpty() ? latest
-                    : activity.getString(R.string.update_versions, versionLabel(activity, installed, false), latest));
+                    : activity.getString(R.string.update_versions, versionLabel(activity, entry.store, installed, false), latest));
             if (reply.optBoolean("needsCheck")) {
                 long listBytes = reply.optLong("manifestBytes", -1);
                 sizes.setText(listBytes > 0

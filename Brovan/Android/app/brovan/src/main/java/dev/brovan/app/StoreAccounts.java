@@ -104,6 +104,22 @@ final class StoreAccounts {
                 : context.getString(R.string.account_signed_in, name.isEmpty() ? "?" : name);
     }
 
+    static String label(Context context, String store) {
+        return context.getString(STEAM.equals(store) ? R.string.gaming_tab_steam : R.string.gaming_tab_epic);
+    }
+
+    static String message(Context context, String store, JSONObject reply) {
+        return STEAM.equals(store) ? SteamSignIn.message(context, reply) : EpicSignIn.message(context, reply);
+    }
+
+    static String failure(Context context, String store, JSONObject reply) {
+        if ("network".equals(reply.optString("error"))) {
+            return context.getString(STEAM.equals(store) ? R.string.steam_offline : R.string.epic_offline);
+        }
+        String message = reply.optString("message");
+        return message.isEmpty() ? context.getString(R.string.download_failed_unknown) : message;
+    }
+
     static void showSignIn(AppCompatActivity activity, StoreAccounts accounts, String store, Runnable signedIn) {
         if (STEAM.equals(store)) {
             SteamSignIn.show(activity, accounts, signedIn);

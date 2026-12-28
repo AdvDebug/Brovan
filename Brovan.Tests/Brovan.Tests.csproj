@@ -20,4 +20,8 @@
         <ProjectReference Include="..\Brovan\Brovan.csproj" />
     </ItemGroup>
 
+    <ItemGroup>
+        <None Include="Data\**\*.zst;Data\**\*.lzma" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+
 </Project>

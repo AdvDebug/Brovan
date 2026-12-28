@@ -74,6 +74,7 @@ namespace Brovan.Stores
             public const uint ClientLogOnResponse = 751;
             public const uint ClientLoggedOff = 757;
             public const uint ClientLicenseList = 780;
+            public const uint ClientGetDepotDecryptionKey = 5438;
             public const uint ClientLogon = 5514;
             public const uint ClientPICSProductInfoRequest = 8903;
             public const uint ClientPICSAccessTokenRequest = 8905;
@@ -122,12 +123,15 @@ namespace Brovan.Stores
         private int _closed;
         private ulong _steamId;
         private int _sessionId;
+        private uint _cellId;
         private long _lastSendMs;
         private ProtoMessage _licenses;
 
         public bool Closed => Volatile.Read(ref _closed) != 0;
 
         public ProtoMessage Licenses => Volatile.Read(ref _licenses);
+
+        public uint CellId => Volatile.Read(ref _cellId);
 
         public static async Task<SteamConnection> OpenAsync(CancellationToken cancel)
         {
@@ -247,6 +251,7 @@ namespace Brovan.Stores
                     throw new SteamResultException("Steam sign-in", result);
                 Volatile.Write(ref _sessionId, reply.Header.Int32(2));
                 Volatile.Write(ref _steamId, reply.Header.UInt(1, steamId));
+                Volatile.Write(ref _cellId, (uint)reply.Body.UInt(7));
                 int heartbeat = Math.Clamp(reply.Body.Int32(3, 9), 5, 120);
                 _heartbeat = Task.Run(() => HeartbeatLoop(heartbeat));
                 SteamMessage owned = await licenses.WaitAsync(deadline.Token).ConfigureAwait(false);

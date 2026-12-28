@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
@@ -82,20 +83,36 @@ namespace Brovan.Stores
         }
     }
 
-    internal static class StoreBuffers
+    // Keeps the pooling limit it was created with, so a buffer goes back the way it was rented and its charge holds.
+    internal sealed class StoreBuffers
     {
-        public static byte[] Rent(int length) =>
-            (uint)length <= MemoryBudget.PooledIoBytes ? ArrayPool<byte>.Shared.Rent(length) : new byte[length];
+        private const int MinPooled = 16;
+        private readonly long _pooledLimit = MemoryBudget.PooledIoBytes;
 
-        public static void Return(byte[] buffer)
+        public byte[] Rent(int length) => PooledSize(length) <= _pooledLimit ? ArrayPool<byte>.Shared.Rent(length) : new byte[length];
+
+        public long Capacity(int length) => PooledSize(length) <= _pooledLimit ? PooledSize(length) : length;
+
+        public void Return(byte[] buffer)
         {
-            if ((uint)buffer.Length <= MemoryBudget.PooledIoBytes)
+            if (buffer.Length >= MinPooled && BitOperations.IsPow2(buffer.Length) && buffer.Length <= _pooledLimit)
                 ArrayPool<byte>.Shared.Return(buffer);
         }
+
+        private static long PooledSize(int length) => Math.Max(MinPooled, (long)BitOperations.RoundUpToPowerOf2((uint)length));
     }
 
-    internal sealed record PreparedInstall(string Version, InstallPlan Plan, byte[] PlanDigest, IChunkSource Source,
-        byte[] Manifest);
+    internal sealed record PreparedInstall(string Version, InstallPlan Plan, byte[] PlanDigest, IReadOnlyList<string> Mirrors,
+        byte[] Manifest)
+    {
+        private readonly string _buildKey;
+
+        public string BuildKey
+        {
+            get => _buildKey ?? Convert.ToHexString(PlanDigest);
+            init => _buildKey = value;
+        }
+    }
 
     internal sealed record PrepareOutcome(PreparedInstall Install, string Version, long ManifestBytes);
 
@@ -106,11 +123,14 @@ namespace Brovan.Stores
         private readonly string _directory;
         private readonly long _budget;
 
-        public ManifestCache(string storeDirectory, long budget)
+        public ManifestCache(string storeDirectory, string store, long budget)
         {
-            _directory = string.IsNullOrEmpty(storeDirectory) ? null : Path.Combine(storeDirectory, "manifests");
+            _directory = Folder(storeDirectory, store);
             _budget = budget;
         }
+
+        private static string Folder(string storeDirectory, string store) =>
+            string.IsNullOrEmpty(storeDirectory) ? null : Path.Combine(storeDirectory, "manifests", store);
 
         public static bool IsKey(string hash)
         {
@@ -172,17 +192,17 @@ namespace Brovan.Stores
             }
         }
 
-        public static void Forget(string storeDirectory)
+        public static void Forget(string storeDirectory, string store)
         {
-            if (string.IsNullOrEmpty(storeDirectory))
-                return;
-            string directory = Path.Combine(storeDirectory, "manifests");
-            if (Directory.Exists(directory))
+            string directory = Folder(storeDirectory, store);
+            if (directory != null && Directory.Exists(directory))
                 Directory.Delete(directory, true);
         }
 
         private void Trim()
         {
+            foreach (string loose in Directory.GetFiles(Path.GetDirectoryName(_directory)))
+                TryDelete(loose);
             DateTime abandoned = DateTime.UtcNow - AbandonedWrite;
             foreach (FileInfo temporary in new DirectoryInfo(_directory).GetFiles("*.tmp"))
             {
@@ -235,7 +255,8 @@ namespace Brovan.Stores
 
         (string Version, string Hash) LatestBuild(StoreSession session, StoreGame game);
 
-        IChunkSource ChunkSource(StoreSession session, StoreGame game);
+        // For the exact plan of prepared; the caller disposes the source unless a download job takes it.
+        IChunkSource ChunkSource(StoreSession session, StoreGame game, PreparedInstall prepared);
 
         void Forget(string cacheDirectory);
     }

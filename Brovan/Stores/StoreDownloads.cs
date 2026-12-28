@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Brovan.Core.Helpers;
 
 namespace Brovan.Stores
 {
@@ -50,10 +51,16 @@ namespace Brovan.Stores
             }
         }
 
-        public static PreparedInstall Take(string key, byte[] digest)
+        public static bool Running(string key)
         {
             lock (Gate)
-                return Remove(key, digest);
+                return _current is { State: DownloadState.Running } && _current.Key == key;
+        }
+
+        public static PreparedInstall Take(string key, string build)
+        {
+            lock (Gate)
+                return Remove(key, build);
         }
 
         public static void ForgetPrepared(string store)
@@ -72,23 +79,25 @@ namespace Brovan.Stores
         }
 
         // Called with Gate held.
-        private static PreparedInstall Remove(string key, byte[] digest)
+        private static PreparedInstall Remove(string key, string build)
         {
             for (LinkedListNode<(string Key, PreparedInstall Install)> node = Prepared.First; node != null; node = node.Next)
             {
                 if (node.Value.Key != key)
                     continue;
                 Prepared.Remove(node);
-                return digest == null || node.Value.Install.PlanDigest.AsSpan().SequenceEqual(digest) ? node.Value.Install : null;
+                return build == null || node.Value.Install.BuildKey.Equals(build, StringComparison.OrdinalIgnoreCase)
+                    ? node.Value.Install : null;
             }
             return null;
         }
 
-        // Starting the current request again succeeds.
-        public static bool Start(string key, InstallJob install, IChunkSource source, string root, int? downloads)
+        // Starting the current request again succeeds. The job owns the source only when taken is true.
+        public static bool Start(string key, InstallJob install, IChunkSource source, string root, int? downloads, out bool taken)
         {
             lock (Gate)
             {
+                taken = false;
                 if (_current is { State: DownloadState.Running })
                     return _current.Key == key;
 
@@ -110,8 +119,9 @@ namespace Brovan.Stores
                 };
                 if (downloads.HasValue)
                     options.Downloads = Math.Clamp(downloads.Value, 1, 16);
-                _current = job;
                 _ = Task.Run(() => RunAsync(job, install, source, root, options));
+                _current = job;
+                taken = true;
                 return true;
             }
         }
@@ -142,6 +152,17 @@ namespace Brovan.Stores
             {
                 state = DownloadState.Failed;
                 message = error.Message;
+            }
+            finally
+            {
+                try
+                {
+                    (source as IDisposable)?.Dispose();
+                }
+                catch (Exception release)
+                {
+                    Utils.LogError("[stores] A download source was not released: " + release.GetType().Name);
+                }
             }
             lock (Gate)
             {

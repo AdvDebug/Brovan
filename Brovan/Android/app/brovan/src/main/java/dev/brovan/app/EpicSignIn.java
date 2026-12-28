@@ -1,6 +1,7 @@
 package dev.brovan.app;
 
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.view.LayoutInflater;
@@ -73,16 +74,16 @@ final class EpicSignIn {
         dialog.show();
     }
 
-    static String message(AppCompatActivity activity, JSONObject reply) {
+    static String message(Context context, JSONObject reply) {
         switch (reply.optString("error")) {
             case "badCode":
-                return activity.getString(R.string.epic_bad_code);
+                return context.getString(R.string.epic_bad_code);
             case "network":
-                return activity.getString(R.string.epic_offline);
+                return context.getString(R.string.epic_offline);
             case "signedOut":
-                return activity.getString(R.string.epic_signed_out_again);
+                return context.getString(R.string.epic_signed_out_again);
             default:
-                return activity.getString(R.string.epic_failed, reply.optString("message"));
+                return context.getString(R.string.epic_failed, reply.optString("message"));
         }
     }
 

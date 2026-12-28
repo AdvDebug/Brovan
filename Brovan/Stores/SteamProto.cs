@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
 using System.Text;
 
 namespace Brovan.Stores
@@ -55,9 +56,12 @@ namespace Brovan.Stores
 
         private void Tag(int field, int wire) => Varint((ulong)(uint)((field << 3) | wire));
 
-        private void Varint(ulong value)
+        private void Varint(ulong value) => _buffer.Advance(WriteVarint(_buffer.GetSpan(10), value));
+
+        public static int VarintSize(ulong value) => value < 0x80 ? 1 : (70 - BitOperations.LeadingZeroCount(value)) / 7;
+
+        public static int WriteVarint(Span<byte> span, ulong value)
         {
-            Span<byte> span = _buffer.GetSpan(10);
             int length = 0;
             while (value >= 0x80)
             {
@@ -65,7 +69,7 @@ namespace Brovan.Stores
                 value >>= 7;
             }
             span[length++] = (byte)value;
-            _buffer.Advance(length);
+            return length;
         }
     }
 
@@ -80,45 +84,66 @@ namespace Brovan.Stores
             _fields = fields;
         }
 
-        public static ProtoMessage Parse(ReadOnlyMemory<byte> data)
+        public static ProtoMessage Parse(ReadOnlyMemory<byte> data, int without = 0)
         {
             List<ProtoField> fields = new();
-            ReadOnlySpan<byte> span = data.Span;
             int position = 0;
-            while (position < span.Length)
+            while (TryRead(data, ref position, out ProtoField field))
             {
-                ulong tag = Varint(span, ref position);
-                if (tag >> 3 is 0 or > int.MaxValue)
-                    throw new InvalidDataException("A Steam message has a bad field number.");
-                int number = (int)(tag >> 3);
-                int wire = (int)(tag & 7);
-                switch (wire)
-                {
-                    case 0:
-                        fields.Add(new ProtoField(number, wire, Varint(span, ref position), default));
-                        break;
-                    case 1:
-                        Need(span, position, 8);
-                        fields.Add(new ProtoField(number, wire, BinaryPrimitives.ReadUInt64LittleEndian(span[position..]), default));
-                        position += 8;
-                        break;
-                    case 5:
-                        Need(span, position, 4);
-                        fields.Add(new ProtoField(number, wire, BinaryPrimitives.ReadUInt32LittleEndian(span[position..]), default));
-                        position += 4;
-                        break;
-                    case 2:
-                        ulong length = Varint(span, ref position);
-                        if (length > (ulong)(span.Length - position))
-                            throw new InvalidDataException("A Steam message field runs past its end.");
-                        fields.Add(new ProtoField(number, wire, 0, data.Slice(position, (int)length)));
-                        position += (int)length;
-                        break;
-                    default:
-                        throw new InvalidDataException("A Steam message has an unknown field type.");
-                }
+                if (field.Number != without)
+                    fields.Add(field);
             }
             return new ProtoMessage(fields);
+        }
+
+        public static IEnumerable<ReadOnlyMemory<byte>> Blobs(ReadOnlyMemory<byte> data, int number)
+        {
+            int position = 0;
+            while (TryRead(data, ref position, out ProtoField field))
+            {
+                if (field.Number == number && field.Wire == 2)
+                    yield return field.Data;
+            }
+        }
+
+        public static bool TryRead(ReadOnlyMemory<byte> data, ref int position, out ProtoField field)
+        {
+            ReadOnlySpan<byte> span = data.Span;
+            if (position >= span.Length)
+            {
+                field = default;
+                return false;
+            }
+            ulong tag = Varint(span, ref position);
+            if (tag >> 3 is 0 or > int.MaxValue)
+                throw new InvalidDataException("A Steam message has a bad field number.");
+            int number = (int)(tag >> 3);
+            int wire = (int)(tag & 7);
+            switch (wire)
+            {
+                case 0:
+                    field = new ProtoField(number, wire, Varint(span, ref position), default);
+                    return true;
+                case 1:
+                    Need(span, position, 8);
+                    field = new ProtoField(number, wire, BinaryPrimitives.ReadUInt64LittleEndian(span[position..]), default);
+                    position += 8;
+                    return true;
+                case 5:
+                    Need(span, position, 4);
+                    field = new ProtoField(number, wire, BinaryPrimitives.ReadUInt32LittleEndian(span[position..]), default);
+                    position += 4;
+                    return true;
+                case 2:
+                    ulong length = Varint(span, ref position);
+                    if (length > (ulong)(span.Length - position))
+                        throw new InvalidDataException("A Steam message field runs past its end.");
+                    field = new ProtoField(number, wire, 0, data.Slice(position, (int)length));
+                    position += (int)length;
+                    return true;
+                default:
+                    throw new InvalidDataException("A Steam message has an unknown field type.");
+            }
         }
 
         private static void Need(ReadOnlySpan<byte> span, int position, int count)

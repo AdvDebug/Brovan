@@ -38,10 +38,14 @@ namespace Brovan.Stores
         private const int AppInfoBatch = 50;
         private const int MaxPackages = 20_000;
         private const int MaxApps = 50_000;
+        private const int MaxDepots = 200_000;
         private const string DeviceName = "Brovan";
         private const string CoverHost = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/";
         private const string ChallengePrefix = "https://s.team/q/";
         private const int MaxAppInfoBytes = 8 << 20;
+        private const int MaxContentServers = 20;
+        // Steamworks Common Redistributables, which a game installs for itself when it needs them.
+        private const string RedistributableApp = "228980";
 
         // steammessages_auth.steamclient.proto and enums.proto in steamclient64.dll.
         private const int PlatformSteamClient = 1;
@@ -107,28 +111,293 @@ namespace Brovan.Stores
 
         // Used only under Steam's StoreCommands lock.
         private SignInAttempt _attempt;
+        private sealed record Ownership(ProtoMessage From, HashSet<uint> Apps, HashSet<uint> Depots);
+
+        // Store operations publish it under the store lock. Closing the connection drops it from any thread.
+        private Ownership _owned;
 
         public string Id => "steam";
 
-        public IManifestReader Manifests => NoManifests.Instance;
+        public IManifestReader Manifests => SteamManifests.Reader;
 
-        private sealed class NoManifests : IManifestReader
+        internal sealed record DepotChoice(uint Depot, ulong Manifest);
+
+        internal sealed record SteamBuild(string Version, List<DepotChoice> Depots, string LaunchExe, string LaunchArguments,
+            string LaunchDirectory)
         {
-            public static readonly NoManifests Instance = new();
+            public SteamContainer Container(List<SteamDepot> depots) =>
+                new(Version, LaunchExe, LaunchArguments, LaunchDirectory, depots);
 
-            public InstallPlan Plan(byte[] manifest) => throw NotYet();
-
-            public PlanInventory Inventory(byte[] manifest) => throw NotYet();
+            public string Key => SteamManifests.BuildKey(Container(Depots.ConvertAll(depot =>
+                new SteamDepot(depot.Depot, depot.Manifest, ReadOnlyMemory<byte>.Empty))));
         }
 
-        private static StoreException NotYet() => new(StoreFailure.Failed, "Steam downloads are not ready yet.");
+        private static uint AppId(StoreGame game) =>
+            uint.TryParse(game.AppName, NumberStyles.None, CultureInfo.InvariantCulture, out uint app) && app != 0
+                ? app
+                : throw new StoreException(StoreFailure.Failed, "The game in the request is incomplete.");
 
         public PrepareOutcome PrepareInstall(StoreSession session, StoreGame game, string cacheDirectory, long manifestLimit,
-            CancellationToken cancel) => throw NotYet();
+            CancellationToken cancel)
+        {
+            uint app = AppId(game);
+            SteamConnection connection = Acquire(session);
+            try
+            {
+                SteamBuild build = CurrentBuild(connection, app);
+                List<string> servers = ContentServers(connection);
+                List<SteamDepot> depots = new(build.Depots.Count);
+                long downloaded = 0;
+                long held = 0;
+                for (int d = 0; d < build.Depots.Count; d++)
+                {
+                    DepotChoice choice = build.Depots[d];
+                    byte[] key = DepotKey(connection, app, choice.Depot);
+                    try
+                    {
+                        ulong code = ManifestCode(connection, app, choice);
+                        byte[] zipped;
+                        try
+                        {
+                            zipped = DownloadManifest(servers, choice, code, manifestLimit - downloaded, cancel);
+                        }
+                        catch (DownloadTooLargeException large) when (manifestLimit < long.MaxValue)
+                        {
+                            bool measured = large.Length >= 0 && d == build.Depots.Count - 1;
+                            return new PrepareOutcome(null, build.Version, measured ? downloaded + large.Length : -1);
+                        }
+                        downloaded += zipped.Length;
+                        byte[] payload = SteamManifests.ReadDepot(zipped, key, choice.Depot, choice.Manifest,
+                            MemoryBudget.SteamManifestBytes / 2 - held);
+                        held += payload.Length;
+                        depots.Add(new SteamDepot(choice.Depot, choice.Manifest, payload));
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(key);
+                    }
+                }
+                byte[] container = SteamManifests.Write(build.Container(depots));
+                InstallPlan plan = SteamManifests.Reader.Plan(container);
+                byte[] digest = SHA1.HashData(container);
+                new ManifestCache(cacheDirectory, Id, MemoryBudget.StoreManifestDirectoryBytes).Write(Convert.ToHexString(digest), container);
+                PreparedInstall install = new(build.Version, plan, digest, null, container) { BuildKey = build.Key };
+                return new PrepareOutcome(install, build.Version, downloaded);
+            }
+            finally
+            {
+                EndUse(connection);
+            }
+        }
 
-        public (string Version, string Hash) LatestBuild(StoreSession session, StoreGame game) => throw NotYet();
+        public (string Version, string Hash) LatestBuild(StoreSession session, StoreGame game)
+        {
+            uint app = AppId(game);
+            SteamConnection connection = Acquire(session);
+            try
+            {
+                SteamBuild build = CurrentBuild(connection, app);
+                return (build.Version, build.Key);
+            }
+            finally
+            {
+                EndUse(connection);
+            }
+        }
 
-        public IChunkSource ChunkSource(StoreSession session, StoreGame game) => throw NotYet();
+        public IChunkSource ChunkSource(StoreSession session, StoreGame game, PreparedInstall prepared)
+        {
+            uint app = AppId(game);
+            SteamContainer container = SteamManifests.Read(prepared.Manifest);
+            SteamConnection connection = Acquire(session);
+            Dictionary<uint, Aes> keys = new();
+            try
+            {
+                List<string> servers = ContentServers(connection);
+                foreach (SteamDepot depot in container.Depots)
+                {
+                    if (keys.ContainsKey(depot.Depot))
+                        continue;
+                    byte[] key = DepotKey(connection, app, depot.Depot);
+                    try
+                    {
+                        keys[depot.Depot] = SteamCrypto.Create(key);
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(key);
+                    }
+                }
+                return new MirroredChunkSource("Steam", servers.ConvertAll(host => $"https://{host}/depot/"), new SteamChunks(keys));
+            }
+            catch
+            {
+                foreach (Aes aes in keys.Values)
+                    aes.Dispose();
+                throw;
+            }
+            finally
+            {
+                EndUse(connection);
+            }
+        }
+
+        private SteamBuild CurrentBuild(SteamConnection connection, uint app)
+        {
+            Ownership owned = Owned(connection, true, out int missingPackages);
+            if (missingPackages > 0)
+                throw new StoreException(StoreFailure.Network, "Steam did not send all of your licenses. Try again.");
+            KeyValues info = null;
+            List<uint> apps = new() { app };
+            int missing = AppInfos(connection, apps, AppTokens(connection, apps), (_, found) => info = found);
+            if (info == null)
+            {
+                throw missing > 0
+                    ? new StoreException(StoreFailure.Network, "Steam did not send this game's details. Try again.")
+                    : new StoreException(StoreFailure.Failed, "Steam does not list this game for your account.");
+            }
+            return SelectBuild(info, owned.Apps, owned.Depots);
+        }
+
+        private Ownership Owned(SteamConnection connection, bool reuse, out int missing)
+        {
+            ProtoMessage licenses = connection.Licenses ?? throw new StoreException(StoreFailure.Failed, "Steam sent no licenses.");
+            missing = 0;
+            Ownership saved = Volatile.Read(ref _owned);
+            if (reuse && saved != null && ReferenceEquals(saved.From, licenses))
+                return saved;
+            HashSet<uint> apps = new();
+            HashSet<uint> depots = new();
+            missing = OwnedPackages(connection, licenses, apps, depots);
+            Ownership owned = new(licenses, apps, depots);
+            Volatile.Write(ref _owned, missing == 0 ? owned : null);
+            return owned;
+        }
+
+        internal static SteamBuild SelectBuild(KeyValues info, HashSet<uint> ownedApps, HashSet<uint> ownedDepots)
+        {
+            KeyValues depots = info.Node("depots");
+            List<(uint Id, KeyValues Depot, string Arch, ulong? Manifest)> windows = new();
+            foreach ((string key, object value) in depots?.Entries ?? Array.Empty<(string, object)>())
+            {
+                if (value is not KeyValues depot || !uint.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out uint id))
+                    continue;
+                KeyValues config = depot.Node("config");
+                string language = config?.Text("language");
+                if (!ForWindows(config?.Text("oslist")) || (!string.IsNullOrEmpty(language) && language != "english")
+                    || config?.Text("lowviolence") == "1" || depot.Text("depotfromapp") == RedistributableApp)
+                    continue;
+                string dlc = depot.Text("dlcappid");
+                if (!string.IsNullOrEmpty(dlc)
+                    && !(uint.TryParse(dlc, NumberStyles.None, CultureInfo.InvariantCulture, out uint dlcApp) && ownedApps.Contains(dlcApp)))
+                    continue;
+                string gid = depot.Node("manifests")?.Node("public")?.Text("gid") ?? depot.Node("manifests")?.Text("public");
+                ulong? manifest = ownedDepots.Contains(id) && ulong.TryParse(gid, NumberStyles.None, CultureInfo.InvariantCulture,
+                    out ulong published) ? published : null;
+                windows.Add((id, depot, config?.Text("osarch") ?? "", manifest));
+            }
+
+            List<KeyValues> launches = new();
+            foreach ((string _, object value) in info.Node("config")?.Node("launch")?.Entries ?? Array.Empty<(string, object)>())
+            {
+                if (value is KeyValues launch && !string.IsNullOrEmpty(launch.Text("executable"))
+                    && ForWindows(launch.Node("config")?.Text("oslist")) && string.IsNullOrEmpty(launch.Node("config")?.Text("betakey")))
+                    launches.Add(launch);
+            }
+
+            KeyValues LaunchFor(string arch) => launches.Find(launch =>
+                launch.Node("config")?.Text("osarch") is not { Length: > 0 } launchArch || launchArch == arch);
+            bool HasContent(string arch) => windows.Exists(depot => depot.Arch == arch && depot.Manifest != null);
+            bool neutral = HasContent("");
+            string arch = HasContent("64") && LaunchFor("64") != null ? "64"
+                : HasContent("32") && LaunchFor("32") != null ? "32"
+                : neutral && LaunchFor("64") != null ? "64"
+                : neutral && LaunchFor("32") != null ? "32"
+                : HasContent("64") ? "64"
+                : HasContent("32") ? "32"
+                : launches.Exists(launch => launch.Node("config")?.Text("osarch") == "64") ? "64" : "32";
+            List<DepotChoice> chosen = new();
+            foreach ((uint id, KeyValues depot, string depotArch, ulong? manifest) in windows)
+            {
+                if (depotArch.Length != 0 && depotArch != arch)
+                    continue;
+                if (!string.IsNullOrEmpty(depot.Text("depotfromapp")))
+                    throw new StoreException(StoreFailure.Failed, "This game uses shared content Brovan cannot install yet.");
+                if (manifest is { } gid)
+                    chosen.Add(new DepotChoice(id, gid));
+            }
+            if (chosen.Count == 0)
+                throw new StoreException(StoreFailure.Failed, "Steam lists nothing Brovan can install for this game.");
+
+            KeyValues entry = LaunchFor(arch) ?? throw new StoreException(StoreFailure.Failed, "Steam lists no program to start for this game.");
+            string version = depots.Node("branches")?.Node("public")?.Text("buildid") ?? "";
+            return new SteamBuild(version, chosen, entry.Text("executable"), entry.Text("arguments") ?? "", entry.Text("workingdir") ?? "");
+        }
+
+        private static byte[] DepotKey(SteamConnection connection, uint app, uint depot)
+        {
+            SteamMessage reply = Run(cancel => connection.RequestAsync(SteamConnection.EMsg.ClientGetDepotDecryptionKey,
+                new ProtoWriter().UInt(1, depot).UInt(2, app), null, CallTimeout, cancel));
+            int result = reply.Body.Int32(1, SteamResult.Fail);
+            if (result != SteamResult.OK)
+                throw new SteamResultException("The depot key request", result);
+            if (reply.Body.UInt(2) != depot || reply.Body.Bytes(3) is not { Length: 32 } key)
+                throw new StoreException(StoreFailure.Failed, "Steam sent a bad depot key.");
+            return key.ToArray();
+        }
+
+        private static ulong ManifestCode(SteamConnection connection, uint app, DepotChoice choice)
+        {
+            SteamMessage reply = Run(cancel => connection.CallAsync("ContentServerDirectory.GetManifestRequestCode#1", new ProtoWriter()
+                .UInt(1, app)
+                .UInt(2, choice.Depot)
+                .UInt(3, choice.Manifest)
+                .String(4, "public"), true, CallTimeout, cancel));
+            ulong code = reply.Body.UInt(1);
+            return code != 0 ? code : throw new StoreException(StoreFailure.Failed, "Steam did not allow its file list to be fetched.");
+        }
+
+        // Servers open to every app over HTTPS; CDN auth tokens and proxies are not used.
+        private static List<string> ContentServers(SteamConnection connection)
+        {
+            SteamMessage reply = Run(cancel => connection.CallAsync("ContentServerDirectory.GetServersForSteamPipe#1", new ProtoWriter()
+                .UInt(1, connection.CellId)
+                .UInt(2, MaxContentServers), true, CallTimeout, cancel));
+            List<string> hosts = new();
+            foreach (ProtoMessage server in reply.Body.Messages(1))
+            {
+                string host = server.String(8);
+                if (server.String(1) is not ("SteamCache" or "CDN") || server.String(12) is not ("mandatory" or "optional")
+                    || server.Has(13) || server.Bool(7) || server.Bool(10) || !SteamConnection.IsHostName(host) || hosts.Contains(host))
+                    continue;
+                hosts.Add(host);
+            }
+            return hosts.Count > 0 ? hosts : throw new StoreException(StoreFailure.Network, "Steam listed no download servers.");
+        }
+
+        private static byte[] DownloadManifest(List<string> servers, DepotChoice choice, ulong code, long limit,
+            CancellationToken cancel)
+        {
+            StoreException refused = null;
+            bool transient = false;
+            foreach (string host in servers)
+            {
+                try
+                {
+                    string url = $"https://{host}/depot/{choice.Depot}/manifest/{choice.Manifest}/5/{code}";
+                    if (MirroredChunkSource.DownloadOwned(url, limit, cancel) is { } manifest)
+                        return manifest;
+                    transient = true;
+                }
+                catch (StoreException failure) when (failure is not DownloadTooLargeException && failure.Kind == StoreFailure.Failed)
+                {
+                    refused = failure;
+                }
+            }
+            throw transient || refused == null
+                ? new StoreException(StoreFailure.Network, "No Steam server sent the game's file list.")
+                : new StoreException(StoreFailure.Failed, "Steam refused the game's file list (" + refused.Message + ").");
+        }
 
         private static T Run<T>(Func<CancellationToken, Task<T>> work) => work(CancellationToken.None).GetAwaiter().GetResult();
 
@@ -530,6 +799,7 @@ namespace Brovan.Stores
                 _connectionAccount = session.AccountId;
                 _users = 1;
                 _generation++;
+                Volatile.Write(ref _owned, null);
             }
             Retire(replaced);
             return opened;
@@ -561,6 +831,7 @@ namespace Brovan.Stores
                     _connection = null;
                     _connectionAccount = null;
                     _generation++;
+                    Volatile.Write(ref _owned, null);
                 }
             }
             Retire(idle);
@@ -577,6 +848,7 @@ namespace Brovan.Stores
                     _connection = null;
                     _connectionAccount = null;
                     _generation++;
+                    Volatile.Write(ref _owned, null);
                 }
             }
             Retire(dropped);
@@ -644,6 +916,7 @@ namespace Brovan.Stores
             try
             {
                 File.Delete(Path.Combine(cacheDirectory, CacheFile));
+                ManifestCache.Forget(cacheDirectory, Id);
             }
             catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
             {
@@ -651,10 +924,23 @@ namespace Brovan.Stores
             }
         }
 
-        private static List<StoreGame> FetchGames(SteamConnection connection, out int missing)
+        private List<StoreGame> FetchGames(SteamConnection connection, out int missing)
         {
-            missing = 0;
-            ProtoMessage licenses = connection.Licenses ?? throw new StoreException(StoreFailure.Failed, "Steam sent no licenses.");
+            Ownership owned = Owned(connection, false, out missing);
+            List<uint> apps = new(owned.Apps);
+            HashSet<uint> ownedDepots = owned.Depots;
+            List<StoreGame> games = new();
+            missing += AppInfos(connection, apps, AppTokens(connection, apps), (appId, info) =>
+            {
+                if (GameOf(appId, info, ownedDepots) is { } game)
+                    games.Add(game);
+            });
+            games.Sort((a, b) => string.Compare(a.Title, b.Title, StringComparison.OrdinalIgnoreCase));
+            return games;
+        }
+
+        private static int OwnedPackages(SteamConnection connection, ProtoMessage licenses, HashSet<uint> apps, HashSet<uint> ownedDepots)
+        {
             Dictionary<uint, ulong> packages = new();
             foreach (ProtoMessage license in licenses.Messages(2))
             {
@@ -663,9 +949,6 @@ namespace Brovan.Stores
                     throw new StoreException(StoreFailure.Failed, "The Steam library is too large.");
             }
 
-            List<uint> apps = new();
-            HashSet<uint> seenApps = new();
-            HashSet<uint> ownedDepots = new();
             List<KeyValuePair<uint, ulong>> packageList = new(packages);
             HashSet<uint> unanswered = new();
             for (int start = 0; start < packageList.Count; start += PackageBatch)
@@ -687,22 +970,25 @@ namespace Brovan.Stores
                         unanswered.Remove((uint)package.UInt(1));
                         foreach ((string _, object value) in info.Node("appids")?.Entries ?? Array.Empty<(string, object)>())
                         {
-                            if (value is string text && uint.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out uint app)
-                                && seenApps.Add(app))
+                            if (value is string text && uint.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out uint app))
                                 apps.Add(app);
                         }
                         foreach ((string _, object value) in info.Node("depotids")?.Entries ?? Array.Empty<(string, object)>())
                         {
-                            if (value is string text && uint.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out uint depot))
-                                ownedDepots.Add(depot);
+                            if (value is string text && uint.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out uint depot)
+                                && ownedDepots.Add(depot) && ownedDepots.Count > MaxDepots)
+                                throw new StoreException(StoreFailure.Failed, "The Steam library is too large.");
                         }
                     }
                 }
                 if (apps.Count > MaxApps)
                     throw new StoreException(StoreFailure.Failed, "The Steam library is too large.");
             }
-            missing += unanswered.Count;
+            return unanswered.Count;
+        }
 
+        private static Dictionary<uint, ulong> AppTokens(SteamConnection connection, List<uint> apps)
+        {
             Dictionary<uint, ulong> tokens = new();
             for (int start = 0; start < apps.Count; start += AppTokenBatch)
             {
@@ -714,8 +1000,14 @@ namespace Brovan.Stores
                 foreach (ProtoMessage token in reply.Body.Messages(3))
                     tokens[(uint)token.UInt(1)] = token.UInt(2);
             }
+            return tokens;
+        }
 
-            List<StoreGame> games = new();
+        private static int AppInfos(SteamConnection connection, List<uint> apps, Dictionary<uint, ulong> tokens,
+            Action<uint, KeyValues> found)
+        {
+            int missing = 0;
+            HashSet<uint> unanswered = new();
             for (int start = 0; start < apps.Count; start += AppInfoBatch)
             {
                 ProtoWriter request = new();
@@ -735,17 +1027,14 @@ namespace Brovan.Stores
                         uint appId = (uint)app.UInt(1);
                         ReadOnlyMemory<byte>? buffer = app.Bytes(5) ?? AppInfoOverHttp(host, appId, app.Bytes(4));
                         KeyValues info = buffer is { } text ? KeyValues.ParseText(text.Span).Node("appinfo") : null;
-                        if (info == null)
+                        if (info == null || !unanswered.Remove(appId))
                             continue;
-                        unanswered.Remove(appId);
-                        if (GameOf(appId, info, ownedDepots) is { } game)
-                            games.Add(game);
+                        found(appId, info);
                     }
                 }
                 missing += unanswered.Count;
             }
-            games.Sort((a, b) => string.Compare(a.Title, b.Title, StringComparison.OrdinalIgnoreCase));
-            return games;
+            return missing;
         }
 
         // Steam sends a large app info as a link to a gzip file on its own host instead of inline.

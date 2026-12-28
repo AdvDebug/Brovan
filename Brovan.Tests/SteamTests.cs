@@ -298,5 +298,247 @@ namespace Brovan.Tests
             string unknown = StoreCommands.Execute("{\"op\":\"steamSignInPoll\",\"store\":\"steam\",\"attempt\":\"00\"}");
             Assert.Contains("no longer running", unknown);
         }
+
+        private static byte[] SteamEncrypt(byte[] key, ReadOnlySpan<byte> clear)
+        {
+            using Aes aes = Aes.Create();
+            aes.Key = key;
+            byte[] iv = RandomNumberGenerator.GetBytes(16);
+            byte[] body = aes.EncryptCbc(clear, iv, PaddingMode.PKCS7);
+            byte[] data = new byte[16 + body.Length];
+            aes.EncryptEcb(iv, PaddingMode.None).CopyTo(data, 0);
+            body.CopyTo(data, 16);
+            return data;
+        }
+
+        private static ProtoWriter SteamFile(string name, byte[] content, uint flags = 0, string link = null)
+        {
+            ProtoWriter file = new ProtoWriter().String(1, name).UInt(2, (ulong)content.Length).UInt(3, flags)
+                .Bytes(5, SHA1.HashData(content));
+            if (link != null)
+                file.String(7, link);
+            if (content.Length > 0)
+                file.Message(6, new ProtoWriter().Bytes(1, SHA1.HashData(content)).UInt(3, 0).UInt(4, (ulong)content.Length)
+                    .UInt(5, (ulong)content.Length + 40));
+            return file;
+        }
+
+        private static byte[] SteamDepotZip(byte[] key, bool end, uint depot, ulong manifest,
+            params (string Name, byte[] Content, uint Flags, string Link)[] files)
+        {
+            ProtoWriter payload = new();
+            foreach ((string name, byte[] content, uint flags, string link) in files)
+                payload.Message(1, SteamFile(Convert.ToBase64String(SteamEncrypt(key, Encoding.UTF8.GetBytes(name))), content, flags, link));
+            byte[] metadata = new ProtoWriter().UInt(1, depot).UInt(2, manifest).Bool(4, true).Written.ToArray();
+            using MemoryStream raw = new();
+            foreach ((uint magic, byte[] body) in new[] { (0x71F617D0u, payload.Written.ToArray()), (0x1F4812BEu, metadata) })
+            {
+                Span<byte> header = stackalloc byte[8];
+                BinaryPrimitives.WriteUInt32LittleEndian(header, magic);
+                BinaryPrimitives.WriteUInt32LittleEndian(header[4..], (uint)body.Length);
+                raw.Write(header);
+                raw.Write(body);
+            }
+            if (end)
+                raw.Write(BitConverter.GetBytes(0x32C415ABu));
+            using MemoryStream zipped = new();
+            using (ZipArchive zip = new(zipped, ZipArchiveMode.Create, true))
+            {
+                using Stream entry = zip.CreateEntry("z").Open();
+                entry.Write(raw.ToArray());
+            }
+            return zipped.ToArray();
+        }
+
+        [Fact]
+        public void DepotManifestsDecryptNamesAndSkipFolders()
+        {
+            byte[] key = RandomNumberGenerator.GetBytes(32);
+            byte[] zipped = SteamDepotZip(key, true, 10, 77, ("bin", Array.Empty<byte>(), 0x40, null),
+                ("bin\\Game.exe", "MZ game"u8.ToArray(), 0, null), ("Empty.txt", Array.Empty<byte>(), 0, null));
+            byte[] payload = SteamManifests.ReadDepot(zipped, key, 10, 77, 1 << 20);
+            SteamContainer container = new("5", "bin\\game.exe", "-windowed", "", new() { new SteamDepot(10, 77, payload) });
+            InstallPlan plan = SteamManifests.Plan(SteamManifests.Read(SteamManifests.Write(container)));
+            Assert.Equal(new[] { "bin/Game.exe", "Empty.txt" }, plan.Files.ConvertAll(file => file.Path));
+            Assert.Equal("bin/Game.exe", plan.LaunchExe);
+            Assert.Equal("-windowed", plan.LaunchCommand);
+            Assert.Equal(SHA1.HashData(Array.Empty<byte>()), plan.Files[1].Sha1);
+            Assert.Equal("10/chunk/" + Convert.ToHexStringLower(SHA1.HashData("MZ game"u8)), plan.Chunks[0].Location);
+
+            Assert.Throws<StoreException>(() => SteamManifests.ReadDepot(zipped, key, 10, 78, 1 << 20));
+            Assert.Throws<StoreException>(() => SteamManifests.ReadDepot(zipped, key, 11, 77, 1 << 20));
+            Assert.Throws<StoreException>(() => SteamManifests.ReadDepot(zipped, RandomNumberGenerator.GetBytes(32), 10, 77, 1 << 20));
+            Assert.Throws<StoreException>(() => SteamManifests.ReadDepot(
+                SteamDepotZip(key, true, 10, 77, ("Link", Array.Empty<byte>(), 0, "Target")), key, 10, 77, 1 << 20));
+            Assert.Throws<StoreException>(() => SteamManifests.ReadDepot(zipped, key, 10, 77, 16));
+            Assert.Throws<StoreException>(() => SteamManifests.ReadDepot(
+                SteamDepotZip(key, true, 10, 77, ("Folder", Array.Empty<byte>(), 0x40, "Target")), key, 10, 77, 1 << 20));
+            Assert.Throws<StoreException>(() => SteamManifests.ReadDepot(
+                SteamDepotZip(key, false, 10, 77, ("Game.exe", "MZ"u8.ToArray(), 0, null)), key, 10, 77, 1 << 20));
+        }
+
+        [Fact]
+        public void LaterDepotsOverrideEarlierFilesWhateverTheirCase()
+        {
+            byte[] key = RandomNumberGenerator.GetBytes(32);
+            byte[] first = SteamManifests.ReadDepot(SteamDepotZip(key, true, 1, 100, ("Data\\A.txt", "base"u8.ToArray(), 0, null),
+                ("Game.exe", "MZ"u8.ToArray(), 0, null)), key, 1, 100, 1 << 20);
+            byte[] second = SteamManifests.ReadDepot(SteamDepotZip(key, true, 2, 200, ("data\\a.TXT", "english"u8.ToArray(), 0, null)),
+                key, 2, 200, 1 << 20);
+            SteamContainer container = new("9", "Game.exe", "", "", new() { new SteamDepot(1, 100, first), new SteamDepot(2, 200, second) });
+            InstallPlan plan = SteamManifests.Reader.Plan(SteamManifests.Write(container));
+            Assert.Equal(new[] { "data/a.TXT", "Game.exe" }, plan.Files.ConvertAll(file => file.Path));
+            Assert.Equal(2, plan.Chunks.Count);
+            Assert.StartsWith("2/chunk/", plan.Chunks[plan.Files[0].Parts[0].Chunk].Location);
+            PlanInventory inventory = SteamManifests.Reader.Inventory(SteamManifests.Write(container));
+            Assert.Equal(plan.Inventory().Files.ConvertAll(file => file.Path), inventory.Files.ConvertAll(file => file.Path));
+            Assert.Equal(plan.Chunks.Count, inventory.ChunkCount);
+            Assert.Equal(plan.Inventory().PartCount, inventory.PartCount);
+            Assert.Equal(plan.LaunchExe, inventory.LaunchExe);
+
+            string key1 = SteamManifests.BuildKey(container);
+            Assert.Equal(key1, SteamManifests.BuildKey(container with { Version = "10" }));
+            Assert.NotEqual(key1, SteamManifests.BuildKey(container with { Depots = new() { new SteamDepot(1, 101, first), new SteamDepot(2, 200, second) } }));
+            Assert.NotEqual(key1, SteamManifests.BuildKey(container with { Depots = new() { new SteamDepot(2, 200, second), new SteamDepot(1, 100, first) } }));
+            Assert.Throws<StoreException>(() => SteamManifests.Reader.Plan(Encoding.ASCII.GetBytes("BSM1\u0008")));
+            byte[] cut = SteamManifests.Write(container);
+            Assert.Throws<StoreException>(() => SteamManifests.Reader.Plan(cut.AsSpan(0, 10).ToArray()));
+            Assert.Throws<StoreException>(() => SteamManifests.Reader.Plan(cut.AsSpan(0, cut.Length - 1).ToArray()));
+        }
+
+        private static byte[] SteamChunkFile(byte[] key, string kind, byte[] clear)
+        {
+            if (kind == "zip")
+            {
+                using MemoryStream zipped = new();
+                using (ZipArchive zip = new(zipped, ZipArchiveMode.Create, true))
+                {
+                    using Stream entry = zip.CreateEntry("z").Open();
+                    entry.Write(clear);
+                }
+                return SteamEncrypt(key, zipped.ToArray());
+            }
+            string data = Path.Combine(AppContext.BaseDirectory, "Data", "Stores");
+            byte[] frame = kind == "zstd"
+                ? File.ReadAllBytes(Path.Combine(data, "zstd-mixed-300000-l9.zst"))
+                : File.ReadAllBytes(Path.Combine(data, "lzma-mixed-300000-p6-131.lzma"));
+            using MemoryStream file = new();
+            Span<byte> size = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(size, clear.Length);
+            if (kind == "zstd")
+            {
+                file.Write("VSZa\0\0\0\0"u8);
+                file.Write(frame);
+                file.Write("\0\0\0\0"u8);
+                file.Write(size);
+                file.Write("\0\0\0\0zsv"u8);
+            }
+            else
+            {
+                file.Write("VZa\0\0\0\0"u8);
+                file.Write(frame);
+                file.Write("\0\0\0\0"u8);
+                file.Write(size);
+                file.Write("zv"u8);
+            }
+            return SteamEncrypt(key, file.ToArray());
+        }
+
+        [Theory]
+        [InlineData("zstd")]
+        [InlineData("lzma")]
+        [InlineData("zip")]
+        public void SteamChunksDecryptAndUnpack(string kind)
+        {
+            byte[] key = RandomNumberGenerator.GetBytes(32);
+            byte[] clear = new byte[300000];
+            if (kind != "lzma")
+                ZstdDecoder.Decode(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Data", "Stores", "zstd-mixed-300000-l9.zst")), clear);
+            else
+            {
+                byte[] lzma = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Data", "Stores", "lzma-mixed-300000-p6-131.lzma"));
+                LzmaDecoder.Decode(lzma.AsSpan(0, 5), lzma.AsSpan(5), clear);
+            }
+            byte[] stored = SteamChunkFile(key, kind, clear);
+            string id = Convert.ToHexStringLower(SHA1.HashData(clear));
+            PlannedChunk chunk = new(id, SHA1.HashData(clear), clear.Length, "7/chunk/" + id, stored.Length - 16);
+            using SteamChunks chunks = new(new Dictionary<uint, Aes> { [7] = SteamCrypto.Create(key) });
+            Assert.True(stored.Length <= chunks.StoredLimit(chunk));
+
+            byte[] output = new byte[clear.Length];
+            Assert.Equal(clear.Length, chunks.Decode((byte[])stored.Clone(), chunk, output));
+            Assert.Equal(clear, output);
+
+            byte[] damaged = (byte[])stored.Clone();
+            damaged[^20] ^= 0x40;
+            Assert.Throws<StoreException>(() => chunks.Decode(damaged, chunk, output));
+            Assert.Throws<StoreException>(() => chunks.Decode((byte[])stored.Clone(), chunk with { Location = "8/chunk/" + id }, output));
+            Assert.Throws<StoreException>(() => chunks.Decode((byte[])stored.Clone(), chunk with { Size = clear.Length - 1 }, output));
+        }
+
+        private static KeyValues AppInfo(string depots, string launch) => KeyValues.ParseText(Encoding.UTF8.GetBytes(
+            "\"appinfo\" { \"config\" { \"launch\" { " + launch + " } } \"depots\" { " + depots
+            + " \"branches\" { \"public\" { \"buildid\" \"77\" } } } }")).Node("appinfo");
+
+        private static string Depot(uint id, string config, string extra = "") =>
+            $"\"{id}\" {{ \"config\" {{ {config} }} \"manifests\" {{ \"public\" {{ \"gid\" \"{id * 10}\" }} }} {extra} }}";
+
+        private const string Windows = "\"oslist\" \"windows\"";
+
+        [Fact]
+        public void SteamSelectsOwnedWindowsDepotsInMountOrderAndTheirLaunchEntry()
+        {
+            string depots = Depot(10, Windows) + Depot(11, Windows + " \"osarch\" \"64\"") + Depot(12, Windows + " \"osarch\" \"32\"")
+                + Depot(13, "\"oslist\" \"macos\"", "\"depotfromapp\" \"999\"") + Depot(14, Windows + " \"language\" \"german\"")
+                + Depot(15, Windows, "\"dlcappid\" \"500\"") + Depot(16, Windows, "\"depotfromapp\" \"228980\"")
+                + Depot(18, Windows + " \"lowviolence\" \"1\"") + Depot(19, Windows);
+            string launch = "\"0\" { \"executable\" \"Game32.exe\" \"config\" { \"oslist\" \"windows\" \"osarch\" \"32\" } }"
+                + " \"1\" { \"executable\" \"Beta.exe\" \"config\" { \"oslist\" \"windows\" \"betakey\" \"beta\" } }"
+                + " \"2\" { \"executable\" \"Game64.exe\" \"arguments\" \"-x\" \"config\" { \"oslist\" \"windows\" \"osarch\" \"64\" } }";
+            HashSet<uint> owned = new() { 10, 11, 12, 14, 15, 16, 18 };
+
+            SteamClient.SteamBuild build = SteamClient.SelectBuild(AppInfo(depots, launch), new HashSet<uint>(), owned);
+            Assert.Equal(new uint[] { 10, 11 }, build.Depots.ConvertAll(depot => depot.Depot));
+            Assert.Equal(110UL, build.Depots[1].Manifest);
+            Assert.Equal(("77", "Game64.exe", "-x"), (build.Version, build.LaunchExe, build.LaunchArguments));
+
+            build = SteamClient.SelectBuild(AppInfo(depots, launch), new HashSet<uint> { 500 }, owned);
+            Assert.Equal(new uint[] { 10, 11, 15 }, build.Depots.ConvertAll(depot => depot.Depot));
+
+            Assert.Throws<StoreException>(() => SteamClient.SelectBuild(
+                AppInfo(depots + Depot(17, Windows, "\"depotfromapp\" \"999\""), launch), new HashSet<uint>(), owned));
+            Assert.Throws<StoreException>(() => SteamClient.SelectBuild(AppInfo(Depot(19, Windows), launch), new HashSet<uint>(), owned));
+            Assert.Throws<StoreException>(() => SteamClient.SelectBuild(
+                AppInfo(Depot(10, Windows), "\"0\" { \"executable\" \"Mac\" \"config\" { \"oslist\" \"macos\" } }"), new HashSet<uint>(), owned));
+        }
+
+        [Fact]
+        public void SteamPicksA64BitLaunchEntryWhenTheDepotsNameNoArchitecture()
+        {
+            string launch = "\"0\" { \"executable\" \"Game.exe\" \"config\" { \"oslist\" \"windows\" \"osarch\" \"64\" } }";
+            SteamClient.SteamBuild build = SteamClient.SelectBuild(AppInfo(Depot(10, Windows), launch), new HashSet<uint>(),
+                new HashSet<uint> { 10 });
+            Assert.Equal("Game.exe", build.LaunchExe);
+        }
+
+        [Fact]
+        public void SteamTakesItsArchitectureFromDepotsItCanInstall()
+        {
+            string depots = "\"10\" { \"config\" { \"oslist\" \"windows\" \"osarch\" \"64\" } }" + Depot(11, Windows + " \"osarch\" \"32\"");
+            string launch = "\"0\" { \"executable\" \"Game32.exe\" \"config\" { \"oslist\" \"windows\" \"osarch\" \"32\" } }";
+            SteamClient.SteamBuild build = SteamClient.SelectBuild(AppInfo(depots, launch), new HashSet<uint>(), new HashSet<uint> { 10, 11 });
+            Assert.Equal(new uint[] { 11 }, build.Depots.ConvertAll(depot => depot.Depot));
+            Assert.Equal("Game32.exe", build.LaunchExe);
+
+            string both = Depot(10, Windows + " \"osarch\" \"64\"") + Depot(11, Windows + " \"osarch\" \"32\"");
+            build = SteamClient.SelectBuild(AppInfo(both, launch), new HashSet<uint>(), new HashSet<uint> { 10, 11 });
+            Assert.Equal(new uint[] { 11 }, build.Depots.ConvertAll(depot => depot.Depot));
+            Assert.Equal("Game32.exe", build.LaunchExe);
+
+            string withNeutral = Depot(10, Windows + " \"osarch\" \"64\"") + Depot(12, Windows);
+            build = SteamClient.SelectBuild(AppInfo(withNeutral, launch), new HashSet<uint>(), new HashSet<uint> { 10, 12 });
+            Assert.Equal(new uint[] { 12 }, build.Depots.ConvertAll(depot => depot.Depot));
+            Assert.Equal("Game32.exe", build.LaunchExe);
+        }
     }
 }

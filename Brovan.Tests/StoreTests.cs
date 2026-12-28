@@ -120,7 +120,12 @@ namespace Brovan.Tests
             string directory = Path.Combine(Path.GetTempPath(), "brovan-manifests-" + Guid.NewGuid().ToString("N"));
             try
             {
-                ManifestCache cache = new(directory, 100);
+                string manifests = Path.Combine(directory, "manifests", "epic");
+                string loose = Path.Combine(directory, "manifests", "0123.manifest");
+                Directory.CreateDirectory(Path.GetDirectoryName(loose));
+                File.WriteAllBytes(loose, new byte[4]);
+                ManifestCache cache = new(directory, "epic", 100);
+                ManifestCache other = new(directory, "steam", 100);
                 byte[] first = new byte[40];
                 byte[] second = new byte[40];
                 second[0] = 1;
@@ -137,10 +142,11 @@ namespace Brovan.Tests
 
                 cache.Write(firstKey, first);
                 Assert.Equal(first, cache.Read(firstKey.ToLowerInvariant()));
+                Assert.False(File.Exists(loose));
+                other.Write(firstKey, first);
                 cache.Write(Hash(new byte[60]), new byte[60]);
                 Assert.Null(cache.Read(Hash(new byte[60])));
 
-                string manifests = Path.Combine(directory, "manifests");
                 File.SetLastWriteTimeUtc(Path.Combine(manifests, firstKey + ".manifest"), DateTime.UtcNow.AddMinutes(-5));
                 string abandoned = Path.Combine(manifests, firstKey + ".abandoned.tmp");
                 File.WriteAllBytes(abandoned, new byte[10]);
@@ -154,9 +160,10 @@ namespace Brovan.Tests
                 Assert.Equal(third, cache.Read(Hash(third)));
                 Assert.False(File.Exists(abandoned));
 
-                ManifestCache.Forget(directory);
+                ManifestCache.Forget(directory, "epic");
                 Assert.False(Directory.Exists(manifests));
-                Assert.Null(new ManifestCache(null, 100).Read(secondKey));
+                Assert.Equal(first, other.Read(firstKey));
+                Assert.Null(new ManifestCache(null, "epic", 100).Read(secondKey));
             }
             finally
             {

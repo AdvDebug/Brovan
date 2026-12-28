@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
+using Brovan.Core.Helpers;
 using Brovan.Core.Settings;
 using static Brovan.Stores.StoreJson;
 
@@ -51,7 +52,7 @@ namespace Brovan.Stores
                 if (op == "libraryCached")
                     return CachedLibrary(request);
                 if (op == "folderState")
-                    return Local(request, (client, root) => FolderStateReply(client, root, Text(request, "dir")));
+                    return Local(request, (client, root) => FolderStateReply(client, root, SavedManifests(client, request)));
                 if (op == "installSwitch")
                     return Local(request, (client, root) => Switch(client, root, Text(request, "operation")));
                 if (op == "installCancel")
@@ -130,9 +131,7 @@ namespace Brovan.Stores
             {
                 return Failure(failure.Kind, failure.Message);
             }
-            catch (Exception failure) when (failure is JsonException or IOException or UnauthorizedAccessException
-                                               or InvalidOperationException or KeyNotFoundException or FormatException
-                                               or AggregateException or InvalidDataException)
+            catch (Exception failure) when (IsOperationFailure(failure))
             {
                 return Failure(StoreFailure.Failed, failure.GetType().Name);
             }
@@ -406,17 +405,17 @@ namespace Brovan.Stores
             }
             PreparedInstall install = outcome.Install;
             if (string.IsNullOrEmpty(install.Plan.LaunchExe))
-                return Failure(StoreFailure.Failed, "Epic lists no program to start for this game.");
+                return Failure(StoreFailure.Failed, "The store lists no program to start for this game.");
             StoreDownloads.Remember(DownloadKey(client, game), install);
             string root = Text(request, "root");
             InstallEstimate estimate = IsFolder(root)
                 ? StoreInstaller.Estimate(root, install.Plan, Convert.ToHexString(install.PlanDigest), client.Manifests,
-                    Text(request, "dir"))
+                    SavedManifests(client, request))
                 : null;
             return Reply(writer =>
             {
                 writer.WriteString("version", install.Version);
-                writer.WriteString("hash", Convert.ToHexString(install.PlanDigest));
+                writer.WriteString("hash", install.BuildKey);
                 writer.WriteNumber("installBytes", install.Plan.InstallSize);
                 writer.WriteNumber("downloadBytes", estimate?.DownloadBytes ?? install.Plan.DownloadSize);
                 writer.WriteNumber("extraBytes", estimate?.ExtraBytes ?? install.Plan.InstallSize);
@@ -446,40 +445,51 @@ namespace Brovan.Stores
             };
             string operation = requestId + ":" + kind;
             string target = Text(request, "target");
-            byte[] targetDigest = ManifestCache.IsKey(target) ? Convert.FromHexString(target) : null;
-            string cache = Text(request, "dir");
+            string targetBuild = ManifestCache.IsKey(target) ? target : null;
+            ManifestCache saved = SavedManifests(client, request);
             string download = DownloadKey(client, game);
-            PreparedInstall install = ResolveInstall(requestKind, operation, root, cache, targetDigest, client.Manifests,
-                () => WithSession(client, Text(request, "record"), session => client.ChunkSource(session, game)),
-                () => (requestKind == InstallKind.Repair ? null : StoreDownloads.Take(download, targetDigest))
+            string key = download + "#" + requestId;
+            if (StoreDownloads.Running(key))
+                return Reply(writer => writer.WriteString("key", key));
+            PreparedInstall install = ResolveInstall(requestKind, operation, root, saved, targetBuild, client.Manifests,
+                () => (requestKind == InstallKind.Repair ? null : StoreDownloads.Take(download, targetBuild))
                     ?? PrepareFresh(client, request, game, long.MaxValue).Install);
             if (install == null)
                 return Reply(writer => writer.WriteBoolean("changed", true));
             InstallPlan plan = install.Plan;
             if (string.IsNullOrEmpty(plan.LaunchExe))
-                return Failure(StoreFailure.Failed, "Epic lists no program to start for this game.");
+                return Failure(StoreFailure.Failed, "The store lists no program to start for this game.");
 
             InstallJob job = new()
             {
                 Plan = plan,
                 Manifest = install.Manifest,
                 Generation = new InstallGeneration(Convert.ToHexString(install.PlanDigest), operation, false, install.Version,
-                    plan.LaunchExe, plan.LaunchCommand, game.Namespace, game.CatalogItemId),
+                    plan.LaunchExe, plan.LaunchCommand, game.Namespace, game.CatalogItemId) { BuildKey = install.BuildKey },
                 Reader = client.Manifests,
-                CacheDirectory = cache,
+                SavedManifests = saved,
                 Kind = requestKind,
                 AllowInPlace = request.TryGetProperty("allowInPlace", out JsonElement allow) && allow.ValueKind == JsonValueKind.True,
             };
-            string key = download + "#" + requestId;
             int? downloads = request.TryGetProperty("downloads", out JsonElement count) && count.TryGetInt32(out int value)
                 ? value : null;
-            if (!StoreDownloads.Start(key, job, install.Source, root, downloads))
-                return Failure(StoreFailure.Failed, "Another game is downloading.");
+            IChunkSource source = WithSession(client, Text(request, "record"), session => client.ChunkSource(session, game, install));
+            try
+            {
+                if (!StoreDownloads.Start(key, job, source, root, downloads, out bool taken))
+                    return Failure(StoreFailure.Failed, "Another game is downloading.");
+                if (taken)
+                    source = null;
+            }
+            finally
+            {
+                (source as IDisposable)?.Dispose();
+            }
             return Reply(writer => writer.WriteString("key", key));
         }
 
-        internal static PreparedInstall ResolveInstall(InstallKind kind, string operation, string root, string cache,
-            byte[] target, IManifestReader reader, Func<IChunkSource> chunks, Func<PreparedInstall> live)
+        internal static PreparedInstall ResolveInstall(InstallKind kind, string operation, string root, ManifestCache saved,
+            string target, IManifestReader reader, Func<PreparedInstall> live)
         {
             if (kind != InstallKind.Install)
             {
@@ -494,23 +504,63 @@ namespace Brovan.Stores
                     if (kind == InstallKind.Repair && folder.Generation.Staged && !folder.Published)
                         throw new StoreException(StoreFailure.Failed, "Finish or cancel the game's update first.");
                     string source = folder.Generation.Source;
-                    byte[] manifest = StoreInstaller.SavedManifest(root, source, cache);
-                    if (manifest == null)
+                    byte[] manifest = StoreInstaller.SavedManifest(root, source, saved);
+                    InstallPlan pinned = null;
+                    if (manifest != null)
+                    {
+                        try
+                        {
+                            pinned = reader.Plan(manifest);
+                        }
+                        catch (StoreException unreadable) when (!resume)
+                        {
+                            Utils.LogError("[stores] The saved file list is unreadable: " + unreadable.Message);
+                        }
+                    }
+                    if (pinned == null)
                     {
                         if (resume)
                             throw new StoreException(StoreFailure.Failed, "The download's file list is missing.");
                         PreparedInstall current = live();
-                        if (!ManifestCache.Matches(source, current.PlanDigest))
+                        if (ManifestCache.Matches(source, current.PlanDigest))
+                            return current with { Version = folder.Generation.Version };
+                        if (!current.BuildKey.Equals(folder.Generation.BuildKey, StringComparison.OrdinalIgnoreCase))
                             throw new StoreException(StoreFailure.Failed, "The installed version's file list is gone. Update the game instead.");
-                        return current with { Version = folder.Generation.Version };
+                        return current;
                     }
-                    return new PreparedInstall(folder.Generation.Version, reader.Plan(manifest), Convert.FromHexString(source),
-                        chunks(), manifest);
+                    return new PreparedInstall(folder.Generation.Version, pinned, Convert.FromHexString(source),
+                        null, manifest) { BuildKey = folder.Generation.BuildKey };
                 }
             }
             PreparedInstall install = live();
-            return kind == InstallKind.Update && target != null && !install.PlanDigest.AsSpan().SequenceEqual(target)
+            if (kind == InstallKind.Install && SameBuildInProgress(root, saved, reader, install) is { } paused)
+                return paused;
+            return kind == InstallKind.Update && target != null && !install.BuildKey.Equals(target, StringComparison.OrdinalIgnoreCase)
                 ? null : install;
+        }
+
+        private static PreparedInstall SameBuildInProgress(string root, ManifestCache saved, IManifestReader reader, PreparedInstall live)
+        {
+            FolderState folder = StoreInstaller.Inspect(root, out bool busy);
+            if (busy)
+                throw new StoreException(StoreFailure.Failed, "Another install is using this game's folder.");
+            if (folder is not { Published: false } || folder.Generation.Staged || folder.Generation.Legacy
+                || ManifestCache.Matches(folder.Generation.Source, live.PlanDigest)
+                || !folder.Generation.BuildKey.Equals(live.BuildKey, StringComparison.OrdinalIgnoreCase))
+                return null;
+            byte[] manifest = StoreInstaller.SavedManifest(root, folder.Generation.Source, saved);
+            if (manifest == null)
+                return null;
+            try
+            {
+                return new PreparedInstall(folder.Generation.Version, reader.Plan(manifest), Convert.FromHexString(folder.Generation.Source),
+                    null, manifest) { BuildKey = live.BuildKey };
+            }
+            catch (StoreException unreadable)
+            {
+                Utils.LogError("[stores] The paused download's file list is unreadable: " + unreadable.Message);
+                return null;
+            }
         }
 
         private static string InstallStatus()
@@ -543,7 +593,7 @@ namespace Brovan.Stores
 
         private static void WriteGeneration(Utf8JsonWriter writer, InstallGeneration generation, PlanInventory launch = null)
         {
-            writer.WriteString("hash", generation.Source);
+            writer.WriteString("hash", generation.BuildKey);
             writer.WriteString("version", generation.Version);
             writer.WriteString("operation", generation.Operation);
             writer.WriteString("launchExe", launch?.LaunchExe ?? generation.LaunchExe);
@@ -566,17 +616,24 @@ namespace Brovan.Stores
             {
                 return Failure(failure.Kind, failure.Message);
             }
-            catch (Exception failure) when (failure is JsonException or IOException or UnauthorizedAccessException)
+            catch (Exception failure) when (IsOperationFailure(failure))
             {
                 return Failure(StoreFailure.Failed, failure.GetType().Name);
             }
         }
 
-        private static string FolderStateReply(IStoreClient client, string root, string cache)
+        private static bool IsOperationFailure(Exception failure) =>
+            failure is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException
+                or KeyNotFoundException or FormatException or AggregateException or InvalidDataException;
+
+        private static ManifestCache SavedManifests(IStoreClient client, JsonElement request) =>
+            new(Text(request, "dir"), client.Id, MemoryBudget.StoreManifestDirectoryBytes);
+
+        private static string FolderStateReply(IStoreClient client, string root, ManifestCache saved)
         {
             FolderState state = StoreInstaller.Inspect(root, out bool busy);
             PlanInventory launch = state is { Published: true, Generation.Legacy: true }
-                ? StoreInstaller.SavedInventory(root, state.Generation.Source, cache, client.Manifests)
+                ? StoreInstaller.SavedInventory(root, state.Generation.Source, saved, client.Manifests)
                 : null;
             return Reply(writer =>
             {
@@ -618,10 +675,19 @@ namespace Brovan.Stores
 
         private static string CheckUpdate(IStoreClient client, string root, JsonElement request)
         {
+            if (client is not SteamClient)
+                return CheckUpdateNow(client, root, request);
+            // Steam answers over the connection its locked operations share.
+            lock (Gates[client.Id])
+                return CheckUpdateNow(client, root, request);
+        }
+
+        private static string CheckUpdateNow(IStoreClient client, string root, JsonElement request)
+        {
             StoreGame game = ReadGame(request);
             FolderState state = StoreInstaller.Inspect(root, out bool busy);
             StoreSession session = StoreAccounts.Live(client, Text(request, "record"));
-            string installed = state is { Published: true } ? state.Generation.Source : "";
+            string installed = state is { Published: true } ? state.Generation.BuildKey : "";
             if (busy || session == null || installed.Length == 0)
                 return Reply(writer => UpdateReply(writer, "unknown", installed, "", "", session?.AccountId));
 
