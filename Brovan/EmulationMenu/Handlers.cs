@@ -2740,8 +2740,7 @@ namespace Brovan
                     }
                     if (Object is WinSemaphore Semaphore)
                     {
-                        using (Semaphore.EnterStateScope())
-                            Semaphore.CurrentCount = Math.Clamp(CurrentCount, 0, Semaphore.MaximumCount);
+                        Semaphore.Overwrite(CurrentCount, Semaphore.MaximumCount);
                         PrintHighlight($"[+] Semaphore handle 0x{Handle:X} current count set to {Semaphore.CurrentCount}.", true);
                         return;
                     }
@@ -2756,12 +2755,7 @@ namespace Brovan
                     }
                     if (Object is WinSemaphore Sem)
                     {
-                        using (Sem.EnterStateScope())
-                        {
-                            Sem.MaximumCount = MaximumCount;
-                            if (Sem.CurrentCount > Sem.MaximumCount)
-                                Sem.CurrentCount = Sem.MaximumCount;
-                        }
+                        Sem.Overwrite(Sem.CurrentCount, MaximumCount);
                         PrintHighlight($"[+] Semaphore handle 0x{Handle:X} maximum count set to {Sem.MaximumCount}.", true);
                         return;
                     }
@@ -2819,7 +2813,7 @@ namespace Brovan
             switch (Object)
             {
                 case WinEvent Event:
-                    Event.Signaled = Signaled;
+                    Event.Exchange(Signaled);
                     return true;
                 case WinMutex Mutex:
                     Mutex.Signaled = Signaled;

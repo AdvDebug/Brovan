@@ -23,10 +23,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             bool Woke;
             using (Event.EnterStateScope())
             {
-                Previous = Event.Signaled;
-                Event.Signaled = true;
+                Previous = Event.Exchange(true);
                 Woke = Instance.WakeWaitersForObject(Event);
-                Event.Signaled = false;
+                Event.Exchange(false);
             }
 
             if (Woke)

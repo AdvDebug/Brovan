@@ -163,11 +163,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             switch (Object)
             {
                 case WinEvent { EventType: 1 } Event:
-                    Event.Signaled = true;
+                    Event.Exchange(true);
                     break;
                 case WinSemaphore Semaphore:
-                    Semaphore.ReservedCount--;
-                    Semaphore.CurrentCount++;
+                    Semaphore.ReturnReserved();
                     break;
                 case WinMutex Mutex:
                     if (--Mutex.RecursionCount == 0)

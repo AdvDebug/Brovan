@@ -74,15 +74,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static NTSTATUS Release(WinSemaphore Semaphore, int ReleaseCount, out int PreviousCount)
         {
             using RankedLock.Scope StateScope = Semaphore.EnterStateScope();
-            PreviousCount = Semaphore.CurrentCount;
+            PreviousCount = 0;
             if (Semaphore.IsShared)
                 return NTSTATUS.STATUS_RETRY;
 
-            if (Semaphore.CurrentCount + Semaphore.ReservedCount > Semaphore.MaximumCount - ReleaseCount)
-                return NTSTATUS.STATUS_SEMAPHORE_LIMIT_EXCEEDED;
-
-            Semaphore.CurrentCount += ReleaseCount;
-            return NTSTATUS.STATUS_SUCCESS;
+            return Semaphore.TryRelease(ReleaseCount, out PreviousCount) ? NTSTATUS.STATUS_SUCCESS : NTSTATUS.STATUS_SEMAPHORE_LIMIT_EXCEEDED;
         }
 
         internal static void WakeWaiters(BinaryEmulator Instance, WinSemaphore Semaphore, int PreviousCount)

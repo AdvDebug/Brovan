@@ -17,7 +17,7 @@ namespace Brovan.Tests
             WinEvent Event = new WinEvent();
             Event.SetState(true);
             Event.SetState(false);
-            Event.Signaled = true;
+            Event.Exchange(true);
 
             Assert.False(Event.EverUsedLocally);
         }

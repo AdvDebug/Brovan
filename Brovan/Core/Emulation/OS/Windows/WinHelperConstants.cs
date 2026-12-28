@@ -2976,13 +2976,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         public bool Signaled
         {
             get => SignaledState;
-            set
-            {
-                CheckWrite();
-                SignaledState = value;
-                if (value)
-                    Signal();
-            }
+            init => Exchange(value);
+        }
+
+        internal bool Exchange(bool Value)
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            bool Previous = SignaledState;
+            SignaledState = Value;
+            if (Value)
+                Signal();
+            return Previous;
         }
 
         // The home keeps the state of a shared event, so a set or a reset of one goes there, behind the earlier ones.
@@ -2993,7 +2997,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Key = _shared;
                 if (Key == null)
-                    Signaled = Value;
+                    Exchange(Value);
             }
 
             if (Key != null)
@@ -3084,7 +3088,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             if (EventType == 1)
-                Signaled = false;
+                Exchange(false);
             return true;
         }
 
@@ -3095,28 +3099,56 @@ namespace Brovan.Core.Emulation.OS.Windows
     public sealed class WinSemaphore : WaitableHandleObject
     {
         public string Name;
-        public int MaximumCount;
+        public int MaximumCount { get => Maximum; init => Maximum = value; }
         internal int ReservedCount;
 
+        private int Maximum;
         private int Count;
 
         public int CurrentCount
         {
             get => Count;
-            set
-            {
-                CheckWrite();
-                bool Released = value > Count;
-                Count = value;
-                if (Released)
-                    Signal();
-            }
+            init => SetCount(value);
+        }
+
+        private void SetCount(int Value)
+        {
+            CheckWrite();
+            bool Released = Value > Count;
+            Count = Value;
+            if (Released)
+                Signal();
+        }
+
+        internal bool TryRelease(int ReleaseCount, out int PreviousCount)
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            PreviousCount = Count;
+            if (Count + ReservedCount > MaximumCount - ReleaseCount)
+                return false;
+
+            SetCount(Count + ReleaseCount);
+            return true;
         }
 
         public void ReleaseUpToMaximum(int ReleaseCount)
         {
             using RankedLock.Scope StateScope = EnterStateScope();
-            CurrentCount = (int)Math.Min((long)Count + ReleaseCount, MaximumCount - ReservedCount);
+            SetCount((int)Math.Min((long)Count + ReleaseCount, MaximumCount - ReservedCount));
+        }
+
+        internal void Overwrite(int NewCount, int NewMaximum)
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            Maximum = NewMaximum;
+            SetCount(Math.Clamp(NewCount, 0, NewMaximum));
+        }
+
+        internal void ReturnReserved()
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            ReservedCount--;
+            SetCount(Count + 1);
         }
 
         // The record at the home that keeps the count. Set before the first handle for a named semaphore of the session and by
@@ -3150,7 +3182,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             _shared = Key;
-            CurrentCount = 0;
+            SetCount(0);
             return true;
         }
 
@@ -3163,7 +3195,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Count <= 0 || Shared != null)
                 return false;
 
-            CurrentCount--;
+            SetCount(Count - 1);
             return true;
         }
 

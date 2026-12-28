@@ -50,10 +50,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Shared = Ev.Shared;
                 if (Shared == null)
-                {
-                    Prev = Ev.Signaled ? 1 : 0;
-                    Ev.Signaled = Signaled;
-                }
+                    Prev = Ev.Exchange(Signaled) ? 1 : 0;
             }
 
             if (Shared != null)
