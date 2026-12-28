@@ -3868,8 +3868,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                 CloseHandle(Held.Handle);
         }
 
-        public WinHandle OpenObjectHandle(IHandleObject Object, AccessMask Permissions, ObjectHandleFlags Flags = ObjectHandleFlags.None) =>
-            HandleManager.AddHandle(Object, Permissions, Flags);
+        // NT: a handle has no generic right, but what its type makes of it.
+        public WinHandle OpenObjectHandle(IHandleObject Object, AccessMask Permissions, ObjectHandleFlags Flags = ObjectHandleFlags.None)
+        {
+            if (ObjectSecurity.TypeRightsOf(Object) is { } Type)
+                Permissions = (AccessMask)NtAccessCheck.ApplyGenericMapping((uint)Permissions, Type.Mapping);
+            return HandleManager.AddHandle(Object, Permissions, Flags);
+        }
 
         public List<WinRegistryNotification> RegistryNotifications = new List<WinRegistryNotification>();
         internal readonly AfdDevice.HostConnects AfdConnects = new AfdDevice.HostConnects();
