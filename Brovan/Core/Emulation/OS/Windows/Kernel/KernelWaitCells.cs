@@ -431,7 +431,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal void EmitSetCount(GuestKernelCallBuilder Builder, Label Refused)
         {
             Assembler a = Builder.Asm;
-            Label Several = a.CreateLabel(), Wake = a.CreateLabel(), Next = a.CreateLabel(), Look = a.CreateLabel(), Known = a.CreateLabel(),
+            Label Next = a.CreateLabel(), Look = a.CreateLabel(), Known = a.CreateLabel(),
                 NotLast = a.CreateLabel(), Kept = a.CreateLabel(), Given = a.CreateLabel(), Store = a.CreateLabel(), Done = a.CreateLabel();
             a.mov(r14d, Field(rsi, KernelWaitCellData.WaitersField));
             a.test(r14d, r14d);
@@ -441,20 +441,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             a.cmp(r14d, r15d);
             a.cmovg(r14d, r15d);
             a.Label(ref Known);
-            a.cmp(r14d, 1);
-            a.jne(Several);
-            a.mov(r11d, Field(rsi, KernelWaitCellData.FirstField));
-            Switch.LoadArea(Builder, r11, rcx);
-            a.mov(rax, GuestThreadSwitch.WordOf(r11));
-            GuestThreadSwitch.EmitCheckParked(Builder, Client, Refused);
-            Switch.EmitWakeRule(Builder, Refused);
-            a.jmp(Wake);
-            a.Label(ref Several);
             a.cmp(r14d, GuestThreadSwitch.MostWakes);
             a.ja(Refused);
-            Switch.EmitSeveralWakesRule(Builder, Refused);
-
-            a.Label(ref Wake);
+            Switch.EmitWakeRoom(Builder, Refused);
             a.mov(Field(rsi, KernelWaitCellData.CountField), r15d);
             a.Label(ref Next);
             a.mov(r11d, Field(rsi, KernelWaitCellData.FirstField));

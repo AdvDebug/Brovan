@@ -613,13 +613,14 @@ namespace Brovan.Core.Emulation
                 else if (!SchedulerExiting)
                 {
                     IdleWorkers++;
-                    GuestThreads?.Switch.NoteIdle(IdleWorkers, SmpWorkerCount);
+                    PublishIdle();
+                    Interlocked.MemoryBarrier();
 
                     // Ring 0 leaves a thread for an awake worker, and this one was the last to look awake.
                     if (GuestThreads is { HasReady: true })
                     {
                         IdleWorkers--;
-                        GuestThreads.Switch.NoteIdle(IdleWorkers, SmpWorkerCount);
+                        PublishIdle();
                         LeaveQuiescentSpan();
                         return;
                     }
@@ -635,8 +636,8 @@ namespace Brovan.Core.Emulation
 
                     SchedulerLock.WaitLeavingOthers(_rankedLocks, IdleWaitBackstopMs);
                     IdleWorkers--;
-                    GuestThreads?.Switch.NoteIdle(IdleWorkers, SmpWorkerCount);
                     ComingWorkers = Math.Clamp(ComingWorkers - 1, 0, IdleWorkers);
+                    PublishIdle();
                     HostKicksTaken = WakeSignal.HostKicks;
                 }
             }
@@ -905,9 +906,13 @@ namespace Brovan.Core.Emulation
                 EarliestWaitDeadline = Thread.WaitDeadline;
         }
 
+        // A worker that comes for a long thread in the host's queue is not one for ring 0.
+        private void PublishIdle() => GuestThreads?.Switch.NoteIdle(IdleWorkers, Math.Max(0, ComingWorkers - LongQueuedThreads.Count), SmpWorkerCount);
+
         private void WakeIdleWorker()
         {
             ComingWorkers = Math.Min(ComingWorkers + 1, IdleWorkers);
+            PublishIdle();
             if (ParkWaiters != 0)
                 SchedulerLock.PulseAll();
             else

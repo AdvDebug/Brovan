@@ -906,7 +906,7 @@ namespace Brovan.Core.Emulation
         public const int RegisterSlots = 16;
         public const int FrameSlot = RegisterSlots;
         public const int MaxCalls = 64;
-        public const int CodeBytes = 0x2000;
+        public const int CodeBytes = 0x4000;
         public const uint MaxNumber = 0x2000;
 
         private const int RaxSlot = 0;

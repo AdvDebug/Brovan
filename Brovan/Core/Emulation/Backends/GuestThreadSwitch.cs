@@ -26,7 +26,9 @@ namespace Brovan.Core.Emulation
         public const int LevelShift = 8;
         public const long LevelMask = 0xFFL << LevelShift;
         public const int ProcessorShift = 16;
-        public const long ProcessorMask = 0xFFFFL << ProcessorShift;
+        public const long ProcessorMask = 0x7FFFL << ProcessorShift;
+
+        public const int RunsAWhileShift = 31;
 
         // The park number moves with every park and every new use of the place, so a wake ends only the park it was meant for.
         public const int ParkShift = 32;
@@ -70,6 +72,8 @@ namespace Brovan.Core.Emulation
         long LongRunTicks { get; }
 
         int LongRunsNeeded { get; }
+
+        void WakeWorkers(int count);
 
         void SwitchFailed(string reason);
     }
@@ -130,12 +134,17 @@ namespace Brovan.Core.Emulation
         private const int ForHostAt = 0x38;
         private const int WakesAt = 0x40;
         private const int WakesLeftAt = 0x48;
+        private const int LongWokenAt = 0x50;
+        private const int AWhileWokenAt = 0x54;
+        private const int OthersReadyAt = 0x58;
+        private const int WorkersWantedAt = 0x5C;
 
         // Shared page.
         private const int OnAt = 0x00;
         private const int IdleWorkersAt = 0x04;
         private const int OneAwakeAt = 0x08;
         private const int HostLevelAt = 0x0C;
+        private const int ComingWorkersAt = 0x10;
         private const int RingsAt = 0x100;
         private const int RingStrideShift = 7;
         private const int HeadAt = 0x00;
@@ -182,6 +191,7 @@ namespace Brovan.Core.Emulation
         private int _clients;
         private int _hostWaits;
         private readonly uint _soonCycles;
+        private readonly uint _awhileCycles;
 
         public int Places { get; }
 
@@ -198,6 +208,7 @@ namespace Brovan.Core.Emulation
             Places = places;
             _longRunCycles = (uint)Math.Min(cyclesPerSecond * (ulong)host.LongRunTicks / (ulong)Stopwatch.Frequency, int.MaxValue);
             _soonCycles = (uint)Math.Min(cyclesPerSecond / 20000, int.MaxValue);
+            _awhileCycles = (uint)Math.Min(cyclesPerSecond / 25000, int.MaxValue);
             _areas = areas;
             _areasHost = (byte*)areasHost;
             _shared = shared;
@@ -469,6 +480,14 @@ namespace Brovan.Core.Emulation
                 return GuestRunEnd.RunOn;
             }
 
+            // Not before, because a processor that has to go on can have the lock of a cell, and this takes the scheduler lock.
+            int wanted = *(int*)(record + WorkersWantedAt);
+            if (wanted != 0)
+            {
+                *(int*)(record + WorkersWantedAt) = 0;
+                _host.WakeWorkers(wanted);
+            }
+
             if (processor.RunsOn)
             {
                 processor.RunsOn = false;
@@ -548,8 +567,9 @@ namespace Brovan.Core.Emulation
         public bool IsOn(GuestWaitClient client) => (Volatile.Read(ref *(int*)(_sharedHost + OnAt)) & 1 << (int)client) != 0;
 
         // Under the scheduler lock.
-        public void NoteIdle(int idle, int workers)
+        public void NoteIdle(int idle, int coming, int workers)
         {
+            Volatile.Write(ref *(int*)(_sharedHost + ComingWorkersAt), coming);
             Volatile.Write(ref *(int*)(_sharedHost + IdleWorkersAt), idle);
             Volatile.Write(ref *(int*)(_sharedHost + OneAwakeAt), idle >= workers - 1 ? 1 : 0);
         }
@@ -672,6 +692,10 @@ namespace Brovan.Core.Emulation
             a.sub(r13, Q(rbx, StartedAt));
             a.mov(r14, r13);
             a.add(r14, Q(rbx, CyclesSinceWaitAt));
+            a.xor(eax, eax);
+            a.cmp(r14, (int)_awhileCycles);
+            a.setge(al);
+            a.shl(eax, GuestThreadWord.RunsAWhileShift);
             a.movzx(ecx, __byte_ptr[rbx + LongRunsAt]);
             a.add(ecx, ecx);
             a.cmp(r14, (int)_longRunCycles);
@@ -680,7 +704,7 @@ namespace Brovan.Core.Emulation
             a.Label(ref brief);
             a.movzx(r15d, cl);
             a.popcnt(ecx, r15d);
-            a.mov(r14d, (int)(GuestThreadWord.Parked | (long)client << GuestThreadWord.ClientShift));
+            a.lea(r14d, __[rax + (int)(GuestThreadWord.Parked | (long)client << GuestThreadWord.ClientShift)]);
             a.cmp(ecx, _host.LongRunsNeeded);
             a.jl(few);
             a.or(r14d, (int)GuestThreadWord.RunsLong);
@@ -864,7 +888,7 @@ namespace Brovan.Core.Emulation
             a.test(eax, (int)GuestThreadWord.OwnerMask);
             a.jz(b.Decline);
             EmitCheckParked(b, client, other);
-            EmitWakeRule(b, b.Decline);
+            EmitWakeRoom(b, b.Decline);
             EmitMakeReady(b, look);
             b.CommitReadOnly();
             a.nop();
@@ -880,69 +904,33 @@ namespace Brovan.Core.Emulation
             b.Asm.jne(other);
         }
 
-        // Whether one wake can stay in the guest. RAX is the word of the thread. Nothing changed yet when it goes to leave.
-        // Changes RBX, RCX, R12 and R13.
-        public void EmitWakeRule(GuestKernelCallBuilder b, Label leave)
+        // Room for the wakes of one call. Nothing changed yet when it goes to leave. Changes RBX and RCX.
+        public void EmitWakeRoom(GuestKernelCallBuilder b, Label leave)
         {
             Assembler a = b.Asm;
-            Label shortRun = a.CreateLabel(), go = a.CreateLabel(), left = a.CreateLabel();
-
-            // The rule of EnqueueMlfqThread for one more awake worker, which only the host can wake. A waker that parks soon after
-            // its wakes takes the thread itself.
-            a.test(eax, (int)GuestThreadWord.RunsLong);
-            a.jz(shortRun);
-            a.cmp(D(rdi, IdleWorkersAt), 0);
-            a.jne(left);
-            a.Label(ref shortRun);
-            a.cmp(D(rdi, OneAwakeAt), 0);
-            a.je(go);
-            a.mov(rbx, Q(rbp, ThreadAt));
-            a.test(rbx, rbx);
-            a.jz(left);
-            a.cmp(__byte_ptr[rbx + ParksSoonAt], 0);
-            a.jne(go);
+            Label full = a.CreateLabel(), room = a.CreateLabel();
+            a.xor(ebx, ebx);
             for (int level = 0; level < Levels; level++)
             {
                 int ring = RingsAt + (level << RingStrideShift);
-                a.mov(rcx, Q(rdi, ring + TailAt));
-                a.cmp(rcx, Q(rdi, ring + HeadAt));
-                a.jne(go);
-            }
 
-            a.Label(ref left);
-            a.inc(Q(rbp, WakesLeftAt));
-            a.jmp(leave);
-
-            a.Label(ref go);
-            a.movzx(ebx, ah);
-            LoadRing(b);
-            a.mov(rcx, Q(r12, TailAt));
-            a.sub(rcx, Q(r12, HeadAt));
-            a.cmp(rcx, RingEntries - RingRoom);
-            a.jge(left);
-        }
-
-        // Whether several wakes can stay in the guest. Only the host can wake a worker. Changes RCX.
-        public void EmitSeveralWakesRule(GuestKernelCallBuilder b, Label leave)
-        {
-            Assembler a = b.Asm;
-            Label left = a.CreateLabel(), done = a.CreateLabel();
-            a.cmp(D(rdi, IdleWorkersAt), 0);
-            a.jne(left);
-            for (int level = 0; level < Levels; level++)
-            {
-                int ring = RingsAt + (level << RingStrideShift);
-                a.mov(rcx, Q(rdi, ring + TailAt));
-                a.sub(rcx, Q(rdi, ring + HeadAt));
+                // The head first, because a take between the two reads must not make the count negative.
+                a.mov(rcx, Q(rdi, ring + HeadAt));
+                a.neg(rcx);
+                a.add(rcx, Q(rdi, ring + TailAt));
                 a.cmp(rcx, RingEntries - RingRoom - MostWakes);
-                a.jge(left);
+                a.jge(full);
+                a.add(ebx, ecx);
             }
 
-            a.jmp(done);
-            a.Label(ref left);
+            a.mov(D(rbp, OthersReadyAt), ebx);
+            a.mov(D(rbp, LongWokenAt), 0);
+            a.mov(D(rbp, AWhileWokenAt), 0);
+            a.jmp(room);
+            a.Label(ref full);
             a.inc(Q(rbp, WakesLeftAt));
             a.jmp(leave);
-            a.Label(ref done);
+            a.Label(ref room);
             a.nop();
         }
 
@@ -959,6 +947,12 @@ namespace Brovan.Core.Emulation
             a.or(rcx, (int)GuestThreadWord.Ready);
             a.@lock.cmpxchg(Q(r11, WordAt), rcx);
             a.jnz(look);
+            a.mov(ecx, eax);
+            a.shr(ecx, GuestThreadWord.RunsAWhileShift);
+            a.add(D(rbp, AWhileWokenAt), ecx);
+            a.test(eax, (int)GuestThreadWord.RunsLong);
+            a.jz(position);
+            a.inc(D(rbp, LongWokenAt));
 
             a.Label(ref position);
             a.mov(rax, Q(r12, TailAt));
@@ -971,7 +965,9 @@ namespace Brovan.Core.Emulation
             a.jnz(attempt);
             a.mov(Q(rcx, 8), r11);
             a.inc(r8);
-            a.mov(Q(rcx), r8);
+
+            // A full fence. A worker counts itself idle and then looks here, and this call reads the count of idle workers next.
+            a.xchg(Q(rcx), r8);
             a.inc(Q(rbp, WakesAt));
         }
 
@@ -979,8 +975,44 @@ namespace Brovan.Core.Emulation
         public static void EmitNoteWake(GuestKernelCallBuilder b)
         {
             Assembler a = b.Asm;
-            Label noWaker = a.CreateLabel(), counted = a.CreateLabel();
+            Label noWaker = a.CreateLabel(), counted = a.CreateLabel(), wanted = a.CreateLabel(), enough = a.CreateLabel(), one = a.CreateLabel(), alone = a.CreateLabel(), stays = a.CreateLabel();
             a.mov(rbx, Q(rbp, ThreadAt));
+
+            // Only the host can wake a worker. Several threads that one call wakes are work for several processors, when they run a
+            // while. This processor takes one of them when its thread parks soon.
+            a.mov(ecx, D(rbp, AWhileWokenAt));
+            a.cmp(ecx, 1);
+            a.jbe(alone);
+            a.test(rbx, rbx);
+            a.jz(stays);
+            a.movzx(eax, __byte_ptr[rbx + ParksSoonAt]);
+            a.sub(ecx, eax);
+            a.Label(ref stays);
+            a.cmp(ecx, D(rdi, ComingWorkersAt));
+            a.jg(wanted);
+
+            // The rule of EnqueueMlfqThread for one thread. A long run is worth a worker, and one awake worker needs a second one.
+            a.Label(ref alone);
+            a.mov(ecx, D(rbp, LongWokenAt));
+            a.cmp(ecx, D(rdi, ComingWorkersAt));
+            a.jg(wanted);
+            a.cmp(D(rdi, OneAwakeAt), 0);
+            a.je(enough);
+            a.cmp(D(rbp, OthersReadyAt), 0);
+            a.jne(enough);
+            a.test(rbx, rbx);
+            a.jz(one);
+            a.cmp(__byte_ptr[rbx + ParksSoonAt], 0);
+            a.jne(enough);
+            a.Label(ref one);
+            a.mov(ecx, 1);
+            a.Label(ref wanted);
+            a.cmp(ecx, D(rdi, IdleWorkersAt));
+            a.cmovg(ecx, D(rdi, IdleWorkersAt));
+            a.cmp(ecx, D(rdi, ComingWorkersAt));
+            a.jle(enough);
+            a.mov(D(rbp, WorkersWantedAt), ecx);
+            a.Label(ref enough);
             a.test(rbx, rbx);
             a.jz(noWaker);
             ReadCycles(a, rcx);
@@ -995,9 +1027,12 @@ namespace Brovan.Core.Emulation
 
         public static void EmitStop(Assembler a, ref Label resume)
         {
-            Label goOn = a.CreateLabel();
+            Label goOn = a.CreateLabel(), stop = a.CreateLabel();
             a.cmp(D(rbp, StopAtPickAt), 0);
+            a.jne(stop);
+            a.cmp(D(rbp, WorkersWantedAt), 0);
             a.je(goOn);
+            a.Label(ref stop);
             a.hlt();
             a.Label(ref resume);
             a.nop();

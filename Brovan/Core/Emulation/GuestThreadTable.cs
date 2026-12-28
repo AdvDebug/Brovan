@@ -64,7 +64,7 @@ namespace Brovan.Core.Emulation
 
         public void Begin(bool on, bool locksToGoOn, int workers)
         {
-            _switch.NoteIdle(0, workers);
+            _switch.NoteIdle(0, 0, workers);
             _switch.NoteHostLevel(-1);
             if (on && workers <= GuestThreadSwitch.RingRoom)
                 _switch.TurnOn(locksToGoOn);

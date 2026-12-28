@@ -165,6 +165,14 @@ namespace Brovan.Core.Emulation
             return End;
         }
 
+        void IGuestThreadHost.WakeWorkers(int Count)
+        {
+            using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
+            int Wanted = Math.Min(Count + LongQueuedThreads.Count, IdleWorkers);
+            while (ComingWorkers < Wanted)
+                WakeIdleWorker();
+        }
+
         void IGuestThreadHost.SwitchFailed(string Reason)
         {
             GuestThreads!.Failed = true;
