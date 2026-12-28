@@ -52,6 +52,8 @@
         <TextView
             android:id="@+id/gaming_tab_steam"
             style="@style/GamingTab"
+            android:drawableStart="@drawable/ic_store_steam"
+            android:drawablePadding="6dp"
             android:text="@string/gaming_tab_steam" />
 
         <EditText

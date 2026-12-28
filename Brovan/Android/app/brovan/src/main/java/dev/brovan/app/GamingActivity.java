@@ -952,7 +952,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         Drawable source = ProgramAdapter.sourceGlyph(this, program.store(), palette);
         if (source != null) {
             float density = getResources().getDisplayMetrics().density;
-            int height = Math.round((StoreAccounts.EPIC.equals(program.store()) ? 18 : 20) * density);
+            int height = Math.round((program.store().isEmpty() ? 20 : 18) * density);
             LayerDrawable box = new LayerDrawable(new Drawable[]{source});
             box.setLayerSize(0, Math.round(height * (float) source.getIntrinsicWidth() / source.getIntrinsicHeight()),
                     height);

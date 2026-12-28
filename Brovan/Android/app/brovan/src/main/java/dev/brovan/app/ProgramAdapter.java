@@ -837,6 +837,9 @@ final class ProgramAdapter extends RecyclerView.Adapter<ProgramAdapter.Holder> {
         if (StoreAccounts.EPIC.equals(store)) {
             return context.getDrawable(R.drawable.ic_store_epic);
         }
+        if (StoreAccounts.STEAM.equals(store)) {
+            return context.getDrawable(R.drawable.ic_store_steam);
+        }
         if (!store.isEmpty()) {
             return null;
         }
