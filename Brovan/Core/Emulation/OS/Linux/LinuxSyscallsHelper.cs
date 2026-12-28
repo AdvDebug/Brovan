@@ -2335,6 +2335,8 @@ namespace Brovan.Core.Emulation.OS.Linux
             return Result;
         }
 
+        internal bool ReadImpliesExecute;
+
         public MemoryProtection TranslateLinuxMemToNative(uint flags)
         {
             MemoryProtection Protection = MemoryProtection.None;
@@ -2343,7 +2345,7 @@ namespace Brovan.Core.Emulation.OS.Linux
             const uint PROT_EXEC = 4;
 
             if ((flags & PROT_READ) != 0)
-                Protection |= MemoryProtection.Read;
+                Protection |= ReadImpliesExecute ? MemoryProtection.ReadExecute : MemoryProtection.Read;
 
             if ((flags & PROT_WRITE) != 0)
                 Protection |= MemoryProtection.Write;

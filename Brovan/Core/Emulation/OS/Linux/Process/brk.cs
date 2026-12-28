@@ -50,7 +50,7 @@ namespace Brovan.Core.Emulation.OS.Linux.Process
                 ulong mappedUntil = currentAligned;
                 while (mappedUntil < requestedAligned)
                 {
-                    if (Instance.MapMemoryRegion(mappedUntil, PAGE_SIZE, MemoryProtection.ReadWrite) == 0)
+                    if (Instance.MapMemoryRegion(mappedUntil, PAGE_SIZE, Helper.ReadImpliesExecute ? MemoryProtection.All : MemoryProtection.ReadWrite) == 0)
                     {
                         for (ulong rollback = currentAligned; rollback < mappedUntil; rollback += PAGE_SIZE)
                             Instance.UnmapMemoryRegion(rollback);

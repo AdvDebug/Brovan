@@ -192,6 +192,7 @@ namespace Brovan.Core.Emulation.Guests
     {
         private const uint PT_LOAD = 1;
         private const uint PT_INTERP = 3;
+        private const uint PT_GNU_STACK = 0x6474E551;
         private const uint PF_X = 1;
         private const uint PF_W = 2;
         private const uint PF_R = 4;
@@ -375,6 +376,8 @@ namespace Brovan.Core.Emulation.Guests
             ulong InterpreterBase = 0;
             ulong ProgramBreakAddress = 0;
             ulong StackSize = Binary.Architecture == BinaryArchitecture.x64 ? 0x200000UL : 0x100000UL;
+            MemoryProtection StackProtection = MemoryProtection.ReadWrite;
+            Helper.ReadImpliesExecute = false;
 
             if (IsBlob)
             {
@@ -384,6 +387,12 @@ namespace Brovan.Core.Emulation.Guests
             }
             else if (Binary.FileFormat == BinaryFormat.ELF)
             {
+                // The table above elf_read_implies_exec in arch/x86/include/asm/elf.h.
+                bool HasStackHeader = TryReadStackFlags(Binary, Data, out uint StackFlags);
+                Helper.ReadImpliesExecute = !HasStackHeader && Binary.Architecture == BinaryArchitecture.x86;
+                if ((StackFlags & PF_X) != 0 || Helper.ReadImpliesExecute)
+                    StackProtection = MemoryProtection.All;
+
                 ulong MainModuleAddress;
                 ulong MainModuleSize;
                 LoadElfBinary(Instance, Binary, Data, ref HighestAddress, out GuestEntry, out ProgramHeaderAddress, out ProgramHeaderEntrySize, out ProgramHeaderCount, out MainModuleAddress, out MainModuleSize, Binary.Location, "main");
@@ -429,7 +438,7 @@ namespace Brovan.Core.Emulation.Guests
                 Binary.EntryPoint = (uint)GuestEntry;
 
             ulong AlignedStackSize = Instance.AlignToPageSize(StackSize == 0 ? (Instance.IsX64Guest ? 0x200000UL : 0x100000UL) : StackSize);
-            ulong Stack = Instance.MapUniqueAddress(AlignedStackSize, MemoryProtection.ReadWrite);
+            ulong Stack = Instance.MapUniqueAddress(AlignedStackSize, StackProtection);
             if (Stack == 0)
                 throw new InvalidOperationException("Failed to map the Linux guest stack.");
 
@@ -1907,6 +1916,35 @@ namespace Brovan.Core.Emulation.Guests
             return false;
         }
 
+        private static bool TryReadStackFlags(BinaryFile Binary, ReadOnlySpan<byte> Data, out uint Flags)
+        {
+            const int HeaderSize64 = 0x40;
+            const int HeaderSize32 = 0x34;
+
+            Flags = 0;
+            bool Is64 = Binary.Architecture == BinaryArchitecture.x64;
+            if (Data.Length < (Is64 ? HeaderSize64 : HeaderSize32))
+                return false;
+
+            ulong Offset = Is64 ? BinaryPrimitives.ReadUInt64LittleEndian(Data.Slice(0x20)) : BinaryPrimitives.ReadUInt32LittleEndian(Data.Slice(0x1C));
+            int EntrySize = BinaryPrimitives.ReadUInt16LittleEndian(Data.Slice(Is64 ? 0x36 : 0x2A));
+            int Count = BinaryPrimitives.ReadUInt16LittleEndian(Data.Slice(Is64 ? 0x38 : 0x2C));
+            int FlagsOffset = Is64 ? 0x04 : 0x18;
+            if (EntrySize < FlagsOffset + sizeof(uint) || EntrySize > Data.Length)
+                return false;
+
+            for (int i = 0; i < Count && Offset <= (ulong)(Data.Length - EntrySize); i++, Offset += (uint)EntrySize)
+            {
+                ReadOnlySpan<byte> Entry = Data.Slice((int)Offset, EntrySize);
+                if (BinaryPrimitives.ReadUInt32LittleEndian(Entry) != PT_GNU_STACK)
+                    continue;
+
+                Flags = BinaryPrimitives.ReadUInt32LittleEndian(Entry.Slice(FlagsOffset));
+                return true;
+            }
+            return false;
+        }
+
         private bool TryReadElfInterpreterString(ReadOnlySpan<byte> Data, ulong Offset, ulong Size, out string InterpreterPath)
         {
             InterpreterPath = null;
@@ -2182,7 +2220,7 @@ namespace Brovan.Core.Emulation.Guests
             MemoryProtection Protection = MemoryProtection.None;
 
             if ((Flags & PF_R) != 0)
-                Protection |= MemoryProtection.Read;
+                Protection |= Helper.ReadImpliesExecute ? MemoryProtection.ReadExecute : MemoryProtection.Read;
 
             if ((Flags & PF_W) != 0)
                 Protection |= MemoryProtection.Write;
