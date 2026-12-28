@@ -9,7 +9,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         public WinSyscallDomain ResolveDomain(BinaryEmulator Instance)
         {
             ulong SemaphoreHandle = Instance.WinHelper.GetArg(0);
-            WinSemaphore? Semaphore = LookUpSemaphore(Instance, SemaphoreHandle);
+            WinSemaphore? Semaphore = Instance.WinHelper.GetSemaphoreByHandle(SemaphoreHandle, AccessMask.SemaphoreModifyState);
             if (Semaphore == null || Semaphore.IsShared)
                 return WinSyscallDomain.KernelLock;
 
@@ -36,9 +36,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             return HandleReleaseSemaphore(Instance, SemaphoreHandle32, ReleaseCount32, PreviousCountPtr32);
         }
 
-        private static WinSemaphore? LookUpSemaphore(BinaryEmulator Instance, ulong SemaphoreHandle) =>
-            Instance.WinHelper.GetSemaphoreByHandle(SemaphoreHandle, AccessMask.SemaphoreModifyState);
-
         private static NTSTATUS HandleReleaseSemaphore(BinaryEmulator Instance, ulong SemaphoreHandle, int ReleaseCount, ulong PreviousCountPtr)
         {
             if (PreviousCountPtr != 0 && !Instance._emulator.IsRangeMapped(PreviousCountPtr, 4))
@@ -47,14 +44,19 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (ReleaseCount <= 0)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
-            WinSemaphore? Semaphore = Instance.WinHelper.TakeResolvedObject<WinSemaphore>(SemaphoreHandle) ?? LookUpSemaphore(Instance, SemaphoreHandle);
+            NTSTATUS Status;
+            WinSemaphore? Semaphore = Instance.WinHelper.TakeResolvedObject<WinSemaphore>(SemaphoreHandle);
             if (Semaphore == null)
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+            {
+                Status = Instance.WinHelper.ReferenceObjectByHandle(SemaphoreHandle, AccessMask.SemaphoreModifyState, out Semaphore);
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                    return Status;
+            }
 
             if (Semaphore.Shared is SharedEventKey Shared)
                 return SharedObjectClient.ReleaseSemaphore(Instance, Shared, ReleaseCount, PreviousCountPtr);
 
-            NTSTATUS Status = Release(Semaphore, ReleaseCount, out int PreviousCount);
+            Status = Release(Semaphore, ReleaseCount, out int PreviousCount);
 
             // The semaphore moved to the home after the call resolved it. The call starts again and goes there.
             if (Status == NTSTATUS.STATUS_RETRY)

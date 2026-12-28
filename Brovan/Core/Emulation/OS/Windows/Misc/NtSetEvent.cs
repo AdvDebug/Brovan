@@ -16,12 +16,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return Handle(Instance, EventHandle, PreviousStatePtr, true);
         }
 
-        private static WinEvent? LookUpEvent(BinaryEmulator Instance, ulong EventHandle) =>
-            Instance.WinHelper.GetEventByHandle(EventHandle, AccessMask.EventModifyState);
-
         internal static WinSyscallDomain ResolveEvent(BinaryEmulator Instance, ulong EventHandle)
         {
-            WinEvent? Ev = LookUpEvent(Instance, EventHandle);
+            WinEvent? Ev = Instance.WinHelper.GetEventByHandle(EventHandle, AccessMask.EventModifyState);
             if (Ev == null)
                 return WinSyscallDomain.KernelLock;
 
@@ -40,9 +37,13 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return NTSTATUS.STATUS_ACCESS_VIOLATION;
             }
 
-            WinEvent? Ev = Instance.WinHelper.TakeResolvedObject<WinEvent>(EventHandle) ?? LookUpEvent(Instance, EventHandle);
+            WinEvent? Ev = Instance.WinHelper.TakeResolvedObject<WinEvent>(EventHandle);
             if (Ev == null)
-                return NTSTATUS.STATUS_INVALID_HANDLE;
+            {
+                NTSTATUS Status = Instance.WinHelper.ReferenceObjectByHandle(EventHandle, AccessMask.EventModifyState, out Ev);
+                if (Status != NTSTATUS.STATUS_SUCCESS)
+                    return Status;
+            }
 
             int Prev = 0;
             SharedEventKey? Shared;
