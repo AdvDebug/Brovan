@@ -285,6 +285,7 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper == null)
                 return;
 
+            WinHelper.HandleManager.DropKernelSlots();
             EndBorrowedFrames(Instance);
             OS.Windows.Win32k.Win32kDxgk.EndDisplayProbe();
             WinHelper.EndNetworkProbe();
@@ -2893,7 +2894,7 @@ namespace Brovan.Core.Emulation.Guests
                 EnsureDirectBlobStandardHandles();
 
             WinSyscallTable = HelperFunctions.BuildWinSyscallTable(Instance._binary.Architecture);
-            WinHelper.KernelFiles = KernelFileTable.TryCreate(Instance);
+            WinHelper.KernelFiles = KernelFileTable.TryCreate(Instance, WinHelper.HandleManager.CreateKernelSlots());
             WinHelper.KernelFileReads = KernelFileReads.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileInformation = KernelFileInformation.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileVolumeInformation = KernelFileVolumeInformation.TryCreate(Instance, this, WinHelper.KernelFiles);

@@ -97,25 +97,13 @@ namespace Brovan.Core.Emulation.OS.Windows
 
     internal sealed unsafe class KernelFileTable : IDisposable
     {
-        // A slot packs the handle in bits 0-31, its cell's byte offset in bits 32-47 and the rights the handle passed in
-        // bits 48-63, so one load reads all three.
-        private const int SlotCount = 256;
-        private const int SlotSize = 8;
-        private const int SlotsBytes = SlotCount * SlotSize;
-        private const int CellShift = 32;
-        private const int RightsShift = 48;
-        private const ulong CellOffsetMask = 0xFFFF;
-
         internal const int CellSize = 64;
-        private const int MaxCells = (int)(CellOffsetMask + 1) / CellSize;
-
-        internal const ulong ReadRight = 1;
 
         private const int RetiredViewLimit = 8;
 
         private readonly BinaryEmulator Emulator;
-        private readonly ulong SlotsAddress;
-        private readonly ulong* Slots;
+        private readonly KernelHandleSlots Slots;
+        private readonly ulong CellsAddress;
         private readonly KernelCellData* Cells;
         private readonly KernelFileCell[] CellObjects;
         private readonly Stack<int> FreeCells;
@@ -136,13 +124,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             && (uint)X86Base.CpuId(unchecked((int)0x80000000), 0).Eax >= 0x80000007
             && (X86Base.CpuId(unchecked((int)0x80000007), 0).Edx & (1 << 8)) != 0;
 
-        private KernelFileTable(BinaryEmulator Emulator, IGuestKernel Kernel, ulong Address, IntPtr Host, int CellCount)
+        private KernelFileTable(BinaryEmulator Emulator, IGuestKernel Kernel, KernelHandleSlots Slots, ulong Address, IntPtr Host, int CellCount)
         {
             this.Emulator = Emulator;
             this.Kernel = Kernel;
-            SlotsAddress = Address;
-            Slots = (ulong*)Host;
-            Cells = (KernelCellData*)((byte*)Host + SlotsBytes);
+            this.Slots = Slots;
+            CellsAddress = Address;
+            Cells = (KernelCellData*)Host;
             CellObjects = new KernelFileCell[CellCount];
             FreeCells = new Stack<int>(CellCount);
             for (int i = CellCount - 1; i >= 0; i--)
@@ -243,14 +231,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        internal static KernelFileTable TryCreate(BinaryEmulator Instance)
+        internal static KernelFileTable? TryCreate(BinaryEmulator Instance, KernelHandleSlots? Slots)
         {
-            int CellCount = Math.Clamp(MemoryBudget.KernelFileCells, 1, MaxCells);
-            if (Instance.GuestKernel is not IGuestKernel Kernel
-                || !Kernel.TryAllocateMemory((ulong)(SlotsBytes + CellCount * CellSize), out ulong Address, out IntPtr Host))
+            int CellCount = Math.Clamp(MemoryBudget.KernelFileCells, 1, KernelHandleSlots.MaxCells);
+            if (Slots == null || Instance.GuestKernel is not IGuestKernel Kernel
+                || !Kernel.TryAllocateMemory((ulong)(CellCount * CellSize), out ulong Address, out IntPtr Host))
                 return null;
 
-            KernelFileTable Table = new KernelFileTable(Instance, Kernel, Address, Host, CellCount);
+            KernelFileTable Table = new KernelFileTable(Instance, Kernel, Slots, Address, Host, CellCount);
             WindowsFileStream.HostFileChanging += Table.OnHostFileChanging;
             return Table;
         }
@@ -261,34 +249,11 @@ namespace Brovan.Core.Emulation.OS.Windows
                && !File.Unlinked;
 
         // Takes the handle in R10, leaves its cell in RBX marked used, and changes RAX and RCX.
-        internal void EmitLookup(GuestKernelCallBuilder Builder, ulong Rights)
+        internal void EmitLookup(GuestKernelCallBuilder Builder, KernelHandleRights Rights)
         {
-            Assembler a = Builder.Asm;
-            a.test(r10, r10);
-            a.jz(Builder.Abort);
-
-            // The two tag bits make the masked handle four times its slot index.
-            a.mov(eax, r10d);
-            a.and(eax, (SlotCount - 1) << 2);
-            Builder.LoadAddress(rbx, SlotsAddress);
-            a.mov(rax, __qword_ptr[rbx + rax * (SlotSize / 4)]);
-            a.mov(ecx, eax);
-            a.cmp(rcx, r10);
-            a.jne(Builder.Abort);
-
-            if (Rights != 0)
-            {
-                a.mov(rcx, rax);
-                a.shr(rcx, RightsShift);
-                a.and(ecx, (int)Rights);
-                a.cmp(ecx, (int)Rights);
-                a.jne(Builder.Abort);
-            }
-
-            a.shr(rax, CellShift);
-            a.movzx(eax, ax);
-            a.lea(rbx, __[rbx + rax + SlotsBytes]);
-            a.mov(__byte_ptr[rbx + KernelCellData.UsedField], 1);
+            Slots.EmitLoad(Builder, KernelHandleRights.File | Rights);
+            KernelHandleSlots.EmitCell(Builder, CellsAddress, CellSize);
+            Builder.Asm.mov(__byte_ptr[rbx + KernelCellData.UsedField], 1);
         }
 
         // Takes the cell in RBX and leaves its offset in RAX. A lost commit goes back to the returned label.
@@ -306,30 +271,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static void EmitCommitOffset(GuestKernelCallBuilder Builder, AssemblerRegister64 NewOffset, Label Retry)
             => Builder.Commit(__qword_ptr[rbx + KernelCellData.OffsetField], NewOffset, Retry);
 
-        private static ulong PackSlot(ulong Handle, int CellIndex, ulong Rights)
-            => Handle | (ulong)(uint)(CellIndex * CellSize) << CellShift | Rights << RightsShift;
-
-        private static int SlotCellOffset(ulong Slot) => (int)((Slot >> CellShift) & CellOffsetMask);
-
-        private static ulong SlotRights(ulong Slot) => Slot >> RightsShift;
-
-        private ulong* SlotOf(ulong Handle) => Slots + ((Handle >> 2) & (SlotCount - 1));
-
-        // Another handle in the slot is replaced and goes back to the host path.
-        internal void SetSlot(ulong Handle, KernelFileCell Cell, ulong Rights)
+        internal void SetSlot(ulong Handle, KernelFileCell Cell, KernelHandleRights Rights)
         {
-            if (Disposed || Handle > uint.MaxValue || !Cell.IsLive)
-                return;
-
-            ulong* Slot = SlotOf(Handle);
-            ulong Old = *Slot;
-            if (Old != 0 && (uint)Old == (uint)Handle && SlotCellOffset(Old) == Cell.Index * CellSize)
-                Rights |= SlotRights(Old);
-
-            ulong Packed = PackSlot(Handle, Cell.Index, Rights);
-            if (Old != Packed)
-                Volatile.Write(ref *Slot, Packed);
-            Volatile.Write(ref Cell.Data->Used, 1);
+            if (!Disposed && Cell.IsLive && Emulator.WinHelper.HandleManager.TryPublish(Handle, Cell.File, Cell.Index, KernelHandleRights.File | Rights))
+                Volatile.Write(ref Cell.Data->Used, 1);
         }
 
         internal bool TryCreateCell(WinFile File, out KernelFileCell Cell)
@@ -478,18 +423,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
-        // NT ignores the two low tag bits of a handle, so any variant of it releases the slot.
-        internal void ReleaseHandle(ulong Handle)
-        {
-            if (Disposed || Handle > uint.MaxValue)
-                return;
-
-            ulong* Slot = SlotOf(Handle);
-            ulong Value = *Slot;
-            if (Value != 0 && ((uint)Value & ~3u) == ((uint)Handle & ~3u))
-                Volatile.Write(ref *Slot, 0);
-        }
-
         // A view keeps the host file mapped, which on a Windows host stops any other process from truncating it.
         internal void ReleaseFile(WinFile File)
         {
@@ -609,14 +542,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             using (Cell.File.ObjectLock.EnterScope())
             {
                 long Offset = Cell.Claim();
-                int CellOffset = Cell.Index * CellSize;
-                for (int i = 0; i < SlotCount; i++)
-                {
-                    ulong Value = Slots[i];
-                    if (Value != 0 && SlotCellOffset(Value) == CellOffset)
-                        Volatile.Write(ref Slots[i], 0);
-                }
-
+                Emulator.WinHelper.HandleManager.Unpublish(Cell.File);
                 Cell.File.KernelCell = null;
                 Cell.File.KernelNotes = default;
                 Cell.File.Position = Offset;

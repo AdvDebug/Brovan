@@ -135,6 +135,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly BinaryEmulator Emulator;
         private readonly RankedLock TableLock;
         internal readonly SignalledWaitables Signalled = new();
+        private KernelHandleSlots? KernelSlots;
         private readonly WinEvent SignalledWaitObject = new WinEvent { Signaled = true };
         private readonly WinEvent UnsignalledPortObject = new WinEvent();
 
@@ -353,6 +354,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 Entry.Object = New;
                 HandleTable[Handle] = Entry;
+                KernelSlots?.Clear(Handle);
                 if (Refile)
                 {
                     Handles.RemoveAt(Index);
@@ -362,6 +364,43 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (Handles.Count == 0)
                 ObjectIdToHandles.Remove(Old.ObjectId);
+        }
+
+        internal KernelHandleSlots? CreateKernelSlots()
+        {
+            using RankedLock.Scope TableScope = TableLock.EnterScope();
+            return KernelSlots ??= KernelHandleSlots.TryCreate(Emulator);
+        }
+
+        // Before the backend frees the memory of the slots.
+        internal void DropKernelSlots()
+        {
+            using RankedLock.Scope TableScope = TableLock.EnterScope();
+            KernelSlots = null;
+        }
+
+        // False when the handle names another object by now.
+        internal bool TryPublish(ulong Handle, IHandleObject Object, int Cell, KernelHandleRights Rights)
+        {
+            using RankedLock.Scope TableScope = TableLock.EnterScope();
+            if (KernelSlots == null || !TryGetEntry(Handle, out ulong Key, out HandleEntry Entry) || !ReferenceEquals(Entry.Object, Object))
+                return false;
+
+            KernelSlots.Set(Key, Cell, Rights);
+            return true;
+        }
+
+        internal void Unpublish(IHandleObject Object)
+        {
+            using RankedLock.Scope TableScope = TableLock.EnterScope();
+            if (KernelSlots == null || !ObjectIdToHandles.TryGetValue(Object.ObjectId, out List<ulong>? Handles))
+                return;
+
+            foreach (ulong Handle in Handles)
+            {
+                if (HandleTable.TryGetValue(Handle, out HandleEntry Entry) && ReferenceEquals(Entry.Object, Object))
+                    KernelSlots.Clear(Handle);
+            }
         }
 
         public AccessMask GetPermissionsByHandle(ulong Handle)
@@ -429,6 +468,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private bool RemoveLocked(ulong Key, in HandleEntry Entry)
         {
             HandleTable.Remove(Key);
+            KernelSlots?.Clear(Key);
             if (Entry.Held)
                 HeldCount--;
             return HandleIndex.Remove(ObjectIdToHandles, HandleTable, Entry.Object, Entry.Object.ObjectId, Key);

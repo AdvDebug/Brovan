@@ -66,7 +66,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             a.jnz(Builder.Abort);
             Builder.CheckUserRange(rdx, Builder.IoStatusBlockSize, rax);
             Builder.CheckUserRange(r8, r9, r11, rax);
-            Table.EmitLookup(Builder, 0);
+            Table.EmitLookup(Builder, KernelHandleRights.None);
         }
 
         private void EmitQuery(GuestKernelCallBuilder Builder)
@@ -158,7 +158,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 && ++File.KernelNotes.StandardQueries < StandardQueriesBeforeLease)
                 return;
             if (Table.TryPublishMetadata(File, out KernelFileCell? Cell))
-                Table.SetSlot(Handle, Cell, 0);
+                Table.SetSlot(Handle, Cell, KernelHandleRights.None);
             else
                 File.KernelNotes.StandardQueries = StandardQueriesBeforeLease - StandardQueriesAfterFailure;
         }
@@ -198,7 +198,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (File.KernelCell is KernelFileCell Cell)
             {
-                Table.SetSlot(Handle, Cell, 0);
+                Table.SetSlot(Handle, Cell, KernelHandleRights.None);
                 return;
             }
 
@@ -206,7 +206,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 || ++File.KernelNotes.PositionCalls < PositionCallsBeforeCell || !Table.TryCreateCell(File, out Cell))
                 return;
 
-            Table.SetSlot(Handle, Cell, 0);
+            Table.SetSlot(Handle, Cell, KernelHandleRights.None);
         }
     }
 }

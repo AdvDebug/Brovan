@@ -15420,8 +15420,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                     if (Closing?.Handler?.Target is IWinDeviceFile DeviceFile && HandleManager.CountHandlesByObjectId(Closing.ObjectId) <= 1)
                         DeviceFile.Closed(Emulator, Closing);
 
-                    KernelFiles?.ReleaseHandle(Handle);
-
                     if (Closing == null)
                         ClosingSyncObject = Entry.Object;
 

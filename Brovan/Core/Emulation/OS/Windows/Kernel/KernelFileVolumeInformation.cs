@@ -75,7 +75,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             a.jnz(Builder.Abort);
             Builder.CheckUserRange(rdx, Builder.IoStatusBlockSize, rax);
             Builder.CheckUserRange(r8, r9, r11, rax);
-            Table.EmitLookup(Builder, 0);
+            Table.EmitLookup(Builder, KernelHandleRights.None);
 
             Builder.BeginUserAccess();
             Builder.ProbeForWrite(rdx, Builder.IoStatusBlockSize);
@@ -118,7 +118,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     return;
             }
 
-            Table.SetSlot(Handle, Cell, 0);
+            Table.SetSlot(Handle, Cell, KernelHandleRights.None);
         }
     }
 }

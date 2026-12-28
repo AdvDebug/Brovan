@@ -68,7 +68,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             a.cmp(r9d, MaxReadBytes);
             a.ja(Abort);
 
-            Table.EmitLookup(Builder, KernelFileTable.ReadRight);
+            Table.EmitLookup(Builder, KernelHandleRights.FileRead);
             Builder.CheckUserRange(r11, r9, r8, rax);
             Builder.CheckUserRange(rdx, Builder.IoStatusBlockSize, rax);
 
@@ -136,7 +136,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 && (!IsReadEligible(File) || !TryCreateViewCell(File, File.Position + (long)Length * ReadsBeforeView)))
                 return;
 
-            Table.SetSlot(Handle, File.KernelCell, KernelFileTable.ReadRight);
+            Table.SetSlot(Handle, File.KernelCell, KernelHandleRights.FileRead);
         }
 
         internal static bool IsReadEligible(WinFile File)
