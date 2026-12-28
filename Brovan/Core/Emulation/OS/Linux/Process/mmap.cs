@@ -2,12 +2,25 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using Brovan.Core.Emulation.Guests;
 
 namespace Brovan.Core.Emulation.OS.Linux.Process
 {
+    internal enum MmapArguments
+    {
+        Registers,
+        // struct mmap_arg_struct32 of the first ia32 call.
+        Structure,
+        PageOffset,
+    }
+
     internal class Mmap : ILinuxSyscall
     {
+        private readonly MmapArguments _arguments;
+
+        public Mmap(MmapArguments Arguments) => _arguments = Arguments;
+
         private const ulong PAGE_SIZE = 0x1000;
         private const int FILE_COPY_CHUNK_SIZE = 0x100000;
 
@@ -41,7 +54,20 @@ namespace Brovan.Core.Emulation.OS.Linux.Process
             uint prot = (uint)Context.Arg2;
             MEMFLAGS flags = (MEMFLAGS)(uint)Context.Arg3;
             ulong fd = Context.Arg4;
-            ulong offset = Context.Arg5;
+            ulong offset = _arguments == MmapArguments.PageOffset ? Context.Arg5 * PAGE_SIZE : Context.Arg5;
+            if (_arguments == MmapArguments.Structure)
+            {
+                Span<byte> Structure = stackalloc byte[6 * sizeof(uint)];
+                if (!Instance.ReadMemory(Context.Arg0, Structure))
+                {
+                    Helper.SetReturnValue(Instance, -(long)LinuxErrno.EFAULT);
+                    return;
+                }
+
+                ReadOnlySpan<uint> Fields = MemoryMarshal.Cast<byte, uint>(Structure);
+                (addr, length, prot, flags, fd, offset) = (Fields[0], Fields[1], Fields[2], (MEMFLAGS)Fields[3], Fields[4], Fields[5]);
+            }
+
             uint MapType = (uint)flags & (uint)MEMFLAGS.MAP_TYPE;
             bool IsAnonymous = ((uint)flags & (uint)MEMFLAGS.MAP_ANONYMOUS) != 0;
             bool IsNoReplace = ((uint)flags & (uint)MEMFLAGS.MAP_FIXED_NOREPLACE) != 0;

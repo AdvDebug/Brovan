@@ -1428,7 +1428,9 @@ namespace Brovan.Core.Emulation.Guests
             // Process syscalls
             RegisterSyscall("exit", 60, 1, new Exit());
             RegisterSyscall("exit_group", 231, 252, new Exit_group());
-            RegisterSyscall("mmap", 9, 90, new Mmap());
+            RegisterSyscall("mmap", 9, -1, new Mmap(MmapArguments.Registers));
+            RegisterSyscall("mmap", -1, 90, new Mmap(MmapArguments.Structure));
+            RegisterSyscall("mmap2", -1, 192, new Mmap(MmapArguments.PageOffset));
             RegisterSyscall("mprotect", 10, 125, new Mprotect());
             RegisterSyscall("munmap", 11, 91, new Munmap());
             RegisterSyscall("mremap", 25, 163, new Mremap());
