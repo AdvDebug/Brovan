@@ -56,6 +56,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Semaphore.Shared is SharedEventKey Shared)
                 return SharedObjectClient.ReleaseSemaphore(Instance, Shared, ReleaseCount, PreviousCountPtr);
 
+            using (Semaphore.EnterStateScope())
+                Instance.WinHelper.KernelObjects?.Offer(SemaphoreHandle, Semaphore);
             Status = Release(Semaphore, ReleaseCount, out int PreviousCount);
 
             // The semaphore moved to the home after the call resolved it. The call starts again and goes there.
@@ -85,7 +87,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void WakeWaiters(BinaryEmulator Instance, WinSemaphore Semaphore, int PreviousCount)
         {
-            if (PreviousCount == 0 && Semaphore.CurrentCount > 0 && Instance.WakeWaitersForObject(Semaphore))
+            if (PreviousCount == 0 && !Semaphore.IsLent && Semaphore.CurrentCount > 0 && Instance.WakeWaitersForObject(Semaphore))
                 Instance.LimitSliceAfterWake();
         }
     }

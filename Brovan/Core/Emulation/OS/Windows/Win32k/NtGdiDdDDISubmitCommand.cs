@@ -91,12 +91,11 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
                 return NTSTATUS.STATUS_NOT_SUPPORTED;
             }
 
-            Start?.MarkKept();
-
-            if (Process.Gpu.TryEnqueue(Instance, Context, new DxgkSubmitPacket { Start = Start, Finish = Finish }))
+            DxgkSubmitPacket Packet = new DxgkSubmitPacket(Start, Finish);
+            if (Process.Gpu.TryEnqueue(Instance, Context, Packet))
                 return NTSTATUS.STATUS_SUCCESS;
 
-            Start?.ReleaseKept();
+            Packet.Discard(Instance);
             return NTSTATUS.STATUS_NO_MEMORY;
         }
 

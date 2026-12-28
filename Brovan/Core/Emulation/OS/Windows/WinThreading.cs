@@ -239,6 +239,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         // NT: a wait holds the objects its handles named at entry.
         internal WaitEntry[] WaitObjects = Array.Empty<WaitEntry>();
         internal int WaitObjectCount;
+        private bool HoldsWaitObjects;
+
+        internal uint WaitCallNumber { get; set; }
         internal ReadOnlySpan<WaitEntry> ParkedObjects => IoRequest is SharedWait { Watched: not null } Wait
             ? Wait.Objects : WaitObjects.AsSpan(0, WaitObjectCount);
         public long WaitCheckedEpoch = -1;
@@ -322,6 +325,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             if (!Kind.HoldsObjects())
                 ClearWaitObjects();
+            else if (!HoldsWaitObjects)
+                HoldWaitObjects();
             ObjectsNeedKernelLock = Kind == WindowsWaitKind.Objects && HasObjectCheckedUnderKernelLock();
             WaitKind = Kind;
         }
@@ -366,7 +371,10 @@ namespace Brovan.Core.Emulation.OS.Windows
 
                 case WindowsWaitKind.IoRequest:
                     if (IoRequest is SharedWait Shared)
+                    {
                         Shared.UndoLocal();
+                        Shared.EndHolds();
+                    }
                     IoRequest = null;
                     break;
 
@@ -392,6 +400,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             WaitReturnRIP = 0;
             WaitAlertable = false;
             ApcAlertable = false;
+            WaitCallNumber = 0;
         }
 
         // Called by the scan. Each change goes to a kind that needs no more than the scheduler lock.
@@ -406,8 +415,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             WaitKind = To;
         }
 
+        private void HoldWaitObjects()
+        {
+            HoldsWaitObjects = true;
+            for (int Index = 0; Index < WaitObjectCount; Index++)
+                WaitObjects[Index].Waitable?.HoldAtHost();
+        }
+
         internal void ClearWaitObjects()
         {
+            if (HoldsWaitObjects)
+            {
+                HoldsWaitObjects = false;
+                for (int Index = 0; Index < WaitObjectCount; Index++)
+                    WaitObjects[Index].Waitable?.EndHoldAtHost();
+            }
+
             Array.Clear(WaitObjects, 0, WaitObjectCount);
             WaitObjectCount = 0;
         }

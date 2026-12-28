@@ -84,12 +84,14 @@ namespace Brovan.Core.Emulation.OS.Windows.RPC.Ports
         public void SetPeriodEvent(WinEvent Event)
         {
             Event?.MarkKept();
+            Event?.HoldAtHost();
             WinEvent Previous;
             lock (PeriodLock)
             {
                 Previous = PeriodEvent;
                 PeriodEvent = Event;
             }
+            Previous?.EndHoldAtHost();
             Previous?.ReleaseKept();
         }
 

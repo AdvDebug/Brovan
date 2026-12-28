@@ -380,13 +380,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // False when the handle names another object by now.
-        internal bool TryPublish(ulong Handle, IHandleObject Object, int Cell, KernelHandleRights Rights)
+        internal bool TryPublish(ulong Handle, IHandleObject Object, int Cell, KernelHandleRights Rights, out bool Added)
         {
             using RankedLock.Scope TableScope = TableLock.EnterScope();
+            Added = false;
             if (KernelSlots == null || !TryGetEntry(Handle, out ulong Key, out HandleEntry Entry) || !ReferenceEquals(Entry.Object, Object))
                 return false;
 
-            KernelSlots.Set(Key, Cell, Rights);
+            Added = KernelSlots.Set(Key, Cell, Rights);
             return true;
         }
 

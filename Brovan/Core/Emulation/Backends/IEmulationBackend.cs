@@ -789,6 +789,8 @@ namespace Brovan.Core.Emulation
 
         internal List<GuestSwitchPart> Switches { get; } = new();
 
+        internal List<Label> ServedStops { get; } = new();
+
         private readonly int _call;
         private Label _switchStart;
 
@@ -805,12 +807,19 @@ namespace Brovan.Core.Emulation
         // The test for a stop comes after the switch, because a processor that goes on between the test and its jump would not stop.
         internal void EndSwitch()
         {
-            Label resume = Asm.CreateLabel(), end = MarkSwitchEnd();
-            GuestThreadSwitch.EmitStop(Asm, ref resume);
-            Switches.Add(new GuestSwitchPart(_switchStart, end, resume));
+            EndSwitchWithoutReturn();
+            ReturnFromSwitch();
         }
 
-        internal void EndSwitchWithoutReturn() => Switches.Add(new GuestSwitchPart(_switchStart, MarkSwitchEnd(), null));
+        internal void EndSwitchWithoutReturn() => Switches.Add(new GuestSwitchPart(_switchStart, MarkSwitchEnd()));
+
+        // Where a call that has several switches goes from each of them once it is served. The commit comes before it.
+        internal void ReturnFromSwitch()
+        {
+            Label resume = Asm.CreateLabel();
+            GuestThreadSwitch.EmitStop(Asm, ref resume);
+            ServedStops.Add(resume);
+        }
 
         // For a call that does not end at its own return.
         internal void CountServed() => GuestSyscallStub.Increment(Asm, _spillAddress, GuestSyscallStub.ServedSlot(_call));
@@ -890,7 +899,7 @@ namespace Brovan.Core.Emulation
         }
     }
 
-    internal readonly record struct GuestSwitchPart(Label Start, Label End, Label? Served);
+    internal readonly record struct GuestSwitchPart(Label Start, Label End);
 
     internal sealed class GuestSyscallStub
     {
@@ -938,7 +947,7 @@ namespace Brovan.Core.Emulation
         private ulong _commonAbortOffset;
         private CallLayout[] _calls = Array.Empty<CallLayout>();
         private (ulong Start, ulong End)[] _switches = Array.Empty<(ulong, ulong)>();
-        private ulong[] _servedWakes = Array.Empty<ulong>();
+        private ulong[] _servedStops = Array.Empty<ulong>();
         private ulong _startingOffset;
         private ulong _startingEndOffset;
         private ulong _pickEndOffset;
@@ -960,7 +969,7 @@ namespace Brovan.Core.Emulation
         public bool IsStarting(ulong offset) => (offset >= _startingOffset && offset < _startingEndOffset) || (offset >= PickResumeOffset && offset < _pickEndOffset);
 
         // Behind the hlt that ends a stopped wake.
-        public bool IsServedWake(ulong offset) => Array.IndexOf(_servedWakes, offset) >= 0;
+        public bool IsServedStop(ulong offset) => Array.IndexOf(_servedStops, offset) >= 0;
 
         private const int CountersPerCall = 3;
 
@@ -1001,6 +1010,7 @@ namespace Brovan.Core.Emulation
             Label callsEnd = a.CreateLabel();
             Label pick = a.CreateLabel();
             List<GuestSwitchPart> switches = new();
+            List<Label> servedStops = new();
             GuestPickLabels pickLabels = default;
 
             if (alwaysSpill || calls.Count != 0)
@@ -1119,6 +1129,7 @@ namespace Brovan.Core.Emulation
                     commits[i] = builder.CommitLabel ?? throw new InvalidOperationException($"Kernel call {calls[i].Name} never commits.");
                     commitChecksZero[i] = builder.CommitChecksZero;
                     switches.AddRange(builder.Switches);
+                    servedStops.AddRange(builder.ServedStops);
                     if (builder.UserAccessOpen)
                         throw new InvalidOperationException($"Kernel call {calls[i].Name} leaves user access open.");
 
@@ -1157,7 +1168,7 @@ namespace Brovan.Core.Emulation
             stub._fastReturnOffset = result.GetLabelRIP(fastReturn) - codeAddress;
             stub._commonAbortOffset = result.GetLabelRIP(commonAbort) - codeAddress;
             if (threads != null)
-                stub.NoteSwitches(result, codeAddress, switches, pick, pickLabels);
+                stub.NoteSwitches(result, codeAddress, switches, servedStops, pick, pickLabels);
             stub._calls = new CallLayout[calls.Count];
             for (int i = 0; i < calls.Count; i++)
             {
@@ -1174,7 +1185,7 @@ namespace Brovan.Core.Emulation
             return stub;
         }
 
-        private void NoteSwitches(AssemblerResult result, ulong codeAddress, List<GuestSwitchPart> switches, Label pick, GuestPickLabels labels)
+        private void NoteSwitches(AssemblerResult result, ulong codeAddress, List<GuestSwitchPart> switches, List<Label> servedStops, Label pick, GuestPickLabels labels)
         {
             ulong Offset(Label label) => result.GetLabelRIP(label) - codeAddress;
 
@@ -1183,16 +1194,11 @@ namespace Brovan.Core.Emulation
             _pickEndOffset = Offset(labels.End);
             PickResumeOffset = Offset(labels.Resume);
             List<(ulong, ulong)> parts = new() { (Offset(pick), _pickEndOffset) };
-            List<ulong> served = new();
             foreach (GuestSwitchPart part in switches)
-            {
                 parts.Add((Offset(part.Start), Offset(part.End)));
-                if (part.Served is Label resume)
-                    served.Add(Offset(resume));
-            }
 
             _switches = parts.ToArray();
-            _servedWakes = served.ToArray();
+            _servedStops = servedStops.ConvertAll(Offset).ToArray();
         }
 
         // The call index comes back only while the stub has not counted the outcome itself.

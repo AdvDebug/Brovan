@@ -45,6 +45,20 @@ namespace Brovan.Core.Emulation
                 EnqueueMlfqThread(Thread, MlfqReadyQueues, MlfqQueuedThreads, MlfqLevels, MlfqSchedulerTick);
         }
 
+        // Under SchedulerLock, also from a host thread that runs no guest thread.
+        internal void EnqueueWoken(EmulatedThread Thread)
+        {
+            if (OnOwnWorker && CurrentThread != null)
+            {
+                YieldSliceAfterWake(Thread);
+                return;
+            }
+
+            if (MlfqLevels > 0)
+                EnqueueMlfqThread(Thread, MlfqReadyQueues, MlfqQueuedThreads, MlfqLevels, MlfqSchedulerTick, WokeThread: true);
+            WakeSignal.Bump();
+        }
+
         // A park in the guest counts as the end of a slice with a wait.
         internal void NoteGuestWaits(EmulatedThread Thread, int Waits)
         {
@@ -153,6 +167,7 @@ namespace Brovan.Core.Emulation
 
         void IGuestThreadHost.SwitchFailed(string Reason)
         {
+            GuestThreads!.Failed = true;
             Utils.LogError($"[Scheduler] {Reason}");
             MarkGuestEnded();
         }

@@ -81,6 +81,9 @@ namespace Brovan.Core.Settings
         // One page each.
         public static int GuestThreadPlaces { get; private set; }
 
+        // 64 bytes each.
+        public static int KernelWaitCells { get; private set; }
+
         public static int KernelReadFiles { get; private set; }
 
         public static long KernelReadViewBytes { get; private set; }
@@ -375,6 +378,7 @@ namespace Brovan.Core.Settings
             TerminalScrollbackLines = (int)Pick(Off: 2000, Minimal: 1500, Medium: 1000, High: 500, Aggressive: 200);
             HostStreamInputBytes = (int)Kilobytes(Pick(Off: 64, Minimal: 64, Medium: 32, High: 16, Aggressive: 8));
             GuestThreadPlaces = (int)Pick(Off: 1024, Minimal: 1024, Medium: 512, High: 256, Aggressive: 128);
+            KernelWaitCells = (int)Pick(Off: 4096, Minimal: 4096, Medium: 2048, High: 1024, Aggressive: 512);
             KernelReadFiles = (int)Pick(Off: 64, Minimal: 48, Medium: 32, High: 16, Aggressive: 8);
             KernelReadViewBytes = (long)Megabytes(Pick(Off: 256, Minimal: 192, Medium: 128, High: 64, Aggressive: 32));
             KernelFileCells = (int)Pick(Off: 512, Minimal: 384, Medium: 256, High: 128, Aggressive: 64);

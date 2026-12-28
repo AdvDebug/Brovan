@@ -32,15 +32,35 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
     // NT sets Start when the work begins, and a WARP thread in the guest sets Finish when it ends (WARPGPUCMDSYNC).
     internal sealed class DxgkSubmitPacket : DxgkPacket
     {
-        internal WinEvent Start;
-        internal WinEvent Finish;
+        private WinEvent? Start;
+        private WinEvent? Finish;
+
+        internal DxgkSubmitPacket(WinEvent? Start, WinEvent? Finish)
+        {
+            this.Start = Start;
+            this.Finish = Finish;
+            Start?.MarkKept();
+            Finish?.HoldAtHost();
+        }
 
         internal override void Retire(BinaryEmulator Instance) => Discard(Instance);
 
         internal override void Discard(BinaryEmulator Instance)
         {
+            DropStart();
+            DropFinish();
+        }
+
+        private void DropStart()
+        {
             Start?.ReleaseKept();
             Start = null;
+        }
+
+        private void DropFinish()
+        {
+            Finish?.EndHoldAtHost();
+            Finish = null;
         }
 
         internal override bool TryRun(BinaryEmulator Instance)
@@ -48,14 +68,18 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Start != null)
             {
                 Start.SetState(true);
-                Discard(Instance);
+                DropStart();
             }
 
             if (Finish == null)
                 return true;
 
             using RankedLock.Scope StateScope = Finish.EnterStateScope();
-            return Finish.TryAcquireFor(Instance, null, out _);
+            if (!Finish.TryAcquireFor(Instance, null, out _))
+                return false;
+
+            DropFinish();
+            return true;
         }
     }
 

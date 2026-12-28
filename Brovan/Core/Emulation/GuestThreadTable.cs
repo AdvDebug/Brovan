@@ -182,12 +182,17 @@ namespace Brovan.Core.Emulation
         }
 
         // Debug registers stay on a processor, and only the host delivers an APC or holds a suspended thread.
+        private bool IsForHost(EmulatedThread thread) => thread.SuspendCount > 0 || _emulator.Guest.NeedsLiveRegisters(thread)
+            || (thread.Context != null && DebugRegisters.AreVisible(thread.Context.DR7));
+
         public void NoteHostOnly(EmulatedThread thread)
         {
-            if (thread.GuestWord != null && (thread.SuspendCount > 0 || _emulator.Guest.NeedsLiveRegisters(thread)
-                || (thread.Context != null && DebugRegisters.AreVisible(thread.Context.DR7))))
+            if (thread.GuestWord != null && IsForHost(thread))
                 Interlocked.Or(ref *thread.GuestWord, GuestThreadWord.HostOnly);
         }
+
+        public bool CanPark(EmulatedThread thread)
+            => thread.GuestWord != null && (Volatile.Read(ref *thread.GuestWord) & GuestThreadWord.HostOnly) == 0 && !IsForHost(thread);
 
         public void Detach(EmulatedThread thread) => _switch.Detach(thread.Place);
 
@@ -251,7 +256,6 @@ namespace Brovan.Core.Emulation
                         if (!_switch.TryGiveToHost(thread.Place, GuestThreadWord.Parked))
                             continue;
                         Give(thread);
-                        _switch.RestoreCall(thread.Place, thread.Context);
                         if (thread.State != EmulatedThreadState.Suspended)
                             thread.State = EmulatedThreadState.Waiting;
                         _emulator.Guest.OnParkedThreadTaken(_emulator, thread, (GuestWaitClient)GuestThreadWord.ClientOf(seen), _switch.Argument(thread.Place));
@@ -274,6 +278,31 @@ namespace Brovan.Core.Emulation
                         return;
                 }
             }
+        }
+
+        public void RestoreCall(EmulatedThread thread) => _switch.RestoreCall(thread.Place, thread.Context);
+
+        // Context has the registers of the return already.
+        public void EndTakenPark(EmulatedThread thread)
+        {
+            if (thread.State != EmulatedThreadState.Suspended)
+                thread.State = EmulatedThreadState.Ready;
+            _emulator.EnqueueReady(thread);
+        }
+
+        // Set when a processor left the guest inside a switch. It can have the lock of a client, and nobody gives that back.
+        public bool Failed { get; set; }
+
+        // endWait leaves in Context what the thread goes on with.
+        public void Park(EmulatedThread thread, GuestWaitClient client, ulong argument, uint callNumber, Action<EmulatedThread> endWait)
+        {
+            _emulator.SchedulerLock.AssertHeld(nameof(Park));
+            _emulator.TakeProcessorFrom(thread);
+            _switch.KeepCall(thread.Place, thread.Context, callNumber);
+            endWait(thread);
+            thread.NoteParkedInGuest();
+            _switch.Save(thread.Place, thread.Context);
+            _switch.ParkForHost(thread.Place, client, argument);
         }
 
         // The slice ended while the thread stood at the pick, so its area is still the whole thread.

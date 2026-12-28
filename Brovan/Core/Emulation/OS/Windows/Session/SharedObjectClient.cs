@@ -137,6 +137,26 @@ namespace Brovan.Core.Emulation.OS.Windows
             QueuePacket = Packet;
         }
 
+        private bool HoldsWatched;
+
+        // Until the end of the wait, so after TakeLocal or UndoLocal.
+        internal void HoldObjects()
+        {
+            HoldsWatched = true;
+            foreach (int Local in Watched ?? Array.Empty<int>())
+                Objects[Local].Waitable?.HoldAtHost();
+        }
+
+        internal void EndHolds()
+        {
+            if (!HoldsWatched)
+                return;
+
+            HoldsWatched = false;
+            foreach (int Local in Watched ?? Array.Empty<int>())
+                Objects[Local].Waitable?.EndHoldAtHost();
+        }
+
         private WaitableHandleObject? LocalObject => LocalIndex < Objects.Length ? Objects[LocalIndex].Waitable : null;
 
         internal NTSTATUS TakeLocal(BinaryEmulator? Instance)
@@ -810,6 +830,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return NTSTATUS.STATUS_USER_APC;
             }
 
+            Parked.HoldObjects();
             RemoteCalls.Post(Instance, new SharedObjectCall(SessionOperation.ObjectWait, State.CreationSequence, Sequence, Input, 0, (Instance, _, Status, Result, _) =>
             {
                 if (Status != NTSTATUS.STATUS_PENDING)

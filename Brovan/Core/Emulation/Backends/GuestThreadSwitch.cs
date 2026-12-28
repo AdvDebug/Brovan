@@ -42,6 +42,7 @@ namespace Brovan.Core.Emulation
     {
         None,
         Alerts,
+        Objects,
     }
 
     internal enum GuestRunEnd
@@ -105,7 +106,7 @@ namespace Brovan.Core.Emulation
         private const int SegmentBaseAt = 0xA8;
         private const int ArgumentAt = 0xB0;
         private const int LinkAt = 0xB8;
-        private const int CallArgumentsAt = 0xC0;
+        private const int CallAt = 0xC0;
         private const int VectorsAt = 0x100;
         private const int WordAt = 0x800;
         private const int StartedAt = 0x840;
@@ -251,14 +252,36 @@ namespace Brovan.Core.Emulation
         // A WOW64 call has its arguments on the stack.
         public void RestoreCall(int place, CpuContext context)
         {
+            ulong* call = (ulong*)(Area(place) + CallAt);
+            context.RAX = call[0];
             if (_entry != GuestSyscallEntry.Syscall)
                 return;
 
-            ulong* arguments = (ulong*)(Area(place) + CallArgumentsAt);
-            context.RCX = context.R10 = arguments[0];
-            context.RDX = arguments[1];
-            context.R8 = arguments[2];
-            context.R9 = arguments[3];
+            context.RCX = context.R10 = call[1];
+            context.RDX = call[2];
+            context.R8 = call[3];
+            context.R9 = call[4];
+        }
+
+        public void KeepCall(int place, CpuContext context, uint number)
+        {
+            ulong* call = (ulong*)(Area(place) + CallAt);
+            call[0] = number;
+            call[1] = context.R10;
+            call[2] = context.RDX;
+            call[3] = context.R8;
+            call[4] = context.R9;
+        }
+
+        // Save comes first, because ring 0 can start the thread from here on.
+        public void ParkForHost(int place, GuestWaitClient client, ulong argument)
+        {
+            *(ulong*)(Area(place) + ArgumentAt) = argument;
+            ref long word = ref Word(place);
+            long seen = Volatile.Read(ref word), was;
+            while ((was = Interlocked.CompareExchange(ref word, NextPark(seen) | (seen & (GuestThreadWord.LevelMask | GuestThreadWord.Alert))
+                | GuestThreadWord.Parked | (long)client << GuestThreadWord.ClientShift, seen)) != seen)
+                seen = was;
         }
 
         public long TakeRunCycles(int place) => Interlocked.Exchange(ref *(long*)(Area(place) + RunCyclesAt), 0);
@@ -463,7 +486,7 @@ namespace Brovan.Core.Emulation
 
             bool atPick = halted && offset == layout.PickResumeOffset;
             processor.ArrivedAtPick = atPick;
-            bool served = halted && layout.IsServedWake(offset);
+            bool served = halted && layout.IsServedStop(offset);
             if (atPick && *(ulong*)(record + ThreadAt) != 0 && !stopDue)
             {
                 processor.AtPick = true;
@@ -692,7 +715,7 @@ namespace Brovan.Core.Emulation
             a.inc(ecx);
             a.shl(rcx, GuestThreadWord.ParkShift);
             a.mov(edx, eax);
-            a.and(edx, (int)GuestThreadWord.LevelMask);
+            a.and(edx, (int)(GuestThreadWord.LevelMask | GuestThreadWord.Alert));
             a.or(rcx, rdx);
             a.or(rcx, r14);
             a.@lock.cmpxchg(Q(rbx, WordAt), rcx);
@@ -723,6 +746,8 @@ namespace Brovan.Core.Emulation
                 a.mov(Q(rbx, slot * 8), rcx);
             }
 
+            a.mov(rcx, Q(rsi, RaxSlot * 8));
+            a.mov(Q(rbx, CallAt), rcx);
             if (_entry == GuestSyscallEntry.InterruptGate)
             {
                 for (int slot = 1; slot < R8Slot; slot++)
@@ -744,7 +769,7 @@ namespace Brovan.Core.Emulation
                 for (int i = 0; i < arguments.Length; i++)
                 {
                     a.mov(rcx, Q(rsi, arguments[i] * 8));
-                    a.mov(Q(rbx, CallArgumentsAt + i * 8), rcx);
+                    a.mov(Q(rbx, CallAt + (i + 1) * 8), rcx);
                 }
 
                 // NT: a system call returns with RCX = RIP, R11 = RFLAGS, R8 = RSP and RDX, R9 and R10 zero.

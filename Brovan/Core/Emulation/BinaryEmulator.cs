@@ -317,6 +317,9 @@ namespace Brovan.Core.Emulation
                     + $"wakes={Switch.Wakes} wakesLeft={Switch.WakesLeft}");
             }
 
+            if (Guest.DescribeGuestKernel() is string Described)
+                Utils.LogError($"[GuestKernel] {Described}");
+
             Utils.FlushLog();
         }
 
@@ -3324,10 +3327,32 @@ namespace Brovan.Core.Emulation
             }
 
             using ThreadClaim VictimClaim = Claim;
-            _emulator.SelectThread(Victim.ThreadId);
-            SaveFloatingPointState(Victim.Context);
-            _emulator.UnbindThread(Victim.ThreadId);
+            UnbindSaved(Victim);
             return true;
+        }
+
+        private void UnbindSaved(EmulatedThread Thread)
+        {
+            _emulator.SelectThread(Thread.ThreadId);
+            SaveFloatingPointState(Thread.Context);
+            _emulator.UnbindThread(Thread.ThreadId);
+        }
+
+        // Under SchedulerLock, for a thread that no worker runs. Its whole state is in Context then.
+        internal void TakeProcessorFrom(EmulatedThread Thread)
+        {
+            if (!_emulator.IsThreadResident(Thread.ThreadId))
+                return;
+
+            EmulatedThread Current = CurrentThread;
+            using (MappingLock.EnterScope())
+            {
+                UnbindSaved(Thread);
+                _threadProcessorsExhausted = false;
+            }
+
+            if (Current != null)
+                _emulator.SelectThread(Current.ThreadId);
         }
 
         internal void ReleaseThreadProcessor(EmulatedThread Thread)
@@ -3563,7 +3588,7 @@ namespace Brovan.Core.Emulation
                    Thread.State == EmulatedThreadState.Exception;
         }
 
-        private void CompleteThreadWait(EmulatedThread Thread)
+        internal void CompleteThreadWait(EmulatedThread Thread)
         {
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
             if (Debug && Thread != null)

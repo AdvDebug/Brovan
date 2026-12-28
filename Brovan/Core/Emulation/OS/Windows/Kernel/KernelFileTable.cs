@@ -273,7 +273,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal void SetSlot(ulong Handle, KernelFileCell Cell, KernelHandleRights Rights)
         {
-            if (!Disposed && Cell.IsLive && Emulator.WinHelper.HandleManager.TryPublish(Handle, Cell.File, Cell.Index, KernelHandleRights.File | Rights))
+            if (!Disposed && Cell.IsLive && Emulator.WinHelper.HandleManager.TryPublish(Handle, Cell.File, Cell.Index, KernelHandleRights.File | Rights, out _))
                 Volatile.Write(ref Cell.Data->Used, 1);
         }
 

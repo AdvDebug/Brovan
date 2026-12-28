@@ -51,7 +51,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 Shared = Ev.Shared;
                 if (Shared == null)
+                {
+                    Instance.WinHelper.KernelObjects?.Offer(EventHandle, Ev);
                     Prev = Ev.Exchange(Signaled) ? 1 : 0;
+                }
             }
 
             if (Shared != null)
@@ -67,7 +70,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (PreviousStatePtr != 0)
                 Instance._emulator.WriteMemory(PreviousStatePtr, (uint)Prev);
 
-            if (Signaled && Instance.WakeWaitersForObject(Ev))
+            if (Signaled && !Ev.IsLent && Instance.WakeWaitersForObject(Ev))
                 Instance.LimitSliceAfterWake();
 
             return NTSTATUS.STATUS_SUCCESS;

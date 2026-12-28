@@ -65,7 +65,17 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (SharedObjectClient.TryCollectFirst(Instance, Thread, State))
                 return NTSTATUS.STATUS_PENDING;
 
-            return Instance.WaitForObjects(Thread, State, WaitAll: true, Alertable, Timeout);
+            if (Instance.WinHelper.KernelObjects?.OfferWait(Thread, Handle, State.WaitObjects[0].Waitable, Timeout == null) == true)
+            {
+                State.ClearWaitObjects();
+                return Instance.WinHelper.TryRetrySyscallAfterSlice(0) ? NTSTATUS.STATUS_PENDING : NTSTATUS.STATUS_UNSUCCESSFUL;
+            }
+
+            uint Number = Timeout == null ? Instance.WinHelper.ReadSyscallNumber() : 0;
+            NTSTATUS Waited = Instance.WaitForObjects(Thread, State, WaitAll: true, Alertable, Timeout);
+            if (Waited == NTSTATUS.STATUS_PENDING && State.WaitKind == WindowsWaitKind.Objects)
+                State.WaitCallNumber = Number;
+            return Waited;
         }
     }
 }

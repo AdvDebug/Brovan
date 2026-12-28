@@ -11,13 +11,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         // An alert for a thread with a higher ID goes to the host.
         private const int ThreadIds = 0x10000;
 
+        private readonly GuestThreadTable Table;
         private readonly GuestThreadSwitch Threads;
         private readonly ulong PlacesAddress;
         private readonly ushort* Places;
 
-        private KernelAlerts(GuestThreadSwitch Threads, ulong PlacesAddress, IntPtr Places)
+        private KernelAlerts(GuestThreadTable Table, ulong PlacesAddress, IntPtr Places)
         {
-            this.Threads = Threads;
+            this.Table = Table;
+            Threads = Table.Switch;
             this.PlacesAddress = PlacesAddress;
             this.Places = (ushort*)Places;
         }
@@ -32,7 +34,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 || !Kernel.TryAllocateMemory(ThreadIds * sizeof(ushort), out ulong Address, out IntPtr Host))
                 return null;
 
-            KernelAlerts Alerts = new KernelAlerts(Table.Switch, Address, Host);
+            KernelAlerts Alerts = new KernelAlerts(Table, Address, Host);
             if (!Instance.RegisterGuestKernelSyscall(Kernel, Wait, nameof(NtWaitForAlertByThreadId), Alerts.EmitWait, static _ => { })
                 || !Instance.RegisterGuestKernelSyscall(Kernel, Alert, nameof(NtAlertThreadByThreadId), Alerts.EmitAlert, static _ => { })
                 || !Instance.RegisterGuestKernelSyscall(Kernel, AlertEx, nameof(NtAlertThreadByThreadIdEx), Alerts.EmitAlert, static _ => { }))
@@ -96,6 +98,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Under SchedulerLock. The wait that NtWaitForAlertByThreadId starts through ParkUntil.
         internal void TakeParked(EmulatedThread Thread, ulong Address)
         {
+            Table.RestoreCall(Thread);
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
             CpuContext Context = Thread.Context;
             State.AlertByThreadIdAddress = Address;

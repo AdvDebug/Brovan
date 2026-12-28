@@ -285,6 +285,8 @@ namespace Brovan.Core.Emulation.Guests
             if (WinHelper == null)
                 return;
 
+            WinHelper.KernelObjects?.Cells.Close();
+            WinHelper.KernelObjects = null;
             WinHelper.HandleManager.DropKernelSlots();
             EndBorrowedFrames(Instance);
             OS.Windows.Win32k.Win32kDxgk.EndDisplayProbe();
@@ -533,10 +535,14 @@ namespace Brovan.Core.Emulation.Guests
             WinEmulatedThread.GetState(Thread).KeepAlertIn(null);
         }
 
+        public string DescribeGuestKernel() => WinHelper?.KernelObjects is KernelObjects Objects ? $"objects {Objects.Cells.Describe()}" : null;
+
         public void OnParkedThreadTaken(BinaryEmulator Instance, EmulatedThread Thread, GuestWaitClient Client, ulong Argument)
         {
             if (Client == GuestWaitClient.Alerts)
                 WinHelper.KernelAlerts.TakeParked(Thread, Argument);
+            else if (Client == GuestWaitClient.Objects)
+                WinHelper.KernelObjects!.TakeParked(Thread, Argument);
         }
 
         private static bool HasWorkBeforeRun(WindowsThreadState State) => State.LoaderThunkPending || State.DispatchException
@@ -2894,12 +2900,14 @@ namespace Brovan.Core.Emulation.Guests
                 EnsureDirectBlobStandardHandles();
 
             WinSyscallTable = HelperFunctions.BuildWinSyscallTable(Instance._binary.Architecture);
-            WinHelper.KernelFiles = KernelFileTable.TryCreate(Instance, WinHelper.HandleManager.CreateKernelSlots());
+            KernelHandleSlots? Slots = WinHelper.HandleManager.CreateKernelSlots();
+            WinHelper.KernelFiles = KernelFileTable.TryCreate(Instance, Slots);
             WinHelper.KernelFileReads = KernelFileReads.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileInformation = KernelFileInformation.TryCreate(Instance, this, WinHelper.KernelFiles);
             WinHelper.KernelFileVolumeInformation = KernelFileVolumeInformation.TryCreate(Instance, this, WinHelper.KernelFiles);
             Instance.CreateGuestThreads();
             WinHelper.KernelAlerts = KernelAlerts.TryCreate(Instance, this);
+            WinHelper.KernelObjects = KernelObjects.TryCreate(Instance, this, Slots);
             JoinGuestSession(Instance, MainModule);
 
             if (IsPeImage)

@@ -273,6 +273,8 @@ namespace Brovan.Core.Emulation
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
             for (int i = 0; i < State.WaitObjectCount; i++)
             {
+                // The set is taken as a whole, so ring 0 must not take one of them after this look.
+                State.WaitObjects[i].Waitable?.BringToHost();
                 if (!IsWaitEntrySignaled(State.WaitObjects[i], Thread))
                     return false;
             }
@@ -339,7 +341,7 @@ namespace Brovan.Core.Emulation
         internal bool TryTakeWaitObjects(EmulatedThread Thread, WindowsThreadState State, bool WaitAll, out int Index, out NTSTATUS Status)
         {
             using RankedLock.Scope SchedulerScope = SchedulerLock.EnterScope();
-            if (!WaitAll)
+            if (!WaitAll || State.WaitObjectCount == 1)
                 return TryTakeAnyWaitObject(Thread, State, out Index, out Status);
 
             Index = 0;
@@ -514,6 +516,28 @@ namespace Brovan.Core.Emulation
 
             return false;
         }
+
+        internal void ListWaiters(WaitableHandleObject Object, List<EmulatedThread> Waiters)
+        {
+            SchedulerLock.AssertHeld(nameof(ListWaiters));
+            foreach (EmulatedThread Thread in WakeScanList)
+            {
+                if (!IsWaitFiled(Thread) && IsWaitingOn(Thread, Object))
+                    Waiters.Add(Thread);
+            }
+
+            for (int i = 0; i < Object.FiledWaiterCount; i++)
+            {
+                if (IsWaitingOn(Object.FiledWaiters[i].Thread, Object))
+                    Waiters.Add(Object.FiledWaiters[i].Thread);
+            }
+
+            SortByArrivalDistinct(Waiters);
+        }
+
+        internal bool IsPlainObjectWait(EmulatedThread Thread) =>
+            WinEmulatedThread.TryGetState(Thread) is { WaitCallNumber: not 0, WaitKind: WindowsWaitKind.Objects, WaitObjectCount: 1, WaitCompleted: false }
+            && Thread.HostWorker == -1 && !Thread.WaitClaimed && Thread.WaitDeadline == -1;
 
         private static bool IsWaitingOn(EmulatedThread Thread, WaitableHandleObject Object) =>
             Thread.State == EmulatedThreadState.Waiting && Thread.WaitActive && WinEmulatedThread.TryGetState(Thread) is WindowsThreadState State

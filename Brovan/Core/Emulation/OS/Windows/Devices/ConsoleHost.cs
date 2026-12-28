@@ -150,6 +150,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal void Close(BinaryEmulator Instance)
         {
+            Event?.EndHoldAtHost();
+            Event = null;
             Disconnect();
             AlpcMessaging.CloseHostPort(Instance, Port);
         }
@@ -161,6 +163,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (!Given.TryMarkUsedLocally())
                 return NTSTATUS.STATUS_NOT_SUPPORTED;
 
+            Given.HoldAtHost();
             Event = Given;
             Record.NoteEvent(Instance.WinHelper.PID);
             return NTSTATUS.STATUS_SUCCESS;

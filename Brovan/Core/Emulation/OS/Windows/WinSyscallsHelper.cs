@@ -3886,6 +3886,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal Mmcss Mmcss => MmcssState ??= new Mmcss(this);
         internal KernelFileTable KernelFiles;
         internal KernelAlerts KernelAlerts;
+        internal KernelObjects? KernelObjects;
         internal KernelFileReads KernelFileReads;
         internal KernelFileInformation KernelFileInformation;
         internal KernelFileVolumeInformation? KernelFileVolumeInformation;
@@ -15396,6 +15397,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             switch (HandleManager.TryRemoveHandle(Handle, Expected, out LastHandle))
             {
                 case HandleManager.Removal.Removed:
+                    if (LastHandle)
+                        (Expected as WaitableHandleObject)?.LeaveRing0();
                     return true;
                 case HandleManager.Removal.Protected:
                     Status = NTSTATUS.STATUS_HANDLE_NOT_CLOSABLE;
@@ -15443,6 +15446,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             HandleManager.TryRemoveHandle(Handle, out _, out bool LastHandle);
+            if (LastHandle)
+                (Entry.Object as WaitableHandleObject)?.LeaveRing0();
             if (Entry.Object == null || ClassifyClose(Entry.Object) == CloseTail.None)
                 return;
 

@@ -1867,6 +1867,46 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal List<WinWaitCompletionPacket> TargetedBy;
 
+        // Guest ring 0, all under the scheduler lock (KernelWaitCells).
+        internal KernelWaitCell? KernelCell;
+        internal int CallsInHost;
+        internal long HostKeepsUntil;
+
+        internal int HostHolds { get; private set; }
+
+        internal bool IsLent => KernelCell is { Lent: true };
+
+        internal void HoldAtHost()
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            HostHolds++;
+            BringToHost();
+        }
+
+        internal void EndHoldAtHost()
+        {
+            using RankedLock.Scope StateScope = EnterStateScope();
+            HostHolds--;
+        }
+
+        internal void BringToHost()
+        {
+            if (IsLent)
+                KernelCell!.Owner.TakeBack(this);
+        }
+
+        internal void LeaveRing0() => KernelCell?.Owner.Forget(this);
+
+        internal virtual bool TryGetLendableState(out KernelWaitState State)
+        {
+            State = default;
+            return false;
+        }
+
+        internal virtual void TakeStateBack(KernelWaitState State)
+        {
+        }
+
         public abstract string ObjectId { get; }
 
         public abstract HandleType ObjectType { get; }
@@ -2975,13 +3015,18 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public bool Signaled
         {
-            get => SignaledState;
+            get => KernelCell is { Lent: true } Cell ? Cell.Owner.CountOf(Cell) != 0 : SignaledState;
             init => Exchange(value);
         }
 
         internal bool Exchange(bool Value)
         {
             using RankedLock.Scope StateScope = EnterStateScope();
+            return KernelCell is { Lent: true } Cell ? Cell.Owner.Exchange(Cell, Value ? 1 : 0) != 0 : ExchangeHere(Value);
+        }
+
+        private bool ExchangeHere(bool Value)
+        {
             bool Previous = SignaledState;
             SignaledState = Value;
             if (Value)
@@ -3003,6 +3048,14 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Key != null)
                 SharedObjectClient.QueueEventChange(this, Key, Value);
         }
+
+        internal override bool TryGetLendableState(out KernelWaitState State)
+        {
+            State = new KernelWaitState(SignaledState ? 1 : 0, 1, KeepsCount: EventType != 1);
+            return _everUsedLocally && _shared == null;
+        }
+
+        internal override void TakeStateBack(KernelWaitState State) => ExchangeHere(State.Count != 0);
 
         // Set once a wait, a wait packet or work that sets the event later depends on it in this process, under the state
         // lock, and never cleared. A set or a reset alone does not count. A shared event never gets it.
@@ -3065,7 +3118,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             return true;
         }
 
-        // Safe from a host thread that holds no guest lock.
+        // Safe from a host thread that holds no guest lock, while something holds the event at the host.
         internal void SetFromHostThread()
         {
             if (_shared is SharedEventKey Key)
@@ -3079,11 +3132,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // The home decides every wait on a shared event, so it is never signalled here.
-        internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Thread) => SignaledState && _shared == null;
+        internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Thread) => Signaled && _shared == null;
 
         internal override bool TryAcquireFor(BinaryEmulator Instance, EmulatedThread Thread, out NTSTATUS Status)
         {
             Status = NTSTATUS.STATUS_SUCCESS;
+            if (KernelCell is { Lent: true } Cell)
+                return Cell.Owner.TryTake(Cell);
+
             if (!SignaledState || _shared != null)
                 return false;
 
@@ -3107,8 +3163,21 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public int CurrentCount
         {
-            get => Count;
+            get => KernelCell is { Lent: true } Cell ? Cell.Owner.CountOf(Cell) : Count;
             init => SetCount(value);
+        }
+
+        internal override bool TryGetLendableState(out KernelWaitState State)
+        {
+            State = new KernelWaitState(Count, Maximum, KeepsCount: false);
+            return _shared == null && ReservedCount == 0;
+        }
+
+        internal override void TakeStateBack(KernelWaitState State)
+        {
+            // The field kept the count of the lending, and only a higher one signals.
+            Count = 0;
+            SetCount(State.Count);
         }
 
         private void SetCount(int Value)
@@ -3123,6 +3192,9 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool TryRelease(int ReleaseCount, out int PreviousCount)
         {
             using RankedLock.Scope StateScope = EnterStateScope();
+            if (KernelCell is { Lent: true } Cell)
+                return Cell.Owner.TryAdd(Cell, ReleaseCount, AllOrNothing: true, out PreviousCount);
+
             PreviousCount = Count;
             if (Count + ReservedCount > MaximumCount - ReleaseCount)
                 return false;
@@ -3134,12 +3206,16 @@ namespace Brovan.Core.Emulation.OS.Windows
         public void ReleaseUpToMaximum(int ReleaseCount)
         {
             using RankedLock.Scope StateScope = EnterStateScope();
-            SetCount((int)Math.Min((long)Count + ReleaseCount, MaximumCount - ReservedCount));
+            if (KernelCell is { Lent: true } Cell)
+                Cell.Owner.TryAdd(Cell, ReleaseCount, AllOrNothing: false, out _);
+            else
+                SetCount((int)Math.Min((long)Count + ReleaseCount, MaximumCount - ReservedCount));
         }
 
         internal void Overwrite(int NewCount, int NewMaximum)
         {
             using RankedLock.Scope StateScope = EnterStateScope();
+            BringToHost();
             Maximum = NewMaximum;
             SetCount(Math.Clamp(NewCount, 0, NewMaximum));
         }
@@ -3177,6 +3253,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal bool TryShare(BinaryEmulator Instance, SharedEventKey Key, out int Moved)
         {
             using RankedLock.Scope StateScope = EnterStateScope();
+            BringToHost();
             Moved = Count;
             if (_shared != null || _staysLocal || ReservedCount != 0 || TargetedBy is { Count: > 0 } || Instance.IsNamedByWait(this))
                 return false;
@@ -3187,11 +3264,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // The home decides every wait on a shared semaphore, so it is never signalled here.
-        internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Thread) => Count > 0 && Shared == null;
+        internal override bool IsSignaledFor(BinaryEmulator Instance, EmulatedThread Thread) => CurrentCount > 0 && Shared == null;
 
         internal override bool TryAcquireFor(BinaryEmulator Instance, EmulatedThread Thread, out NTSTATUS Status)
         {
             Status = NTSTATUS.STATUS_SUCCESS;
+            if (KernelCell is { Lent: true } Cell)
+                return Cell.Owner.TryTake(Cell);
+
             if (Count <= 0 || Shared != null)
                 return false;
 
@@ -4121,7 +4201,10 @@ namespace Brovan.Core.Emulation.OS.Windows
             Port.WaitPackets.Add(this);
             Port.PacketsCheckedEpoch = -1;
             if (TargetWait.Waitable != null)
+            {
                 (TargetWait.Waitable.TargetedBy ??= new List<WinWaitCompletionPacket>()).Add(this);
+                TargetWait.Waitable.HoldAtHost();
+            }
             else
                 Port.UnwaitableTargetPackets++;
         }
@@ -4135,7 +4218,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                     Completion.SharedPackets--;
                 Completion.WaitPackets.Remove(this);
                 if (Target.Waitable != null)
+                {
                     Target.Waitable.TargetedBy.Remove(this);
+                    Target.Waitable.EndHoldAtHost();
+                }
                 else
                     Completion.UnwaitableTargetPackets--;
             }
