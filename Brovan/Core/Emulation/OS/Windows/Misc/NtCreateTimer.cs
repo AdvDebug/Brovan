@@ -17,9 +17,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS HandleCreateTimer(BinaryEmulator Instance, ulong TimerHandlePtr, ulong DesiredAccess, ulong ObjectAttributesPtr, ulong TimerType)
         {
-            if (TimerHandlePtr == 0)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-
             if (!Instance.IsRegionMapped(TimerHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 

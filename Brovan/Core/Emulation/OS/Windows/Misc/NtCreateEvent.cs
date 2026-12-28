@@ -16,9 +16,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint EventType = (uint)Instance.WinHelper.GetArg(3);
             bool InitialState = (byte)Instance.WinHelper.GetArg(4) != 0;
 
-            if (EventHandlePtr == 0)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-
             if (!Instance.IsRegionMapped(EventHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 

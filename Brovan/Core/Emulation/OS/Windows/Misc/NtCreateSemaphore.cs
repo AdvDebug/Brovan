@@ -21,9 +21,6 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static NTSTATUS HandleCreateSemaphore(BinaryEmulator Instance, ulong SemaphoreHandlePtr, ulong DesiredAccess, ulong ObjectAttributesPtr, int InitialCount, int MaximumCount)
         {
-            if (SemaphoreHandlePtr == 0)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-
             if (!Instance.IsRegionMapped(SemaphoreHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 

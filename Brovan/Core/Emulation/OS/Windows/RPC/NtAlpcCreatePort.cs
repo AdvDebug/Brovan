@@ -9,9 +9,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong PortHandlePtr = Instance.WinHelper.GetArg(0);
             ulong ObjectAttributesPtr = Instance.WinHelper.GetArg(1);
 
-            if (PortHandlePtr == 0)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-
             if (!Instance.IsRegionMapped(PortHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 

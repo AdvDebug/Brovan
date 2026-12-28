@@ -59,9 +59,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint AllocationAttributes = (uint)Instance.WinHelper.GetArg(5);
             ulong FileHandle = Instance.WinHelper.GetArg(6);
 
-            if (SectionHandlePtr == 0)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-
             if (!Instance.IsRegionMapped(SectionHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 

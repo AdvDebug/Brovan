@@ -10,9 +10,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             AccessMask DesiredAccess = (AccessMask)(uint)Instance.WinHelper.GetArg(1);
             ulong ObjectAttributesPtr = Instance.WinHelper.GetArg(2);
 
-            if (WaitCompletionPacketHandlePtr == 0)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-
             if (!Instance.IsRegionMapped(WaitCompletionPacketHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 

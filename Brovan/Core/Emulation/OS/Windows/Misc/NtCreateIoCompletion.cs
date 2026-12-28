@@ -12,9 +12,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong ObjectAttributesPtr = Instance.WinHelper.GetArg(2);
             uint Count = (uint)Instance.WinHelper.GetArg(3);
 
-            if (IoCompletionHandlePtr == 0)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-
             if (!Instance.IsRegionMapped(IoCompletionHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 

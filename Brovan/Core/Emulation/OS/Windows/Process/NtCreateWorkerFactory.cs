@@ -17,9 +17,6 @@ namespace Brovan.Core.Emulation.OS.Windows
             ulong StackReserve = Instance.WinHelper.GetArg(8);
             ulong StackCommit = Instance.WinHelper.GetArg(9);
 
-            if (WorkerFactoryHandlePtr == 0)
-                return NTSTATUS.STATUS_INVALID_PARAMETER;
-
             if (!Instance.IsRegionMapped(WorkerFactoryHandlePtr, (uint)Instance.WinHelper.PointerSize))
                 return NTSTATUS.STATUS_ACCESS_VIOLATION;
 
