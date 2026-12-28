@@ -90,6 +90,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal GuestFault Fault { get; set; }
         public bool ApcAlertable { get; set; }
         public List<WinPendingUserApc> PendingUserApcs { get; set; } = new();
+        internal int AwaitedConnectReplies;
         public ulong ApcFunc { get; set; }
         public bool DispatchException { get; set; }
 
@@ -253,7 +254,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal int FiledCount;
         internal long FiledGeneration;
         internal int[] FiledSlots;
-        internal int FiledDeadlineIndex = -1;
         internal bool WaitFiled;
 
         internal ThreadEndObject EndObject;

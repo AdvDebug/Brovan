@@ -522,6 +522,9 @@ namespace Brovan.Core.Emulation.Guests
 
         public bool NeedsLiveRegisters(EmulatedThread Thread) => HasWorkBeforeRun(WinEmulatedThread.GetState(Thread));
 
+        // The answer to a connect reaches its port when the thread that connected starts to wait.
+        public bool WaitsInHost(EmulatedThread Thread) => WinEmulatedThread.GetState(Thread).AwaitedConnectReplies != 0;
+
         // Ring 0 finds the thread only while its word holds the alert.
         public unsafe void OnPlaceOpened(BinaryEmulator Instance, EmulatedThread Thread)
         {
@@ -539,12 +542,14 @@ namespace Brovan.Core.Emulation.Guests
 
         public string DescribeGuestKernel() => WinHelper?.KernelObjects is KernelObjects Objects ? $"objects {Objects.Describe()}" : null;
 
-        public void OnParkedThreadTaken(BinaryEmulator Instance, EmulatedThread Thread, GuestWaitClient Client, ulong Argument)
+        public void OnParkedThreadTaken(BinaryEmulator Instance, EmulatedThread Thread, GuestWaitClient Client, ulong Argument, long Deadline, bool Expired)
         {
             if (Client == GuestWaitClient.Alerts)
-                WinHelper.KernelAlerts.TakeParked(Thread, Argument);
+                WinHelper.KernelAlerts.TakeParked(Thread, Argument, Deadline, Expired);
             else if (Client == GuestWaitClient.Objects)
-                WinHelper.KernelObjects!.TakeParked(Thread, Argument);
+                WinHelper.KernelObjects!.TakeParked(Thread, Argument, Deadline, Expired);
+            else if (Client == GuestWaitClient.Delay)
+                KernelDelays.TakeParked(Instance.GuestThreads!, Thread, Argument, Deadline, Expired);
         }
 
         private static bool HasWorkBeforeRun(WindowsThreadState State) => State.LoaderThunkPending || State.DispatchException
@@ -2917,6 +2922,7 @@ namespace Brovan.Core.Emulation.Guests
             Instance.CreateGuestThreads();
             WinHelper.KernelAlerts = KernelAlerts.TryCreate(Instance, this);
             WinHelper.KernelObjects = KernelObjects.TryCreate(Instance, this, Slots);
+            KernelDelays.Register(Instance, this);
             JoinGuestSession(Instance, MainModule);
 
             if (IsPeImage)

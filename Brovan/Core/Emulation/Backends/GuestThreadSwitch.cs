@@ -33,6 +33,8 @@ namespace Brovan.Core.Emulation
         // The park number moves with every park and every new use of the place, so a wake ends only the park it was meant for.
         public const int ParkShift = 32;
 
+        public static bool SamePark(long a, long b) => (a ^ b) >> ParkShift == 0;
+
         public static long OwnerOf(long word) => word & OwnerMask;
 
         public static int ProcessorOf(long word) => (int)((word & ProcessorMask) >> ProcessorShift);
@@ -45,6 +47,7 @@ namespace Brovan.Core.Emulation
         None,
         Alerts,
         Objects,
+        Delay,
     }
 
     internal enum GuestRunEnd
@@ -121,6 +124,7 @@ namespace Brovan.Core.Emulation
         private const int ParksSoonAt = 0x861;
         private const int WaitsAt = 0x864;
         private const int AffinityAt = 0x868;
+        private const int IntervalAt = 0x870;
 
         // Processor record, in the spill page behind the counters of the calls.
         private const int RecordAt = 0x800;
@@ -141,6 +145,7 @@ namespace Brovan.Core.Emulation
         private const int AWhileWokenAt = 0x54;
         private const int OthersReadyAt = 0x58;
         private const int WorkersWantedAt = 0x5C;
+        private const int TimedParksAt = 0x60;
 
         // Shared page.
         private const int OnAt = 0x00;
@@ -148,7 +153,10 @@ namespace Brovan.Core.Emulation
         private const int OneAwakeAt = 0x08;
         private const int HostLevelAt = 0x0C;
         private const int ComingWorkersAt = 0x10;
+        private const int ClockReadyAt = 0x14;
+        private const int DeadlinesPendingAt = 0x40;
         private const int RingsAt = 0x100;
+        private const int DeadlineBitsAt = RingsAt + (Levels << RingStrideShift);
         private const int RingStrideShift = 7;
         private const int HeadAt = 0x00;
         private const int TailAt = 0x40;
@@ -226,7 +234,7 @@ namespace Brovan.Core.Emulation
         public static GuestThreadSwitch? TryCreate(GuestKernelHost kernel, IGuestSwitchBackend backend, IGuestThreadHost host, GuestSyscallEntry entry,
             ushort codeSelector, ushort dataSelector, ushort segmentSelector, int places, ulong cyclesPerSecond)
         {
-            if (cyclesPerSecond == 0 || !Popcnt.IsSupported
+            if (cyclesPerSecond == 0 || !Popcnt.IsSupported || places >= (AreaSize - DeadlineBitsAt) * 8
                 || !kernel.TryAllocateMemory((ulong)(places + 1) << AreaShift, out ulong areas, out IntPtr areasHost)
                 || !kernel.TryAllocateMemory(AreaSize, out ulong shared, out IntPtr sharedHost)
                 || !kernel.TryAllocateMemory((ulong)Levels << RingBytesShift, out ulong rings, out IntPtr ringsHost))
@@ -254,6 +262,7 @@ namespace Brovan.Core.Emulation
                 SegmentDescriptor.WriteBase(new Span<byte>(area + SegmentBaseAt, sizeof(ulong)), segmentBase);
             *(long*)(area + RunCyclesAt) = 0;
             *(long*)(area + LastWakeAt) = 0;
+            *(long*)(area + IntervalAt) = 0;
             area[ParksSoonAt] = 0;
             *(int*)(area + WaitsAt) = 0;
             long word = Volatile.Read(ref Word(place));
@@ -294,6 +303,7 @@ namespace Brovan.Core.Emulation
         public void ParkForHost(int place, GuestWaitClient client, ulong argument)
         {
             *(ulong*)(Area(place) + ArgumentAt) = argument;
+            *(long*)(Area(place) + IntervalAt) = 0;
             ref long word = ref Word(place);
             long seen = Volatile.Read(ref word), was;
             while ((was = Interlocked.CompareExchange(ref word, NextPark(seen) | (seen & (GuestThreadWord.LevelMask | GuestThreadWord.Alert))
@@ -415,17 +425,21 @@ namespace Brovan.Core.Emulation
                 TryGiveToHost(place, GuestThreadWord.Running);
         }
 
+        public bool TryTakeWord(int place, long seen)
+        {
+            long next = seen & ~(GuestThreadWord.OwnerMask | GuestThreadWord.ProcessorMask | GuestThreadWord.ClientMask | GuestThreadWord.HostOnly);
+            return Interlocked.CompareExchange(ref Word(place), next, seen) == seen;
+        }
+
         public bool TryGiveToHost(int place, long from)
         {
             ref long word = ref Word(place);
             long seen = Volatile.Read(ref word);
             while ((seen & GuestThreadWord.OwnerMask) == from)
             {
-                long next = seen & ~(GuestThreadWord.OwnerMask | GuestThreadWord.ProcessorMask | GuestThreadWord.ClientMask | GuestThreadWord.HostOnly);
-                long was = Interlocked.CompareExchange(ref word, next, seen);
-                if (was == seen)
+                if (TryTakeWord(place, seen))
                     return true;
-                seen = was;
+                seen = Volatile.Read(ref word);
             }
 
             return false;
@@ -648,6 +662,7 @@ namespace Brovan.Core.Emulation
                 {
                     byte* record = (byte*)spill + RecordAt;
                     sum.Parks += *(ulong*)(record + ParksAt);
+                    sum.TimedParks += *(ulong*)(record + TimedParksAt);
                     sum.Switches += *(ulong*)(record + SwitchesAt);
                     sum.Nobody += *(ulong*)(record + NobodyAt);
                     sum.ForHost += *(ulong*)(record + ForHostAt);
@@ -663,6 +678,24 @@ namespace Brovan.Core.Emulation
 
         private static AssemblerMemoryOperand D(AssemblerRegister64 at, int offset = 0) => __dword_ptr[at + offset];
 
+        public void SetClockReady(bool ready) => Volatile.Write(ref *(int*)(_sharedHost + ClockReadyAt), ready ? 1 : 0);
+
+        public bool DeadlinesEnabled => Volatile.Read(ref *(int*)(_sharedHost + ClockReadyAt)) != 0;
+
+        public long Interval(int place) => Volatile.Read(ref *(long*)(Area(place) + IntervalAt));
+
+        public bool TakePendingDeadlines()
+        {
+            ref int pending = ref *(int*)(_sharedHost + DeadlinesPendingAt);
+            return Volatile.Read(ref pending) != 0 && Interlocked.Exchange(ref pending, 0) != 0;
+        }
+
+        public ulong TakeDeadlineBits(int first)
+        {
+            ref long bits = ref *(long*)(_sharedHost + DeadlineBitsAt + first / 8);
+            return Volatile.Read(ref bits) == 0 ? 0 : (ulong)Interlocked.Exchange(ref bits, 0);
+        }
+
         private static void ReadCycles(Assembler a, AssemblerRegister64 into)
         {
             a.rdtsc();
@@ -671,7 +704,7 @@ namespace Brovan.Core.Emulation
             a.mov(into, rax);
         }
 
-        // R8 to R11 stay as the client set them. Its steps can change RAX, RCX, RDX and RSI.
+        // R11 holds the interval in 100 ns units, or zero for no deadline. Client steps preserve R8 to R11.
         public void EmitPark(GuestKernelCallBuilder b, GuestWaitClient client, long stops, uint status, AssemblerRegister64 argument,
             GuestParkSteps steps = default)
         {
@@ -685,6 +718,13 @@ namespace Brovan.Core.Emulation
             a.jz(b.Abort);
             a.test(D(rbx, WordAt), stopsPark);
             a.jnz(b.Abort);
+            Label clockReady = a.CreateLabel();
+            a.test(r11, r11);
+            a.jz(clockReady);
+            a.cmp(D(rdi, ClockReadyAt), 0);
+            a.je(b.Decline);
+            a.Label(ref clockReady);
+            a.mov(Q(rbx, IntervalAt), r11);
             a.mov(Q(rbx, ArgumentAt), argument);
 
             b.LoadAddress(rsi, b.SpillAddress);
@@ -752,6 +792,16 @@ namespace Brovan.Core.Emulation
             a.jnz(retry);
             b.CommitReadOnly();
             steps.Parked?.Invoke();
+
+            // The place can already be in a later park. The bit only asks the host to read its current word.
+            Label published = a.CreateLabel();
+            a.test(r11, r11);
+            a.jz(published);
+            LoadPlace(b, rax);
+            a.inc(Q(rbp, TimedParksAt));
+            a.@lock.bts(Q(rdi, DeadlineBitsAt), rax);
+            a.mov(D(rdi, DeadlinesPendingAt), 1);
+            a.Label(ref published);
             a.xor(ecx, ecx);
             a.mov(Q(rbp, ThreadAt), rcx);
             a.mov(D(rbp, UntakenWakeAt), ecx);
@@ -1214,6 +1264,6 @@ namespace Brovan.Core.Emulation
 
     internal struct GuestSwitchStats
     {
-        public ulong Parks, Switches, Nobody, ForHost, Wakes, WakesLeft;
+        public ulong Parks, TimedParks, Switches, Nobody, ForHost, Wakes, WakesLeft;
     }
 }

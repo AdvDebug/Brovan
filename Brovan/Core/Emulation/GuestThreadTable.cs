@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
+using System.Numerics;
 
 namespace Brovan.Core.Emulation
 {
@@ -10,6 +11,7 @@ namespace Brovan.Core.Emulation
     internal sealed unsafe class GuestThreadTable
     {
         private const long ClockAgeLimitMs = 1000;
+        private static readonly bool TimedParksOff = Environment.GetEnvironmentVariable("BROVAN_NO_GUEST_DEADLINES") == "1";
 
         private readonly BinaryEmulator _emulator;
         private readonly GuestThreadSwitch _switch;
@@ -75,6 +77,7 @@ namespace Brovan.Core.Emulation
         {
             using RankedLock.Scope schedulerHold = _emulator.SchedulerLock.EnterScope();
             _switch.TurnOff();
+            _switch.SetClockReady(false);
             _switch.ClearProcessors();
             for (int place = 1; place <= _used; place++)
             {
@@ -82,12 +85,21 @@ namespace Brovan.Core.Emulation
                     continue;
 
                 TakeBack(thread);
+                _emulator.ForgetGuestDeadline(thread);
                 _switch.TryGiveToHost(place, GuestThreadWord.Running);
             }
         }
 
         private ClockPair? ReadClock()
-            => _emulator._emulator.TryReadTimestampCounter(out ulong cycles) && cycles != 0 ? new ClockPair((long)cycles, Stopwatch.GetTimestamp()) : null;
+        {
+            long before = Stopwatch.GetTimestamp();
+            if (!_emulator._emulator.TryReadTimestampCounter(out ulong cycles) || cycles == 0)
+                return null;
+
+            long after = Stopwatch.GetTimestamp();
+            return after - before <= GuestTimestampCounter.MaxSample100ns * Stopwatch.Frequency / TimeSpan.TicksPerSecond
+                ? new ClockPair((long)cycles, after) : null;
+        }
 
         private long NowCycles()
         {
@@ -95,11 +107,17 @@ namespace Brovan.Core.Emulation
             return clock.Cycles + (long)((Stopwatch.GetTimestamp() - clock.Ticks) * _cyclesPerTick);
         }
 
-        // On a worker outside the guest, because the counter is read from its own processor.
-        private void KeepClock()
+        // A nonzero TSC can still be stopped before the first run of a virtual processor.
+        public void KeepClock()
         {
-            if (Stopwatch.GetTimestamp() - Volatile.Read(ref _clock).Ticks > ClockAgeLimitMs * Stopwatch.Frequency / 1000 && ReadClock() is ClockPair clock)
+            if ((_switch.DeadlinesEnabled || TimedParksOff)
+                && Stopwatch.GetTimestamp() - Volatile.Read(ref _clock).Ticks <= ClockAgeLimitMs * Stopwatch.Frequency / 1000)
+                return;
+
+            ClockPair? clock = ReadClock();
+            if (clock != null)
                 Volatile.Write(ref _clock, clock);
+            _switch.SetClockReady(clock != null && !TimedParksOff);
         }
 
         private long ToTicks(long cycles) => (long)(Math.Max(0, cycles) / _cyclesPerTick);
@@ -132,6 +150,7 @@ namespace Brovan.Core.Emulation
                 return;
 
             TakeBack(thread);
+            _emulator.ForgetGuestDeadline(thread);
             _switch.TryGiveToHost(place, GuestThreadWord.Running);
             _emulator.Guest.OnPlaceClosing(_emulator, thread);
             thread.GuestWord = null;
@@ -165,7 +184,6 @@ namespace Brovan.Core.Emulation
             if (!_switch.On)
                 return;
 
-            KeepClock();
             if (thread.Place == 0)
                 TryOpenPlace(thread);
 
@@ -183,7 +201,7 @@ namespace Brovan.Core.Emulation
         }
 
         // Debug registers stay on a processor, and only the host delivers an APC or holds a suspended thread.
-        private bool IsForHost(EmulatedThread thread) => thread.SuspendCount > 0 || _emulator.Guest.NeedsLiveRegisters(thread)
+        private bool IsForHost(EmulatedThread thread) => thread.SuspendCount > 0 || _emulator.Guest.NeedsLiveRegisters(thread) || _emulator.Guest.WaitsInHost(thread)
             || (thread.Context != null && DebugRegisters.AreVisible(thread.Context.DR7));
 
         public void NoteHostOnly(EmulatedThread thread)
@@ -195,7 +213,10 @@ namespace Brovan.Core.Emulation
         public bool CanPark(EmulatedThread thread)
             => thread.GuestWord != null && (Volatile.Read(ref *thread.GuestWord) & GuestThreadWord.HostOnly) == 0 && !IsForHost(thread);
 
-        public void Detach(EmulatedThread thread) => _switch.Detach(thread.Place);
+        public void Detach(EmulatedThread thread)
+        {
+            _switch.Detach(thread.Place);
+        }
 
         public void NoteAffinity(EmulatedThread thread)
         {
@@ -238,6 +259,7 @@ namespace Brovan.Core.Emulation
 
         private void Give(EmulatedThread thread)
         {
+            _emulator.ForgetGuestDeadline(thread);
             _switch.LeaveProcessor(thread.ThreadId);
             thread.HostWorker = -1;
             TakeCounts(thread);
@@ -247,7 +269,75 @@ namespace Brovan.Core.Emulation
             _emulator.PulseParkWaiters();
         }
 
-        // The host is about to read or change the thread.
+        private long DeadlineOf(EmulatedThread thread, long word)
+        {
+            long interval = _switch.Interval(thread.Place);
+            if (interval == 0)
+                return -1;
+
+            long filed = _emulator.GuestDeadline(thread, word);
+            if (filed >= 0)
+                return filed;
+
+            ClockPair clock = Volatile.Read(ref _clock);
+            long cycles = _switch.StartedCycles(thread.Place) - clock.Cycles;
+            long started = clock.Ticks + (long)(cycles / _cyclesPerTick);
+            return BinaryEmulator.AddInterval(_emulator.ElapsedAt(started), interval);
+        }
+
+        public void CollectDeadlines()
+        {
+            if (!_switch.TakePendingDeadlines())
+                return;
+
+            _emulator.SchedulerLock.AssertHeld(nameof(CollectDeadlines));
+            for (int first = 0; first <= _used; first += 64)
+            {
+                ulong bits = _switch.TakeDeadlineBits(first);
+                while (bits != 0)
+                {
+                    int place = first + BitOperations.TrailingZeroCount(bits);
+                    bits &= bits - 1;
+                    if (place > _used || _threads[place] is not EmulatedThread thread)
+                        continue;
+
+                    long word = Volatile.Read(ref *thread.GuestWord);
+                    if (GuestThreadWord.OwnerOf(word) != GuestThreadWord.Parked)
+                        continue;
+
+                    long deadline = DeadlineOf(thread, word);
+                    long current = Volatile.Read(ref *thread.GuestWord);
+                    if (deadline >= 0 && GuestThreadWord.OwnerOf(current) == GuestThreadWord.Parked && GuestThreadWord.SamePark(current, word))
+                        _emulator.FileGuestDeadline(thread, deadline, current);
+                }
+            }
+        }
+
+        public void Expire(EmulatedThread thread, long word, long deadline)
+        {
+            while (thread.GuestWord != null)
+            {
+                long current = Volatile.Read(ref *thread.GuestWord);
+                if (GuestThreadWord.OwnerOf(current) != GuestThreadWord.Parked || !GuestThreadWord.SamePark(current, word))
+                    return;
+                if (TakePark(thread, current, deadline, expired: true))
+                    return;
+            }
+        }
+
+        private bool TakePark(EmulatedThread thread, long word, long deadline, bool expired)
+        {
+            if (!_switch.TryTakeWord(thread.Place, word))
+                return false;
+
+            Give(thread);
+            if (thread.State != EmulatedThreadState.Suspended)
+                thread.State = EmulatedThreadState.Waiting;
+            _emulator.Guest.OnParkedThreadTaken(_emulator, thread, (GuestWaitClient)GuestThreadWord.ClientOf(word),
+                _switch.Argument(thread.Place), deadline, expired);
+            return true;
+        }
+
         public void TakeBack(EmulatedThread thread)
         {
             _emulator.SchedulerLock.AssertHeld(nameof(TakeBack));
@@ -260,13 +350,9 @@ namespace Brovan.Core.Emulation
                         return;
 
                     case GuestThreadWord.Parked:
-                        if (!_switch.TryGiveToHost(thread.Place, GuestThreadWord.Parked))
-                            continue;
-                        Give(thread);
-                        if (thread.State != EmulatedThreadState.Suspended)
-                            thread.State = EmulatedThreadState.Waiting;
-                        _emulator.Guest.OnParkedThreadTaken(_emulator, thread, (GuestWaitClient)GuestThreadWord.ClientOf(seen), _switch.Argument(thread.Place));
-                        return;
+                        if (TakePark(thread, seen, DeadlineOf(thread, seen), expired: false))
+                            return;
+                        continue;
 
                     case GuestThreadWord.Ready:
                         if (!_switch.TryGiveToHost(thread.Place, GuestThreadWord.Ready))
@@ -334,7 +420,7 @@ namespace Brovan.Core.Emulation
                     if (Interlocked.CompareExchange(ref *thread.GuestWord, seen | pending, seen) == seen)
                         return false;
                 }
-                else if (_switch.TryGiveToHost(thread.Place, GuestThreadWord.Parked))
+                else if (_switch.TryTakeWord(thread.Place, seen))
                 {
                     Give(thread);
                     return true;

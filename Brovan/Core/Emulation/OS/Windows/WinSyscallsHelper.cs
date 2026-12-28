@@ -3931,20 +3931,33 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal void AddPendingConnectReply(AlpcConnection Connection)
         {
             _pendingConnectReplies.Add(Connection);
-            Volatile.Write(ref _pendingConnectReplyCount, _pendingConnectReplies.Count);
+            NoteConnectReplies(Connection, 1);
         }
 
         internal void RemovePendingConnectReplyAt(int Index)
         {
+            AlpcConnection Connection = _pendingConnectReplies[Index];
             _pendingConnectReplies.RemoveAt(Index);
-            Volatile.Write(ref _pendingConnectReplyCount, _pendingConnectReplies.Count);
+            NoteConnectReplies(Connection, -1);
         }
 
         internal void RemovePendingConnectReply(AlpcConnection Connection)
         {
             if (_pendingConnectReplies.Remove(Connection))
-                Volatile.Write(ref _pendingConnectReplyCount, _pendingConnectReplies.Count);
+                NoteConnectReplies(Connection, -1);
         }
+
+        private void NoteConnectReplies(AlpcConnection Connection, int Change)
+        {
+            Volatile.Write(ref _pendingConnectReplyCount, _pendingConnectReplies.Count);
+            using RankedLock.Scope SchedulerScope = Emulator.SchedulerLock.EnterScope();
+            if (!Emulator.Threads.TryGetValue(Connection.PendingReplyThread, out EmulatedThread Thread))
+                return;
+
+            WinEmulatedThread.GetState(Thread).AwaitedConnectReplies += Change;
+            Emulator.GuestThreads?.NoteHostOnly(Thread);
+        }
+
         internal WinEvent? EtwNotificationEvent;
         internal PebLdrTracker LdrTracker;
         public readonly Dictionary<ulong, WinWindow> WinWindows = new();

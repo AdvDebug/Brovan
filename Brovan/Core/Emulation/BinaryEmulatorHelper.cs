@@ -214,13 +214,15 @@ namespace Brovan.Core.Emulation
         // An APC, an exception or a loader thunk changes the registers before the first instruction of a slice.
         bool NeedsLiveRegisters(EmulatedThread Thread) => true;
 
+        bool WaitsInHost(EmulatedThread Thread) => false;
+
         // Both under SchedulerLock, while the thread has its place and its word.
         void OnPlaceOpened(BinaryEmulator Instance, EmulatedThread Thread) { }
 
         void OnPlaceClosing(BinaryEmulator Instance, EmulatedThread Thread) { }
 
         // Under SchedulerLock. The thread gets the wait that its system call would have started in the host.
-        void OnParkedThreadTaken(BinaryEmulator Instance, EmulatedThread Thread, GuestWaitClient Client, ulong Argument) { }
+        void OnParkedThreadTaken(BinaryEmulator Instance, EmulatedThread Thread, GuestWaitClient Client, ulong Argument, long Deadline, bool Expired) { }
 
         // The run can end with another thread than Thread, or with none. CurrentThread says which.
         bool ExecuteThreadSlice(BinaryEmulator Instance, EmulatedThread Thread, uint QuantumInstructions, out bool State);

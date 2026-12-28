@@ -51,11 +51,9 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Volatile.Write(ref Places[Thread.ThreadId], (ushort)Place);
         }
 
-        // NtWaitForAlertByThreadId(Address, Timeout). Only the host keeps time.
         private void EmitWait(GuestKernelCallBuilder B)
         {
-            B.Asm.test(rdx, rdx);
-            B.Asm.jnz(B.Decline);
+            KernelDelays.EmitInterval(B, rdx, true, B.Decline);
             Threads.EmitPark(B, GuestWaitClient.Alerts, GuestThreadWord.Alert, (uint)NTSTATUS.STATUS_ALERTED, r10);
         }
 
@@ -95,14 +93,21 @@ namespace Brovan.Core.Emulation.OS.Windows
             B.EndSwitch();
         }
 
-        // Under SchedulerLock. The wait that NtWaitForAlertByThreadId starts through ParkUntil.
-        internal void TakeParked(EmulatedThread Thread, ulong Address)
+        // Under SchedulerLock.
+        internal void TakeParked(EmulatedThread Thread, ulong Address, long Deadline, bool Expired)
         {
+            if (Expired)
+            {
+                Thread.Context.RAX = (uint)NTSTATUS.STATUS_TIMEOUT;
+                Table.EndTakenPark(Thread);
+                return;
+            }
+
             Table.RestoreCall(Thread);
             WindowsThreadState State = WinEmulatedThread.GetState(Thread);
             CpuContext Context = Thread.Context;
             State.AlertByThreadIdAddress = Address;
-            WinSysHelper.BeginWait(Thread, State, -1, false, WindowsWaitKind.Alert, false, Context.RIP - WinSysHelper.SyscallLength);
+            WinSysHelper.BeginWait(Thread, State, Deadline, false, WindowsWaitKind.Alert, false, Context.RIP - WinSysHelper.SyscallLength);
             Context.RAX = (uint)NTSTATUS.STATUS_PENDING;
         }
     }

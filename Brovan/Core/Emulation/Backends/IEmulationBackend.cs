@@ -83,6 +83,9 @@ namespace Brovan.Core.Emulation
 
     public static class GuestTimestampCounter
     {
+        // A preemption between the two clock reads can move the time of every waiter.
+        internal const long MaxSample100ns = 500;
+
         public const ulong CyclesPerMillisecond = 3_000_000UL;
         public const ulong CyclesPerSecond = CyclesPerMillisecond * 1000;
     }

@@ -242,6 +242,7 @@ namespace Brovan.Core.Emulation
         public void NewWaitGeneration() => WaitGeneration++;
 
         public bool WaitAll;
+        internal int FiledDeadlineIndex = -1;
         internal long WaitDeadline100ns;
         public long WaitDeadline
         {

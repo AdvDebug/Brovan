@@ -1029,6 +1029,7 @@ namespace Brovan.Core.Emulation
         private struct FiledDeadline
         {
             public long Deadline;
+            public long ParkWord;
             public EmulatedThread Thread;
         }
 
@@ -1074,12 +1075,12 @@ namespace Brovan.Core.Emulation
             Interlocked.MemoryBarrier();
             if (FiledObjectSignalledSince(State, State.WaitCheckedEpoch))
             {
-                RemoveFiledWait(State);
+                RemoveFiledWait(Thread, State);
                 return false;
             }
 
             if (Thread.WaitDeadline100ns != -1)
-                AddFiledDeadline(Thread, State);
+                AddFiledDeadline(Thread, Thread.WaitDeadline100ns, 0);
 
             return true;
         }
@@ -1096,11 +1097,11 @@ namespace Brovan.Core.Emulation
             if (State == null || !State.WaitFiled)
                 return;
 
-            RemoveFiledWait(State);
+            RemoveFiledWait(Thread, State);
             AddToWakeScan(Thread);
         }
 
-        private void RemoveFiledWait(WindowsThreadState State)
+        private void RemoveFiledWait(EmulatedThread Thread, WindowsThreadState State)
         {
             for (int i = 0; i < State.FiledCount; i++)
             {
@@ -1108,8 +1109,8 @@ namespace Brovan.Core.Emulation
                 State.FiledObjects[i] = null;
             }
 
-            if (State.FiledDeadlineIndex >= 0)
-                RemoveFiledDeadline(State.FiledDeadlineIndex);
+            if (Thread.FiledDeadlineIndex >= 0)
+                RemoveFiledDeadline(Thread.FiledDeadlineIndex);
 
             State.FiledCount = 0;
             State.WaitFiled = false;
@@ -1140,20 +1141,45 @@ namespace Brovan.Core.Emulation
             Volatile.Write(ref Object.FiledWaiterCount, Last);
         }
 
-        private void AddFiledDeadline(EmulatedThread Thread, WindowsThreadState State)
+        internal void ForgetGuestDeadline(EmulatedThread Thread)
+        {
+            int Index = Thread.FiledDeadlineIndex;
+            if (Index >= 0 && FiledDeadlineHeap[Index].ParkWord != 0)
+                RemoveFiledDeadline(Index);
+        }
+
+        internal long GuestDeadline(EmulatedThread Thread, long Word)
+        {
+            int Index = Thread.FiledDeadlineIndex;
+            if (Index < 0)
+                return -1;
+            ref FiledDeadline Entry = ref FiledDeadlineHeap[Index];
+            return Entry.ParkWord != 0 && GuestThreadWord.SamePark(Entry.ParkWord, Word) ? Entry.Deadline : -1;
+        }
+
+        internal void FileGuestDeadline(EmulatedThread Thread, long Deadline, long Word)
+        {
+            SchedulerLock.AssertHeld(nameof(FileGuestDeadline));
+            ForgetGuestDeadline(Thread);
+            AddFiledDeadline(Thread, Deadline, Word);
+            if (Deadline < EarliestWaitDeadline)
+                PublishWaitDeadline(Deadline);
+        }
+
+        private void AddFiledDeadline(EmulatedThread Thread, long Deadline, long ParkWord)
         {
             if (FiledDeadlineCount == FiledDeadlineHeap.Length)
                 Array.Resize(ref FiledDeadlineHeap, Math.Max(16, FiledDeadlineCount * 2));
 
             int Index = FiledDeadlineCount++;
-            FiledDeadlineHeap[Index] = new FiledDeadline { Deadline = Thread.WaitDeadline100ns, Thread = Thread };
-            State.FiledDeadlineIndex = Index;
+            FiledDeadlineHeap[Index] = new FiledDeadline { Deadline = Deadline, Thread = Thread, ParkWord = ParkWord };
+            Thread.FiledDeadlineIndex = Index;
             SiftFiledDeadline(Index);
         }
 
         private void RemoveFiledDeadline(int Index)
         {
-            WinEmulatedThread.TryGetState(FiledDeadlineHeap[Index].Thread).FiledDeadlineIndex = -1;
+            FiledDeadlineHeap[Index].Thread.FiledDeadlineIndex = -1;
 
             int Last = --FiledDeadlineCount;
             FiledDeadline Moved = FiledDeadlineHeap[Last];
@@ -1200,7 +1226,7 @@ namespace Brovan.Core.Emulation
         private void PlaceFiledDeadline(int Index, FiledDeadline Entry)
         {
             FiledDeadlineHeap[Index] = Entry;
-            WinEmulatedThread.TryGetState(Entry.Thread).FiledDeadlineIndex = Index;
+            Entry.Thread.FiledDeadlineIndex = Index;
         }
 
         private long EarliestFiledDeadline => FiledDeadlineCount != 0 ? FiledDeadlineHeap[0].Deadline : long.MaxValue;
@@ -1225,7 +1251,16 @@ namespace Brovan.Core.Emulation
             }
 
             while (FiledDeadlineCount > 0 && FiledDeadlineHeap[0].Deadline <= Now)
-                UnfileWait(FiledDeadlineHeap[0].Thread);
+            {
+                FiledDeadline Due = FiledDeadlineHeap[0];
+                if (Due.ParkWord == 0)
+                    UnfileWait(Due.Thread);
+                else
+                {
+                    RemoveFiledDeadline(0);
+                    GuestThreads!.Expire(Due.Thread, Due.ParkWord, Due.Deadline);
+                }
+            }
         }
 
         // Backstop for a path that changes a filed wait without unfiling it.
@@ -1261,7 +1296,7 @@ namespace Brovan.Core.Emulation
             {
                 WindowsThreadState State = WinEmulatedThread.TryGetState(Thread);
                 if (State != null && State.WaitFiled)
-                    RemoveFiledWait(State);
+                    RemoveFiledWait(Thread, State);
             }
         }
 

@@ -146,6 +146,7 @@ namespace Brovan.Core.Emulation
             GuestThreads.Switch.MoveProcessor(Processor, Left?.ThreadId ?? 0, Entered?.ThreadId ?? 0);
             if (Entered != null)
             {
+                ForgetGuestDeadline(Entered);
                 Self.DispatchedThread = Entered;
                 DispatchedThreads++;
                 Entered.HostWorker = Self.Index;

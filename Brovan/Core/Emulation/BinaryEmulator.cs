@@ -313,7 +313,7 @@ namespace Brovan.Core.Emulation
             if (Kernel.ThreadSwitch is GuestThreadSwitch Threads)
             {
                 GuestSwitchStats Switch = Threads.Stats;
-                Utils.LogError($"[GuestKernel] thread switches parks={Switch.Parks} switched={Switch.Switches} nobody={Switch.Nobody} forHost={Switch.ForHost} "
+                Utils.LogError($"[GuestKernel] thread switches parks={Switch.Parks} timed={Switch.TimedParks} switched={Switch.Switches} nobody={Switch.Nobody} forHost={Switch.ForHost} "
                     + $"wakes={Switch.Wakes} wakesLeft={Switch.WakesLeft}");
             }
 
@@ -579,7 +579,7 @@ namespace Brovan.Core.Emulation
         // Work that nobody announces and no client of HostWorkDelayMs names can come this late.
         private const int IdleSleepLimitMs = 50;
         private const int DeferredFreeBackstopMs = 50;
-        private const int SweepIntervalMs = 1;
+        internal const int SweepIntervalMs = 1;
         internal const int SchedulerThreadStackSize = 4 * 1024 * 1024;
 
         private bool IdleWaitSkipped;
@@ -986,6 +986,7 @@ namespace Brovan.Core.Emulation
                 using (SchedulerLock.EnterScope())
                 {
                     WakeSignal.ResetSweep();
+                    GuestThreads?.CollectDeadlines();
                     bool Kicked = WakeSignal.HostKicks != HostKicksTaken && ComingWorkers == 0;
                     bool Woken = IdleWorkers != 0 && (Kicked || (Pulse && (WasAllParked || KeepsIdleTick || IdlePassDue())));
                     if (Woken)
@@ -1270,6 +1271,8 @@ namespace Brovan.Core.Emulation
 
         // EmulatedTickCount64 in the unit of the performance counter.
         internal long ElapsedPerformanceCounts => ToPerformanceCounts(_wallClock.ElapsedTicks);
+
+        internal long ElapsedAt(long Timestamp) => ToPerformanceCounts(Math.Clamp(Timestamp - WallClockStart, 0, _wallClock.ElapsedTicks));
 
         private static long ToPerformanceCounts(long HostTicks)
         {
@@ -4642,6 +4645,7 @@ namespace Brovan.Core.Emulation
                 bool Scanned = false;
                 using (SchedulerLock.EnterScope())
                 {
+                    GuestThreads?.CollectDeadlines();
                     if (!AgingDue && ThreadOrder.Count != KnownThreadOrderCount)
                     {
                         if (Debug)
@@ -4709,6 +4713,7 @@ namespace Brovan.Core.Emulation
                             if (Volatile.Read(ref GuestEnded) != 0)
                                 return true;
 
+                            GuestThreads?.CollectDeadlines();
                             if (ThreadOrderHasDead)
                                 TrimDeadThreadsFromOrder();
                             KnownThreadOrderCount = ThreadOrder.Count;
@@ -4851,6 +4856,7 @@ namespace Brovan.Core.Emulation
 
                 NoteHold(HoldSite.Slice, Mark);
                 Mark = HoldMark();
+                GuestThreads?.KeepClock();
                 Self.StartedFromSaveArea = false;
                 if (Self.ThreadChanged)
                 {
@@ -4893,6 +4899,7 @@ namespace Brovan.Core.Emulation
                 using (WaitNeedsKernelLock(ImmaBeEmulatedOOO) ? EnterKernelLockScope() : default)
                 using (SchedulerLock.EnterScope())
                 {
+                    ForgetGuestDeadline(ImmaBeEmulatedOOO);
                     Escape = EscapeScheduler;
                     if (Escape)
                         ReleaseDispatch(Self);

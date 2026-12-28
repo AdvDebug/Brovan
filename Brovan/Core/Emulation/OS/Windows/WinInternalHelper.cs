@@ -792,9 +792,6 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const long SharedPageReanchorTicks = 1000;
         private const long SharedPageBackwardTicks = 100000;
 
-        // A host that is preempted between its reads of the two clocks would anchor the page too far ahead.
-        private const long SharedPageReadTicks = 500;
-
         private ulong _sharedPageScale;
         private ulong _sharedPageOffset;
         private uint _sharedPageSequence;
@@ -844,7 +841,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             ulong After = Emulator.GetEmulatedPerformanceCounter();
-            if (After - Before > SharedPageReadTicks)
+            if (After - Before > GuestTimestampCounter.MaxSample100ns)
                 return false;
 
             ulong Scaled = (ulong)(((UInt128)Counter * SharedPageScale) >> 64);

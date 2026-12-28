@@ -9,10 +9,6 @@ namespace Brovan.Core.Emulation.OS.Windows
     {
         private const GuestWaitClient Client = GuestWaitClient.Objects;
 
-        // R11D in a wait. No time limit is 0.
-        private const int OnlyLooks = 1;
-        private const int HasLimit = 2;
-
         private const int CreateArguments = 5;
         private const int MaximumCountArg = 4;
         private const int SavedHandlePointer = 0;
@@ -88,29 +84,24 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
 
             using RankedLock.Scope SchedulerScope = Emulator.SchedulerLock.EnterScope();
-            bool Serves = Timeout == 0 || (Timeout == null && Table.CanPark(Thread) && !Object.IsSignaledFor(Emulator, Thread));
+            bool CanWait = Timeout == null || (Threads.DeadlinesEnabled && KernelDelays.CanPark(Timeout));
+            bool Serves = Timeout == 0 || (CanWait && Table.CanPark(Thread) && !Object.IsSignaledFor(Emulator, Thread));
             return (Serves || Object.IsLent) && Offer(Handle, Object) && Serves;
         }
 
-        // NtWaitForSingleObject(Handle, Alertable, Timeout). Only the host keeps time, but a time limit of zero needs none.
         private void EmitWait(GuestKernelCallBuilder B)
         {
             Assembler a = B.Asm;
-            Label Look = a.CreateLabel(), Park = a.CreateLabel(), None = a.CreateLabel(), Taken = a.CreateLabel(), Forever = a.CreateLabel(), Served = a.CreateLabel(), Waits = a.CreateLabel();
+            Label Look = a.CreateLabel(), Park = a.CreateLabel(), None = a.CreateLabel(), Taken = a.CreateLabel(), Poll = a.CreateLabel(), Find = a.CreateLabel(), Served = a.CreateLabel(), Waits = a.CreateLabel();
             Threads.EmitOpening(B, Client);
 
             // NT looks for an APC before it looks at the object. A thread with one is for the host.
             GuestThreadSwitch.EmitCaller(B);
-            a.mov(r11, r8);
-            a.test(r11, r11);
-            a.jz(Forever);
-            B.CheckUserRange(r11, sizeof(long), rax);
-            B.BeginUserAccess();
-            a.cmp(__qword_ptr[r11], 1);
-            B.EndUserAccess();
-            a.mov(r11d, HasLimit);
-            a.sbb(r11d, 0);
-            a.Label(ref Forever);
+            KernelDelays.EmitInterval(B, r8, true, Poll);
+            a.jmp(Find);
+            a.Label(ref Poll);
+            a.mov(r11d, 1);
+            a.Label(ref Find);
             Cells.EmitFind(B, KernelHandleRights.Wait, r8, r9, r10);
 
             a.Label(ref Look);
@@ -128,9 +119,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             B.EndSwitchWithoutReturn();
 
             a.Label(ref Park);
-            a.cmp(r11d, OnlyLooks);
-            a.jb(Waits);
-            a.ja(B.Decline);
+            a.cmp(r11, 1);
+            a.jne(Waits);
 
             // A wait is a full barrier in NT, and what the thread wrote before it has to be visible before the state is read. No
             // lock, so in this order: the cell has the state, the state, the handle still names the cell.
@@ -312,10 +302,17 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // Under SchedulerLock.
-        internal void TakeParked(EmulatedThread Thread, ulong Argument)
+        internal void TakeParked(EmulatedThread Thread, ulong Argument, long Deadline, bool Expired)
         {
             if (!Cells.TryLeave(Thread, Argument, out WaitableHandleObject Object, out bool Alertable))
             {
+                Table.EndTakenPark(Thread);
+                return;
+            }
+
+            if (Expired)
+            {
+                Thread.Context.RAX = (uint)NTSTATUS.STATUS_TIMEOUT;
                 Table.EndTakenPark(Thread);
                 return;
             }
@@ -325,7 +322,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             CpuContext Context = Thread.Context;
             State.ClearWaitObjects();
             State.AddWaitObject(Object, Object);
-            WinSysHelper.BeginWait(Thread, State, -1, Alertable, WindowsWaitKind.Objects, true, Context.RIP - WinSysHelper.SyscallLength);
+            WinSysHelper.BeginWait(Thread, State, Deadline, Alertable, WindowsWaitKind.Objects, true, Context.RIP - WinSysHelper.SyscallLength);
             State.WaitCallNumber = (uint)Context.RAX;
             Context.RAX = (uint)NTSTATUS.STATUS_PENDING;
         }
