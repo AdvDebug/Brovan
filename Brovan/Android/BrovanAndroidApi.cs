@@ -183,7 +183,7 @@ namespace Brovan.Android
 
         [UnmanagedCallersOnly(EntryPoint = "brovan_start")]
         public static int Start(byte* binaryPath, byte* guestCommandLine, byte* workingDirectory, byte* commands, byte* settingsJson,
-            byte* programRoot)
+            byte* programRoot, byte* programGuestPath)
         {
             if (Volatile.Read(ref _initialized) == 0)
                 return StatusNotInitialized;
@@ -234,7 +234,18 @@ namespace Brovan.Android
                 SettingsStore.ApplyGlobals(settings);
 
                 string root = programRoot == null ? null : Marshal.PtrToStringUTF8((IntPtr)programRoot);
-                if (!string.IsNullOrEmpty(root)
+                string guestPath = programGuestPath == null ? null : Marshal.PtrToStringUTF8((IntPtr)programGuestPath);
+                if (!string.IsNullOrEmpty(root) && !string.IsNullOrEmpty(guestPath))
+                {
+                    if (!Directory.Exists(root) || !GeneralHelper.IO.SetWindowsMountMapping(guestPath, root, new[] { StoreInstaller.StateDirectory }))
+                    {
+                        AndroidLog.Write(AndroidNative.LogError, "[brovan_start] The game folder could not be mounted.");
+                        DiagnosticLog.Ended(RunEndKind.Fatal, unchecked((uint)StatusFailed), StartFailureText(StatusFailed));
+                        Volatile.Write(ref _running, 0);
+                        return StatusFailed;
+                    }
+                }
+                else if (!string.IsNullOrEmpty(root)
                     && !GeneralHelper.IO.MountWindowsProgramRoot(path, root, WindowsGuestIdentity.ProfilePath))
                 {
                     AndroidLog.Write(AndroidNative.LogError, "[brovan_start] The program folder could not be mounted whole.");

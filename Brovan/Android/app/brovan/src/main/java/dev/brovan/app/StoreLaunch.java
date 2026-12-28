@@ -60,6 +60,14 @@ final class StoreLaunch {
                 }));
                 return;
             }
+            if (StoreAccounts.STEAM.equals(program.store()) && !program.steamNeedKnown()) {
+                StoreUpdates.learnSteamNeedThen(activity, program, () -> activity.runOnUiThread(() -> {
+                    if (!activity.isFinishing() && !activity.isDestroyed()) {
+                        startReserved(activity, program.id(), settings, ready, failed);
+                    }
+                }));
+                return;
+            }
             startReserved(activity, program.id(), settings, ready, failed);
             return;
         }
@@ -91,11 +99,18 @@ final class StoreLaunch {
         try {
             player = PlayerActivity.intentFor(activity, program, settings);
         } catch (IOException failure) {
+            release(activity, program.id(), reservation);
             failed.accept(failure.getMessage());
             return;
         }
         if (reservation != null) {
             player.putExtra(PlayerActivity.EXTRA_RESERVATION, reservation);
+        }
+        if (program.mayNeedSteam()) {
+            if (!startThroughClient(activity, program, player, ready, failed)) {
+                release(activity, program.id(), reservation);
+            }
+            return;
         }
         if (StoreAccounts.EPIC.equals(program.store())) {
             if (!fullNetwork(player)) {
@@ -114,6 +129,30 @@ final class StoreLaunch {
             }
         }
         ready.accept(player);
+    }
+
+    static void release(Context context, String programId, String reservation) {
+        if (reservation == null) {
+            return;
+        }
+        try {
+            new Library(context).releaseLaunch(programId, reservation);
+        } catch (IOException unwritable) {
+            Log.w(TAG, "reservation not released: " + unwritable.getMessage());
+        }
+    }
+
+    private static boolean startThroughClient(Activity activity, Program program, Intent player, Consumer<Intent> ready,
+                                              Consumer<String> failed) {
+        if (program.updateAvailable()) {
+            failed.accept(activity.getString(R.string.start_update_first));
+        } else if (!fullNetwork(player)) {
+            failed.accept(activity.getString(R.string.start_no_network));
+        } else {
+            ready.accept(StartActivity.intentFor(activity, program, player));
+            return true;
+        }
+        return false;
     }
 
     static IBinder detach(Intent settings) {

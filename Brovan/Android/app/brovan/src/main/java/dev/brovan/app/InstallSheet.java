@@ -301,6 +301,7 @@ final class InstallSheet {
             long needed = update ? reply.optLong("extraBytes") : reply.optLong("installBytes");
             if (update) {
                 status.setText(entry.inPlace ? activity.getString(R.string.update_older)
+                        : updating.mayNeedSteam() ? activity.getString(R.string.update_steam_first)
                         : activity.getString(R.string.update_playable, installed.isEmpty()
                         ? activity.getString(R.string.update_installed_build) : installed));
                 status.setVisibility(View.VISIBLE);

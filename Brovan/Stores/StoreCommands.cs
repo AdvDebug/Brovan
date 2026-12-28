@@ -270,6 +270,8 @@ namespace Brovan.Stores
                 writer.WriteString("app", game.AppName);
                 writer.WriteString("title", game.Title);
                 writer.WriteString("cover", game.Cover);
+                writer.WriteString("hero", game.Hero);
+                writer.WriteString("logo", game.Logo);
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();
@@ -668,6 +670,7 @@ namespace Brovan.Stores
                 writer.WriteString("close", SteamHandover.CloseArguments);
                 writer.WriteString("directory", SteamHandover.GuestDirectory);
                 writer.WriteString("guestRoot", handoff.GuestRoot);
+                writer.WriteString("games", Path.Combine(steam, SteamHandover.AppsFolder));
                 writer.WriteStartArray("marks");
                 foreach (long mark in new[] { marks.Bootstrap, marks.Connection, marks.Console, marks.Process, marks.Cloud })
                     writer.WriteNumberValue(mark);

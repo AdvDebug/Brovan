@@ -16,9 +16,9 @@ namespace Brovan.Stores
     {
         public const string GuestDirectory = SteamAppContext.GuestDirectory;
         public const string CloseArguments = "-shutdown";
+        public const string AppsFolder = "steamapps";
 
         private const string QuietArguments = "-silent -nofriendsui -cef-disable-gpu";
-        private const string AppsFolder = "steamapps";
         private const string HandedFile = ".brovan-handed";
         private const int FullyInstalled = 4;
         private const int MaxManifestBytes = 1 << 20;

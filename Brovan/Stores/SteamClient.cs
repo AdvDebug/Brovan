@@ -31,7 +31,7 @@ namespace Brovan.Stores
     internal sealed class SteamClient : IStoreClient
     {
         private const string CacheFile = "steam-library.json";
-        private const int CacheVersion = 1;
+        private const int CacheVersion = 2;
         private const int MaxCacheBytes = 8 << 20;
         private const int PackageBatch = 100;
         private const int AppTokenBatch = 200;
@@ -1104,7 +1104,17 @@ namespace Brovan.Stores
             if (!IsAssetName(header))
                 header = "header.jpg";
             string app = appId.ToString(CultureInfo.InvariantCulture);
-            return new StoreGame("", "", app, title, CoverHost + app + "/" + header);
+            return new StoreGame("", "", app, title, CoverHost + app + "/" + header, LibraryAsset(common, app, "library_hero", "library_hero.jpg"),
+                LibraryAsset(common, app, "library_logo", "logo.png"));
+        }
+
+        // Older games name only that the asset exists. Newer ones name its file in a folder of its own.
+        private static string LibraryAsset(KeyValues common, string app, string asset, string plainName)
+        {
+            string[] path = common.Node("library_assets_full")?.Node(asset)?.Node("image")?.Text("english")?.Split('/');
+            if (path is { Length: 1 or 2 } && Array.TrueForAll(path, name => IsAssetName(name) && name.Trim('.').Length != 0))
+                return CoverHost + app + "/" + string.Join('/', path);
+            return string.IsNullOrEmpty(common.Node("library_assets")?.Text(asset)) ? "" : CoverHost + app + "/" + plainName;
         }
 
         private static bool ForWindows(string oslist) =>
@@ -1156,7 +1166,7 @@ namespace Brovan.Stores
                         string app = Text(game, "app");
                         string title = Text(game, "title");
                         if (!string.IsNullOrEmpty(app) && !string.IsNullOrEmpty(title))
-                            games.Add(new StoreGame("", "", app, title, Text(game, "cover") ?? ""));
+                            games.Add(new StoreGame("", "", app, title, Text(game, "cover") ?? "", Text(game, "hero") ?? "", Text(game, "logo") ?? ""));
                     }
                     return new LibraryCache(account, fetched, games);
                 }
@@ -1181,6 +1191,8 @@ namespace Brovan.Stores
                     writer.WriteString("app", game.AppName);
                     writer.WriteString("title", game.Title);
                     writer.WriteString("cover", game.Cover);
+                    writer.WriteString("hero", game.Hero);
+                    writer.WriteString("logo", game.Logo);
                     writer.WriteEndObject();
                 }
                 writer.WriteEndArray();

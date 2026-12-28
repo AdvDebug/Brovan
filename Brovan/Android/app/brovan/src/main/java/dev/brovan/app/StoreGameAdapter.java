@@ -60,13 +60,17 @@ final class StoreGameAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
         final String cover;
         final String space;
         final String item;
+        final String hero;
+        final String logo;
 
-        Game(String app, String title, String cover, String space, String item) {
+        Game(String app, String title, String cover, String space, String item, String hero, String logo) {
             this.app = app;
             this.title = title;
             this.cover = cover;
             this.space = space;
             this.item = item;
+            this.hero = hero;
+            this.logo = logo;
         }
     }
 
@@ -102,7 +106,7 @@ final class StoreGameAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
         }
     };
     private final List<Game> all = new ArrayList<>();
-    private final Map<String, String> coverByApp = new HashMap<>();
+    private final Map<String, Game> gameByApp = new HashMap<>();
     private final List<Object> rows = new ArrayList<>();
     private final Map<String, Integer> positions = new HashMap<>();
     private Map<String, StoreDownloads.Entry> downloads = new HashMap<>();
@@ -155,7 +159,7 @@ final class StoreGameAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
             JSONObject game = array.optJSONObject(i);
             if (game != null) {
                 games.add(new Game(game.optString("app"), game.optString("title"), game.optString("cover"),
-                        game.optString("namespace"), game.optString("item")));
+                        game.optString("namespace"), game.optString("item"), game.optString("hero"), game.optString("logo")));
             }
         }
         return games;
@@ -164,9 +168,9 @@ final class StoreGameAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
     void submit(List<Game> games) {
         all.clear();
         all.addAll(games);
-        coverByApp.clear();
+        gameByApp.clear();
         for (Game game : games) {
-            coverByApp.put(game.app, game.cover);
+            gameByApp.put(game.app, game);
         }
         apply();
     }
@@ -220,9 +224,13 @@ final class StoreGameAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
         return a.state.equals(b.state) && a.permille() == b.permille() && a.message.equals(b.message);
     }
 
+    Game gameOf(String app) {
+        return gameByApp.get(app);
+    }
+
     String coverOf(String app) {
-        String cover = coverByApp.get(app);
-        return cover == null ? "" : cover;
+        Game game = gameByApp.get(app);
+        return game == null ? "" : game.cover;
     }
 
     Bitmap cover(Game game) {
@@ -445,7 +453,7 @@ final class StoreGameAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
         }
     }
 
-    private static byte[] download(String address) throws IOException {
+    static byte[] download(String address) throws IOException {
         URL url = new URL(address);
         if (!"https".equals(url.getProtocol())) {
             return null;

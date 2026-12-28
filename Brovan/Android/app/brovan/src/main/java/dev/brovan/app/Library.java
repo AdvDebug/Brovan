@@ -80,6 +80,8 @@ final class Library {
     static final String KEY_STORE_CHECKED = "store_checked";
     private static final String KEY_STORE_CHECK = "store_check";
     static final String KEY_STORE_STATE = "store_state";
+    private static final String RUN_CLIENT_SESSION = "client_session";
+    private static final String RUN_CLIENT_START = "client_start_ms";
     static final String STATE_SWITCHING = "switching";
     static final String STATE_REPAIRING = "repairing";
     static final String STATE_NEEDS_REPAIR = "needs-repair";
@@ -748,6 +750,17 @@ final class Library {
         });
     }
 
+    void releaseLaunch(String id, String reservation) throws IOException {
+        locked(() -> {
+            Properties run = readRun(id);
+            if (reservation.equals(run.getProperty(RUN_RESERVATION))) {
+                run.remove(RUN_RESERVATION);
+                write(runRecord(id), run);
+            }
+            return null;
+        });
+    }
+
     private static boolean reservedNow(Properties run) {
         long at = parseLong(run.getProperty(RUN_RESERVED_AT, "0"));
         long age = System.currentTimeMillis() - at;
@@ -1203,6 +1216,11 @@ final class Library {
     }
 
     String beginRun(String id, int pid, String reservation) throws IOException {
+        return beginRun(id, pid, reservation, "");
+    }
+
+    // A run through a store's client has no process of its own, its session stands for it.
+    String beginRun(String id, int pid, String reservation, String clientSession) throws IOException {
         return locked(() -> {
             Properties values = read(record(id));
             Properties previous = readRun(id);
@@ -1225,6 +1243,8 @@ final class Library {
             run.setProperty("started", Long.toString(System.currentTimeMillis()));
             run.setProperty("running", "true");
             run.setProperty(KEY_SESSIONS, previous.getProperty(KEY_SESSIONS, ""));
+            run.setProperty(RUN_CLIENT_SESSION, clientSession);
+            run.setProperty(RUN_CLIENT_START, previous.getProperty(RUN_CLIENT_START, ""));
             write(runRecord(id), run);
             return token;
         });
@@ -1248,6 +1268,21 @@ final class Library {
             }
             run.setProperty(KEY_SESSIONS, String.join(",", sessions));
             write(runRecord(id), run);
+            return null;
+        });
+    }
+
+    long clientStartMs(String id) throws IOException {
+        return locked(() -> parseLong(readRun(id).getProperty(RUN_CLIENT_START)));
+    }
+
+    void recordClientStart(String id, String token, long milliseconds) throws IOException {
+        locked(() -> {
+            Properties run = readRun(id);
+            if (token.equals(run.getProperty("token"))) {
+                run.setProperty(RUN_CLIENT_START, Long.toString(milliseconds));
+                write(runRecord(id), run);
+            }
             return null;
         });
     }
@@ -1318,7 +1353,8 @@ final class Library {
             }
             for (Program program : readPrograms()) {
                 Properties run = readRun(program.id());
-                if (!Boolean.parseBoolean(run.getProperty("running"))) {
+                if (!Boolean.parseBoolean(run.getProperty("running"))
+                        || ClientSession.owns(context, run.getProperty(RUN_CLIENT_SESSION, ""))) {
                     continue;
                 }
                 int pid;

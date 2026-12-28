@@ -14,10 +14,12 @@ import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * One emulator per process, and Android fixes the processes at build time, so the pool is a fixed set of
@@ -44,6 +46,8 @@ final class GuestSpawner {
 
     private static final String TAG = "Brovan";
     private static final long START_MS = 10_000;
+    // A row holds the time its slot was taken, the session it was taken for, and 1 for a guest that is a store's client.
+    private static final int ROW_BYTES = 3 * Long.BYTES;
 
     private static final class Slot {
         final Class<?> activity;
@@ -83,7 +87,7 @@ final class GuestSpawner {
             return false;
         }
 
-        int slot = takeSlot(context);
+        int slot = takeSlot(context, sessionId, ClientSession.isClient(parent, image));
         if (slot < 0) {
             Log.e(TAG, "[spawn] every guest process of the pool is in use");
             return false;
@@ -185,7 +189,7 @@ final class GuestSpawner {
 
     static int hiddenSlot(Context context) {
         Map<String, Integer> processes = runningProcesses(context);
-        boolean[] shown = new boolean[SLOTS.length];
+        boolean[] shown = clients(context);
         for (Guest guest : running(context, processes)) {
             shown[guest.slot] = true;
         }
@@ -213,18 +217,18 @@ final class GuestSpawner {
      * The emulator refuses a second guest in a process, and a hidden guest has a process but no task. A taken slot has no
      * process until its service starts, so guests in all processes share a table with the time each slot was taken.
      */
-    private static synchronized int takeSlot(Context context) {
+    private static synchronized int takeSlot(Context context, String session, boolean client) {
         try (RandomAccessFile table = slotTable(context); FileLock ignored = table.getChannel().lock()) {
             Map<String, Integer> busy = runningProcesses(context);
             long now = SystemClock.elapsedRealtime();
 
             for (int index = 1; index < SLOTS.length; index++) {
-                table.seek(index * (long) Long.BYTES);
-                long taken = table.readLong();
-                boolean starting = taken != 0 && taken <= now && now - taken < START_MS;
-                if (!starting && !busy.containsKey(processName(context, index))) {
-                    table.seek(index * (long) Long.BYTES);
+                table.seek((long) index * ROW_BYTES);
+                if (!starting(table.readLong(), now) && !busy.containsKey(processName(context, index))) {
+                    table.seek((long) index * ROW_BYTES);
                     table.writeLong(now);
+                    table.writeLong(sessionKey(session));
+                    table.writeLong(client ? 1 : 0);
                     return index;
                 }
             }
@@ -235,9 +239,59 @@ final class GuestSpawner {
         return -1;
     }
 
+    private static boolean starting(long taken, long now) {
+        return taken != 0 && taken <= now && now - taken < START_MS;
+    }
+
+    private static long sessionKey(String session) {
+        return session == null || session.isEmpty() ? 0
+                : UUID.nameUUIDFromBytes(session.getBytes(StandardCharsets.UTF_8)).getMostSignificantBits();
+    }
+
+    static synchronized List<Integer> slotsOf(Context context, String session) {
+        List<Integer> slots = new ArrayList<>();
+        Map<String, Integer> processes = runningProcesses(context);
+        long now = SystemClock.elapsedRealtime();
+        try (RandomAccessFile table = slotTable(context); FileLock ignored = table.getChannel().lock()) {
+            for (int index = 1; index < SLOTS.length; index++) {
+                table.seek((long) index * ROW_BYTES);
+                boolean starting = starting(table.readLong(), now);
+                if (table.readLong() == sessionKey(session) && (starting || processes.containsKey(processName(context, index)))) {
+                    slots.add(index);
+                }
+            }
+        } catch (IOException failure) {
+            Log.e(TAG, "[spawn] could not use the slot table", failure);
+        }
+        return slots;
+    }
+
+    // A store's client runs behind its game and never comes to the front by itself.
+    private static synchronized boolean[] clients(Context context) {
+        boolean[] clients = new boolean[SLOTS.length];
+        try (RandomAccessFile table = slotTable(context); FileLock ignored = table.getChannel().lock()) {
+            for (int index = 1; index < SLOTS.length; index++) {
+                table.seek((long) index * ROW_BYTES + 2 * Long.BYTES);
+                clients[index] = table.readLong() == 1;
+            }
+        } catch (IOException failure) {
+            Log.e(TAG, "[spawn] could not use the slot table", failure);
+        }
+        return clients;
+    }
+
+    // A null session means whatever guest the slot has.
+    static void send(Context context, int slot, String action, String session) {
+        try {
+            context.startService(new Intent(context, SLOTS[slot].service).setAction(action).putExtra(PlayerActivity.EXTRA_SESSION, session));
+        } catch (RuntimeException refused) {
+            Log.e(TAG, "[spawn] " + SLOTS[slot].service.getSimpleName() + " refused " + action, refused);
+        }
+    }
+
     static synchronized void releaseSlot(Context context, int slot) {
         try (RandomAccessFile table = slotTable(context); FileLock ignored = table.getChannel().lock()) {
-            table.seek(slot * (long) Long.BYTES);
+            table.seek((long) slot * ROW_BYTES);
             table.writeLong(0);
         } catch (IOException failure) {
             Log.e(TAG, "[spawn] could not use the slot table", failure);
@@ -246,7 +300,7 @@ final class GuestSpawner {
 
     private static RandomAccessFile slotTable(Context context) throws IOException {
         RandomAccessFile table = new RandomAccessFile(new File(context.getCacheDir(), "guest_slots"), "rw");
-        table.setLength(SLOTS.length * (long) Long.BYTES);
+        table.setLength((long) SLOTS.length * ROW_BYTES);
         return table;
     }
 
@@ -291,8 +345,15 @@ final class GuestSpawner {
         private final Context context;
         private final ServiceConnection[] connections = new ServiceConnection[SLOTS.length];
 
+        private final Runnable ended;
+
         Wake(Context context) {
+            this(context, null);
+        }
+
+        Wake(Context context, Runnable ended) {
             this.context = context.getApplicationContext();
+            this.ended = ended;
         }
 
         void start() {
@@ -314,11 +375,7 @@ final class GuestSpawner {
 
         // Android stops a started service about a minute after the app leaves the screen, so it is started again.
         private void wake(int slot) {
-            try {
-                context.startService(new Intent(context, SLOTS[slot].service).setAction(GuestService.ACTION_WAKE));
-            } catch (RuntimeException refused) {
-                Log.e(TAG, "[wake] could not wake " + SLOTS[slot].service.getSimpleName(), refused);
-            }
+            send(context, slot, GuestService.ACTION_WAKE, null);
         }
 
         // The binding keeps a guest without a visible screen from being frozen. Flags 0, so it never starts one.
@@ -334,6 +391,9 @@ final class GuestSpawner {
 
                 @Override
                 public void onServiceDisconnected(ComponentName name) {
+                    if (ended != null) {
+                        ended.run();
+                    }
                 }
 
                 // A slot used again by a later guest needs a new binding.

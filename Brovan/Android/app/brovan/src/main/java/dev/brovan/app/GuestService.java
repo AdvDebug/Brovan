@@ -8,9 +8,13 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
 
+import dev.brovan.BrovanNative;
+
 public class GuestService extends Service {
 
     static final String ACTION_WAKE = "dev.brovan.app.action.WAKE_GUEST";
+    static final String ACTION_CLOSE = "dev.brovan.app.action.CLOSE_GUEST";
+    static final String ACTION_END = "dev.brovan.app.action.END_GUEST";
 
     private static final String TAG = "Brovan";
     private static final long START_WAIT_MS = 5000;
@@ -41,16 +45,9 @@ public class GuestService extends Service {
             return START_NOT_STICKY;
         }
 
-        // Posted behind the spawn's start, so the run exists when a wake follows it closely.
-        if (ACTION_WAKE.equals(intent.getAction())) {
-            ui.post(() -> {
-                GuestRun run = GuestRun.current();
-                if (run != null) {
-                    run.woken();
-                } else {
-                    end(startId);
-                }
-            });
+        // Posted behind the spawn's start, so the run exists when a message follows it closely.
+        if (intent.getAction() != null) {
+            ui.post(() -> take(intent, startId));
             return START_NOT_STICKY;
         }
 
@@ -65,6 +62,22 @@ public class GuestService extends Service {
             GuestRun.create(this, intent, slot).startHidden();
         });
         return START_NOT_STICKY;
+    }
+
+    private void take(Intent message, int startId) {
+        GuestRun run = GuestRun.current();
+        String session = message.getStringExtra(PlayerActivity.EXTRA_SESSION);
+        // A slot can have a new guest by the time a message for the last one comes.
+        if (run != null && session != null && !session.equals(run.settings().getStringExtra(PlayerActivity.EXTRA_SESSION))) {
+            return;
+        }
+        if (run == null || ACTION_END.equals(message.getAction())) {
+            end(startId);
+        } else if (ACTION_WAKE.equals(message.getAction())) {
+            run.woken();
+        } else if (ACTION_CLOSE.equals(message.getAction())) {
+            BrovanNative.requestClose();
+        }
     }
 
     private void end(int startId) {

@@ -50,6 +50,13 @@
             android:screenOrientation="userLandscape" />
 
         <activity
+            android:name=".StartActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Brovan.Player"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|density|uiMode"
+            android:screenOrientation="userLandscape" />
+
+        <activity
             android:name=".GamingSettingsActivity"
             android:exported="false"
             android:screenOrientation="userLandscape" />

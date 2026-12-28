@@ -24,6 +24,8 @@ final class StoreUpdates {
 
     private static final String TAG = "BrovanUpdates";
     private static final long CHECK_EVERY_MS = 6 * 60 * 60 * 1000L;
+    private static final int FOLDER_TRIES = 10;
+    private static final long FOLDER_WAIT_MS = 200;
     private static final long CHECK_PAGE_MS = 10 * 60 * 1000L;
     private static final ExecutorService LOCAL = Executors.newSingleThreadExecutor(task -> new Thread(task, "store-local"));
     private static final ExecutorService CHECKS = Executors.newSingleThreadExecutor(task -> new Thread(task, "store-check"));
@@ -58,6 +60,32 @@ final class StoreUpdates {
                     finishStaged(app, library, entry);
                 }
             }
+        });
+    }
+
+    // Another reader can hold the folder for a moment.
+    static void learnSteamNeedThen(Context context, Program program, Runnable then) {
+        Context app = context.getApplicationContext();
+        LOCAL.execute(() -> {
+            try {
+                Library library = new Library(app);
+                for (int tries = 0; tries < FOLDER_TRIES && !library.find(program.id()).steamNeedKnown(); tries++) {
+                    JSONObject folder = folderState(app, program.store(), program.directory());
+                    if (folder != null && !folder.optBoolean("busy")) {
+                        if ("published".equals(folder.optString("state")) && folder.has("mayNeedSteam")) {
+                            library.commitStoreGame(program.directory(), Library.StoreBuild.from(folder), program.name(),
+                                    program.store(), program.storeApp(), program.storeNamespace(), program.storeItem());
+                        }
+                        break;
+                    }
+                    Thread.sleep(FOLDER_WAIT_MS);
+                }
+            } catch (IOException unreadable) {
+                Log.w(TAG, "steam need unknown: " + unreadable.getMessage());
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+            }
+            then.run();
         });
     }
 

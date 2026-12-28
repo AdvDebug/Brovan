@@ -293,6 +293,7 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
         }
         showHints();
         focusPlaced = false;
+        ClientSession.resume(this);
         render();
         StoreDownloads.addListener(downloadsChanged);
         StoreDownloads.resumePending(this);
@@ -815,6 +816,10 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
                 if (!url.isEmpty()) {
                     urls.put(program.id(), url);
                 }
+                StoreGameAdapter.Game game = page.adapter.gameOf(program.storeApp());
+                if (program.mayNeedSteam() && game != null) {
+                    GameArtwork.fetch(this, program, game.hero, game.logo, url);
+                }
             }
         }
         File directory = new File(getCacheDir(), "covers");
@@ -1118,17 +1123,20 @@ public class GamingActivity extends AppCompatActivity implements InputManager.In
                 player -> startActivity(player.putExtra(PlayerActivity.EXTRA_FROM_LIBRARY, true)), this::snack);
     }
 
-    private void showHints() {
-        boolean pad = false;
+    static boolean gamepadConnected() {
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice device = InputDevice.getDevice(id);
             if (device != null && !device.isVirtual()
                     && ((device.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
                     || (device.getSources() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK)) {
-                pad = true;
-                break;
+                return true;
             }
         }
+        return false;
+    }
+
+    private void showHints() {
+        boolean pad = gamepadConnected();
         hints.setVisibility(pad ? View.VISIBLE : View.GONE);
         findViewById(R.id.gaming_pad).setVisibility(pad ? View.VISIBLE : View.GONE);
         findViewById(R.id.gaming_pad_divider).setVisibility(pad ? View.VISIBLE : View.GONE);

@@ -294,6 +294,7 @@ public class MainActivity extends AppCompatActivity {
             wake = new GuestSpawner.Wake(this);
         }
         wake.start();
+        ClientSession.resume(this);
         started = true;
         updateInstalledVisibility();
         ContextCompat.registerReceiver(this, guestChanges, new IntentFilter(TaskbarView.ACTION_CHANGED),

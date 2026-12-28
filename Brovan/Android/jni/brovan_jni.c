@@ -42,7 +42,8 @@ extern void brovan_set_surface(void *nativeWindow, int width, int height, int de
 extern void brovan_clear_surface(void);
 extern int brovan_top_levels_enabled(void);
 extern int brovan_start(const char *binaryPath, const char *guestCommandLine, const char *workingDirectory,
-                        const char *commands, const char *settingsJson, const char *programRoot);
+                        const char *commands, const char *settingsJson, const char *programRoot,
+                        const char *programGuestPath);
 extern int brovan_is_running(void);
 extern void brovan_send_command(const char *command);
 extern void brovan_request_close(void);
@@ -933,7 +934,7 @@ JNIEXPORT jboolean JNICALL METHOD(TopLevelsEnabled)(JNIEnv *env, jclass clazz) {
 
 JNIEXPORT jint JNICALL METHOD(Start)(JNIEnv *env, jclass clazz, jstring binaryPath, jstring guestCommandLine,
                                      jstring workingDirectory, jstring commands, jstring settingsJson,
-                                     jstring programRoot) {
+                                     jstring programRoot, jstring programGuestPath) {
     (void)clazz;
 
     const char *path = borrow(env, binaryPath);
@@ -942,8 +943,9 @@ JNIEXPORT jint JNICALL METHOD(Start)(JNIEnv *env, jclass clazz, jstring binaryPa
     const char *debuggerCommands = borrow(env, commands);
     const char *settings = borrow(env, settingsJson);
     const char *root = borrow(env, programRoot);
+    const char *guestPath = borrow(env, programGuestPath);
 
-    int status = path != NULL ? brovan_start(path, cmdline, cwd, debuggerCommands, settings, root) : -3;
+    int status = path != NULL ? brovan_start(path, cmdline, cwd, debuggerCommands, settings, root, guestPath) : -3;
 
     release(env, binaryPath, path);
     release(env, guestCommandLine, cmdline);
@@ -951,6 +953,7 @@ JNIEXPORT jint JNICALL METHOD(Start)(JNIEnv *env, jclass clazz, jstring binaryPa
     release(env, commands, debuggerCommands);
     release(env, settingsJson, settings);
     release(env, programRoot, root);
+    release(env, programGuestPath, guestPath);
 
     return status;
 }

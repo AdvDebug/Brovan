@@ -230,7 +230,7 @@ namespace Brovan.Stores
         private string PathOf(string key) => Path.Combine(_directory, key.ToUpperInvariant() + ".manifest");
     }
 
-    internal sealed record StoreGame(string Namespace, string CatalogItemId, string AppName, string Title, string Cover);
+    internal sealed record StoreGame(string Namespace, string CatalogItemId, string AppName, string Title, string Cover, string Hero = "", string Logo = "");
 
     internal sealed record StoreLibrary(List<StoreGame> Games, int Unresolved, int HeldBack);
 

@@ -219,6 +219,7 @@ final class ProgramActions {
         worker.execute(() -> {
             try {
                 library.remove(program);
+                GameArtwork.remove(activity, program);
                 if (!program.store().isEmpty()) {
                     StoreDownloads.forgetGame(activity, program.store(), program.storeApp());
                 }

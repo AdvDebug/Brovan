@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.hardware.display.DisplayManager;
 import android.os.Bundle;
+import android.os.FileObserver;
 import android.os.Handler;
 import android.os.Looper;
 import android.system.ErrnoException;
@@ -43,12 +44,15 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
     // The spawn handler runs on an emulator thread, so it reads a copy the main thread replaces.
     private volatile Bundle spawnSettings;
     private StoreLaunch.Pending signIn;
+    private final boolean client;
+    private FileObserver sessionChanges;
 
     private GuestRun(Context context, Intent settings, int slot) {
         this.context = context;
         this.settings = settings;
         this.slot = slot;
         signIn = StoreLaunch.takeLater(StoreLaunch.detach(settings));
+        client = ClientSession.isClient(settings, settings.getStringExtra(PlayerActivity.EXTRA_EXECUTABLE));
         publishSettings();
     }
 
@@ -174,7 +178,8 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
                 directory,
                 null,
                 settings.getStringExtra(PlayerActivity.EXTRA_SETTINGS),
-                programRoot);
+                programRoot,
+                settings.getStringExtra(PlayerActivity.EXTRA_PROGRAM_GUEST_PATH));
         return startStatus;
     }
 
@@ -220,6 +225,17 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
     }
 
     private void reveal() {
+        if (shown || attached) {
+            return;
+        }
+        if (!client || ClientSession.showsClient(context)) {
+            show();
+        } else if (sessionChanges == null) {
+            sessionChanges = ClientSession.watch(context, () -> ui.post(this::reveal));
+        }
+    }
+
+    private void revealAlways() {
         if (!shown && !attached) {
             show();
         }
@@ -303,6 +319,6 @@ final class GuestRun implements BrovanNative.Listener, BrovanNative.PlayerListen
 
     @Override
     public void onMessage(BrovanNative.MessageRequest request) {
-        ui.post(this::reveal);
+        ui.post(this::revealAlways);
     }
 }

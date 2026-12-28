@@ -93,6 +93,9 @@ public class PlayerActivity extends AppCompatActivity
     static final String EXTRA_GUEST_DIRECTORY = "guest_directory";
     static final String EXTRA_SESSION = "session";
     static final String EXTRA_PROGRAM_ROOT = "program_root";
+    static final String EXTRA_PROGRAM_GUEST_PATH = "program_guest_path";
+    static final String EXTRA_CLIENT_FOLDER = "client_folder";
+    static final String EXTRA_CLIENT_GAMES = "client_games";
     static final String EXTRA_RESERVATION = "store_reservation";
     static final String EXTRA_TOKEN = "token";
     static final String EXTRA_DEPTH = "depth";
