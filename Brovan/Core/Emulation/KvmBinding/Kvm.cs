@@ -342,7 +342,7 @@ namespace Brovan.Core.Emulation
                 if (_mappedPages.TryGetValue(guest, out GuestPage previous))
                 {
                     if (GuestPagePermissions.RemovesAccess(previous.Permissions, perm))
-                        accessRemoved |= _paging.SetLeaf(guest, perm);
+                        accessRemoved |= _paging.SetLeaf(guest, GuestPagePermissions.WithoutGrants(previous.Permissions, perm));
                     _pageBackings.ReleasePage(guest, previous, false);
                 }
 
@@ -527,7 +527,7 @@ namespace Brovan.Core.Emulation
                     _paging.ReplacePage(guest, page);
                 MarkSpanDirty(guest, KvmConstants.PageSize);
                 if (current != null && GuestPagePermissions.RemovesAccess(current.Permissions, perm))
-                    accessRemoved |= _paging.SetLeaf(guest, perm);
+                    accessRemoved |= _paging.SetLeaf(guest, GuestPagePermissions.WithoutGrants(current.Permissions, perm));
             }
 
             if (accessRemoved)
@@ -632,9 +632,8 @@ namespace Brovan.Core.Emulation
             }
 
             GuestPagePermission perm = GuestPagePermissions.FromProtection(protection);
-            bool writable = (perm & GuestPagePermission.Write) != 0;
             bool accessRemoved = false;
-            bool writeAdded = false;
+            bool accessGranted = false;
             ulong grantStart = ulong.MaxValue;
             ulong grantEnd = 0;
 
@@ -645,34 +644,28 @@ namespace Brovan.Core.Emulation
                     continue;
 
                 GuestPagePermission old = page.Permissions;
-                bool wasWritable = (old & GuestPagePermission.Write) != 0;
-
                 GuestPage next = page.WithPermissions(perm, page.MapsWritable);
                 _paging.ReplacePage(guest, next);
 
                 if (next.MapsWritable != page.MapsWritable || next.LeavesPartitionMap != page.LeavesPartitionMap)
                     MarkSpanDirty(guest, KvmConstants.PageSize);
 
-                if (wasWritable == writable && (old == GuestPagePermission.None) == (perm == GuestPagePermission.None))
-                    continue;
-
                 if (GuestPagePermissions.RemovesAccess(old, perm))
-                {
-                    accessRemoved |= _paging.SetLeaf(guest, perm);
+                    accessRemoved |= _paging.SetLeaf(guest, GuestPagePermissions.WithoutGrants(old, perm));
+                if (!GuestPagePermissions.GrantsAccess(old, perm))
                     continue;
-                }
 
                 grantStart = Math.Min(grantStart, guest);
                 grantEnd = guest + KvmConstants.PageSize;
-                writeAdded |= old != GuestPagePermission.None;
+                accessGranted |= old != GuestPagePermission.None;
             }
 
             if (accessRemoved)
                 _gate.ShootDownGuestTlbs();
             RebuildAndShowMappedPages(grantStart, grantEnd);
 
-            // Granting write needs no shootdown. A stale read-only entry costs one retried fault.
-            if (!accessRemoved && writeAdded)
+            // Granting access needs no shootdown. A stale entry costs one retried fault.
+            if (!accessRemoved && accessGranted)
                 CurrentVp.TlbFlushOnSyscallReturn = true;
 
             _error = KvmErrors.Ok;
@@ -3685,6 +3678,12 @@ namespace Brovan.Core.Emulation
             return _paging.IsRangeAccessible(pageAddress, KvmConstants.PageSize, write, _trappedPages);
         }
 
+        private bool IsPageExecutable(ulong pageAddress)
+        {
+            using RankedLock.Scope mappingHold = _paging.LockMappings();
+            return _mappedPages.TryGetValue(pageAddress, out GuestPage page) && page != null && (page.Permissions & GuestPagePermission.Execute) != 0;
+        }
+
         private bool TryGetBackedPage(ulong pageAddress, out GuestPage page)
         {
             page = null;
@@ -3766,7 +3765,7 @@ namespace Brovan.Core.Emulation
                     return true;
 
                 // A guard page hook makes the page accessible and returns false. Retry the access.
-                if (hookRan && IsPageAccessible(faultPage, write))
+                if (hookRan && IsPageAccessible(faultPage, write) && (!fetch || IsPageExecutable(faultPage)))
                 {
                     if (_mappingsDirty) RebuildMappings();
                     return true;

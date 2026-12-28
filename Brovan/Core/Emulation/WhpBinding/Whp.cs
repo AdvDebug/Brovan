@@ -846,9 +846,8 @@ namespace Brovan.Core.Emulation
             }
 
             GuestPagePermission perm = GuestPagePermissions.FromProtection(protection);
-            bool writable = (perm & GuestPagePermission.Write) != 0;
             bool accessRemoved = false;
-            bool writeAdded = false;
+            bool accessGranted = false;
 
             for (ulong off = 0; off < size; off += WhpConstants.PageSize)
             {
@@ -857,26 +856,25 @@ namespace Brovan.Core.Emulation
                     continue;
 
                 GuestPagePermission old = page.Permissions;
-                bool wasWritable = (old & GuestPagePermission.Write) != 0;
-
                 GuestPage next = page.WithPermissions(perm, page.MapsWritable);
                 _paging.ReplacePage(guest, next);
 
                 if (next.MapsWritable != page.MapsWritable || next.LeavesPartitionMap != page.LeavesPartitionMap)
                     MarkSpanDirty(guest, WhpConstants.PageSize);
 
-                if (wasWritable == writable && (old == GuestPagePermission.None) == (perm == GuestPagePermission.None))
+                bool granted = GuestPagePermissions.GrantsAccess(old, perm);
+                if (!granted && !GuestPagePermissions.RemovesAccess(old, perm))
                     continue;
 
                 accessRemoved |= _paging.SetLeaf(guest, perm);
-                writeAdded |= old != GuestPagePermission.None && writable;
+                accessGranted |= granted && old != GuestPagePermission.None;
             }
 
             RebuildMappings();
 
             if (accessRemoved)
                 _gate.ShootDownGuestTlbs();
-            else if (writeAdded)
+            else if (accessGranted)
                 CurrentVp.TlbFlushPending = true;
 
             _error = WhpErrors.Ok;

@@ -36,7 +36,7 @@ namespace Brovan.Core.Emulation
 
             if (address < InternalPages.AddressBase)
                 entry |= User;
-            else if (!executable)
+            if (!executable)
                 entry |= NoExecute;
 
             return entry;
@@ -44,20 +44,25 @@ namespace Brovan.Core.Emulation
 
         // A processor may still cache the old entry, so the caller flushes every processor before it returns.
         public static bool RemovesAccess(ulong oldEntry, ulong newEntry)
-            => (oldEntry & ~newEntry & (Present | Writable)) != 0;
+            => (oldEntry & ~newEntry & (Present | Writable)) != 0 || (newEntry & ~oldEntry & NoExecute) != 0;
 
-        // The leaf cannot express execute-only or write-only, so any permission reads and fetches.
+        // The leaf cannot express execute-only or write-only, so any permission reads.
         public static bool Allows(bool readable, bool writable, bool executable, GuestAccess access)
-            => access == GuestAccess.Write ? writable : readable || writable || executable;
+            => access switch
+            {
+                GuestAccess.Write => writable,
+                GuestAccess.Fetch => executable,
+                _ => readable || writable || executable,
+            };
 
-        // A present read or fetch fault would fault again, so only a not-present or write fault can be stale.
+        // A present read fault would fault again, so only a not-present, write or fetch fault can be stale.
         public static bool IsStaleFault(ulong errorCode, bool readable, bool writable, bool executable)
         {
-            bool write = (errorCode & FaultWrite) != 0;
-            if ((errorCode & FaultPresent) != 0 && !write)
+            GuestAccess access = (errorCode & FaultWrite) != 0 ? GuestAccess.Write
+                : (errorCode & FaultFetch) != 0 ? GuestAccess.Fetch : GuestAccess.Read;
+            if ((errorCode & FaultPresent) != 0 && access == GuestAccess.Read)
                 return false;
 
-            GuestAccess access = write ? GuestAccess.Write : (errorCode & FaultFetch) != 0 ? GuestAccess.Fetch : GuestAccess.Read;
             return Allows(readable, writable, executable, access);
         }
     }

@@ -61,6 +61,8 @@ namespace Brovan.Tests
             Assert.False(Paging.SetLeaf(Page, GuestPagePermission.ReadWrite));
             Assert.True(Paging.SetLeaf(Page, GuestPagePermission.Read));
             Assert.False(Paging.SetLeaf(Page, GuestPagePermission.ReadWrite));
+            Assert.False(Paging.SetLeaf(Page, GuestPagePermission.All));
+            Assert.True(Paging.SetLeaf(Page, GuestPagePermission.ReadWrite));
             Assert.True(Paging.SetLeaf(Page, GuestPagePermission.None));
             Assert.False(Paging.SetLeaf(Page, GuestPagePermission.None));
         }
