@@ -234,6 +234,9 @@ FEXCore::HostFeatures ReadHostFeatures(bool Is64) {
   F.SupportsFRINTTS = !!(Hw2 & HWCAP2_FRINT);
   F.SupportsI8MM = !!(Hw2 & HWCAP2_I8MM);
   F.SupportsBF16 = !!(Hw2 & HWCAP2_BF16);
+  F.SupportsAFP = !!(Hw2 & HWCAP2_AFP);
+  // FEX takes the 12-bit estimates only in the x86 float mode that AFP sets.
+  F.SupportsRPRES = F.SupportsAFP && (Hw2 & HWCAP2_RPRES);
   F.Supports3DNow = 1;
   // Match the guest CPUID table so XSAVE omits YMM state.
   F.SupportsAVXInst = 0;
