@@ -5,7 +5,7 @@
 // Set22621_169: 35 versions, extracted, not run
 // Set26100_1: 35 versions, extracted, not run
 // Set26100_8972: 6 versions, extracted, not run
-// Set28000_2605: 3 versions, extracted, not run
+// Set28000_2605: 4 versions, extracted, not run
 //
 // One build with several stamps, not each of them read: 22621.7711, 22621.7714, 22621.7782
 //
@@ -222,6 +222,7 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             (28000, 2605) => Set28000_2605,
             (28000, 3086) => Set28000_2605,
             (28000, 3365) => Set28000_2605,
+            (28000, 3779) => Set28000_2605,
             _ => null,
         };
     }
