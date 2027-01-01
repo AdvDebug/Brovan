@@ -483,7 +483,8 @@ namespace BrovanGUI.ViewModels
                 case "graphics.relax-vulkan": return "Relaxed Vulkan features";
                 case "graphics.render-scale": return "Render scale";
                 case "graphics.show-fps": return "Show FPS";
-                case "graphics.d3d": return "Direct3D";
+                case "graphics.d3d": return "Direct3D 8 to 11";
+                case "graphics.d3d12": return "Direct3D 12";
                 case "platform.low-memory": return "Low memory mode";
                 case "net.mode": return "Network access";
                 case "net.allow": return "Allowed addresses";
@@ -501,7 +502,8 @@ namespace BrovanGUI.ViewModels
             "backend.smp" => "Run several threads of the program at the same time.",
             "backend.x87" => "How FEX computes old x87 floating point. Reduced is much faster, full keeps all 80 bits.",
             "graphics.relax-vulkan" => "Some games need it to start, but may draw wrongly.",
-            "graphics.d3d" => "Who draws Direct3D 8 to 11. Auto picks for each program.",
+            "graphics.d3d" => "DXVK or Windows. Auto picks for each program.",
+            "graphics.d3d12" => "Auto turns it on for a program that does not start without it.",
             _ => null,
         };
 

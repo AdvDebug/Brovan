@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BrovanGUI.Models;
 
 namespace BrovanGUI.ViewModels
@@ -11,7 +12,8 @@ namespace BrovanGUI.ViewModels
         private string? CopyProblem;
         private string? FilesProblem;
         private bool Copying;
-        private bool InstallingDxvkValue;
+        private string? AskedExecutable;
+        private Direct3DState? Direct3D;
 
         public SetupViewModel(MainViewModel Owner)
         {
@@ -22,7 +24,10 @@ namespace BrovanGUI.ViewModels
             RefreshCommand = new RelayCommand(Reprobe);
             InstallFromIsoCommand = new AsyncCommand(InstallSystemFilesAsync, Owner.ReportError, () => CanInstallWindows);
             InstallRuntimesCommand = new AsyncCommand(() => Run("Installing the Visual C++ runtimes", "--install-runtimes"), Owner.ReportError, () => CanInstallWindows);
-            InstallDxvkCommand = new AsyncCommand(InstallDxvk, Owner.ReportError, () => CanRunTool);
+            Dxvk = new RuntimeSetRow(Owner, this, "dxvk", "DXVK", () => State.DxvkVersion, () => null,
+                () => "Not installed. Most Windows games draw with Direct3D and need it.", StatusKind.Warn);
+            Vkd3d = new RuntimeSetRow(Owner, this, "vkd3d", "VKD3D", () => State.Vkd3dVersion, () => Direct3D?.Problem,
+                () => Dxvk.Installed ? "Need VKD3D, about 6 MB from its releases on GitHub" : "Need VKD3D and DXVK, about 24 MB from their releases on GitHub", StatusKind.None);
             CopyRegistryCommand = new AsyncCommand(CopyRegistry, Owner.ReportError, () => CanRunTool && HostIsWindows);
             OpenFolderCommand = new RelayCommand(() =>
             {
@@ -40,7 +45,8 @@ namespace BrovanGUI.ViewModels
         public RelayCommand RefreshCommand { get; }
         public AsyncCommand InstallFromIsoCommand { get; }
         public AsyncCommand InstallRuntimesCommand { get; }
-        public AsyncCommand InstallDxvkCommand { get; }
+        public RuntimeSetRow Dxvk { get; }
+        public RuntimeSetRow Vkd3d { get; }
         public AsyncCommand CopyRegistryCommand { get; }
         public RelayCommand OpenFolderCommand { get; }
         public RelayCommand OpenLogCommand { get; }
@@ -56,8 +62,6 @@ namespace BrovanGUI.ViewModels
         public bool SystemFilesReady => State.SystemFiles;
         public bool RuntimesReady => State.Runtimes;
         public bool RegistryReady => State.Registry;
-        public string? DxvkVersion => State.DxvkVersion;
-        public bool DxvkInstalled => State.DxvkVersion != null;
         public bool IsInitialized => BrovanFound && (HostIsWindows ? State.Registry : State.SystemFiles);
 
         public StatusKind SystemFilesStatus => State.SystemFiles ? StatusKind.Good : StatusKind.Bad;
@@ -83,11 +87,6 @@ namespace BrovanGUI.ViewModels
             : "Not available, so programs run on Unicorn, the slower software backend. " + HypervisorProblemValue;
 
         public string HypervisorProblem => HypervisorProblemValue ?? string.Empty;
-
-        public StatusKind DxvkStatus => State.DxvkVersion != null ? StatusKind.Good : StatusKind.Warn;
-        public string DxvkDescription => State.DxvkVersion != null
-            ? State.DxvkVersion + " installed \u00b7 Direct3D 8 to 11 through Vulkan"
-            : "Not installed. Most Windows games draw with Direct3D and need it.";
 
         public bool LogExists => State.Directory != null && Directory.Exists(Path.Combine(State.Directory, "logs"));
 
@@ -138,12 +137,6 @@ namespace BrovanGUI.ViewModels
             private set => Set(ref Copying, value);
         }
 
-        public bool InstallingDxvk
-        {
-            get => InstallingDxvkValue;
-            private set => Set(ref InstallingDxvkValue, value);
-        }
-
         private WorkProgress? WorkValue;
 
         public WorkProgress? Work
@@ -186,14 +179,12 @@ namespace BrovanGUI.ViewModels
             Raise(nameof(RuntimesDescription));
             Raise(nameof(RegistryStatus));
             Raise(nameof(RegistryDescription));
-            Raise(nameof(DxvkStatus));
-            Raise(nameof(DxvkDescription));
+            Dxvk.Refresh();
+            Vkd3d.Refresh();
             Raise(nameof(LogExists));
             Raise(nameof(SystemFilesReady));
             Raise(nameof(RuntimesReady));
             Raise(nameof(RegistryReady));
-            Raise(nameof(DxvkVersion));
-            Raise(nameof(DxvkInstalled));
             Raise(nameof(IsInitialized));
             RefreshCommands();
         }
@@ -204,7 +195,8 @@ namespace BrovanGUI.ViewModels
             Raise(nameof(CanInstallWindows));
             InstallFromIsoCommand.Refresh();
             InstallRuntimesCommand.Refresh();
-            InstallDxvkCommand.Refresh();
+            Dxvk.InstallCommand.Refresh();
+            Vkd3d.InstallCommand.Refresh();
             CopyRegistryCommand.Refresh();
         }
 
@@ -292,16 +284,44 @@ namespace BrovanGUI.ViewModels
             Owner.Output.WriteLine(CopyRegistryProblem == null ? "[+] Done." : "[-] " + CopyRegistryProblem);
         }
 
-        private async Task InstallDxvk()
+        // The answer needs a Vulkan device, so it is asked for once and only when the page shows.
+        public async Task AskGraphicsCard()
         {
-            InstallingDxvk = true;
+            if (State.Executable is not string Executable || Executable == AskedExecutable)
+                return;
+
+            AskedExecutable = Executable;
+            Direct3DState? Answer = null;
             try
             {
-                await Run("Installing DXVK", "--install-dxvk");
+                Answer = JsonSerializer.Deserialize(await BrovanHost.QueryAsync(Executable, "--direct3d-state"), LibraryJsonContext.Default.Direct3DState);
+            }
+            catch (Exception Error)
+            {
+                Owner.Output.WriteLine("[-] Brovan could not ask the graphics card. " + Error.Message);
+            }
+
+            if (Executable != AskedExecutable)
+                return;
+
+            Direct3D = Answer;
+            Vkd3d.Refresh();
+        }
+
+        internal async Task<string?> InstallSet(string Title, string Key)
+        {
+            IsBusy = true;
+            try
+            {
+                int Code = await Owner.RunTool("Installing " + Title, new[] { "--install-graphics=" + Key }, ShowOutput: false);
+                if (Code == 0)
+                    Dxvk.ForgetFailure();
+                return Code == 0 ? null : LastError() ?? "The download stopped before it was finished.";
             }
             finally
             {
-                InstallingDxvk = false;
+                IsBusy = false;
+                Refresh();
             }
         }
 
@@ -326,6 +346,96 @@ namespace BrovanGUI.ViewModels
                 Owner.Output.Lines.Changed -= Follow;
                 Work = null;
                 IsBusy = false;
+                Refresh();
+            }
+        }
+    }
+
+    public sealed class RuntimeSetRow : ObservableObject
+    {
+        private const string Downloading = "[*] Downloading ";
+        private readonly MainViewModel Owner;
+        private readonly SetupViewModel Setup;
+        private readonly string Key;
+        private readonly string Title;
+        private readonly Func<string?> Read;
+        private readonly Func<string?> ReadWeakness;
+        private readonly Func<string> MissingText;
+        private readonly StatusKind MissingStatus;
+        private string? Failure;
+        private string? Step;
+
+        public RuntimeSetRow(MainViewModel Owner, SetupViewModel Setup, string Key, string Title, Func<string?> Read, Func<string?> ReadWeakness, Func<string> MissingText, StatusKind MissingStatus)
+        {
+            this.Owner = Owner;
+            this.Setup = Setup;
+            this.Key = Key;
+            this.Title = Title;
+            this.Read = Read;
+            this.ReadWeakness = ReadWeakness;
+            this.MissingText = MissingText;
+            this.MissingStatus = MissingStatus;
+            InstallCommand = new AsyncCommand(Install, Owner.ReportError, () => Setup.CanRunTool);
+        }
+
+        public AsyncCommand InstallCommand { get; }
+        public bool Installed => Read() != null;
+        public bool Installing => Step != null;
+        public string? InstalledText => Read() is string Version ? Title + " " + Version + " installed" : null;
+        public string InstallText => "Install " + Title;
+        public bool OffersInstall => !Installed && ReadWeakness() == null;
+        public string QuietText => Installed ? "Reinstall latest" : "Install anyway";
+        public string QuietTip => "Download the newest " + Title + " release from GitHub";
+
+        public StatusKind Status => Installing ? StatusKind.None
+            : Failure != null || ReadWeakness() != null ? StatusKind.Warn
+            : Installed ? StatusKind.Good : MissingStatus;
+
+        public string? Message => Step ?? Failure;
+
+        public string Description => Message ?? (InstalledText, ReadWeakness()) switch
+        {
+            (string Now, string Weakness) => Now + " \u00b7 " + Weakness,
+            (string Now, null) => Now,
+            (null, string Weakness) => Weakness + " \u00b7 Many can use Direct3D 11 instead",
+            _ => MissingText(),
+        };
+
+        public void Refresh() => Raise(null);
+
+        public void ForgetFailure()
+        {
+            Failure = null;
+            Refresh();
+        }
+
+        private async Task Install()
+        {
+            void Follow()
+            {
+                if (Owner.Output.Lines.Count == 0)
+                    return;
+
+                string Line = Owner.Output.Lines[Owner.Output.Lines.Count - 1];
+                if (!Line.StartsWith(Downloading, StringComparison.Ordinal))
+                    return;
+
+                Step = "Downloading " + Line.Substring(Downloading.Length).Replace(": ", " \u00b7 ");
+                Refresh();
+            }
+
+            Failure = null;
+            Step = "Asking GitHub for the newest " + Title;
+            Refresh();
+            Owner.Output.Lines.Changed += Follow;
+            try
+            {
+                Failure = await Setup.InstallSet(Title, Key);
+            }
+            finally
+            {
+                Owner.Output.Lines.Changed -= Follow;
+                Step = null;
                 Refresh();
             }
         }
@@ -396,6 +506,7 @@ namespace BrovanGUI.ViewModels
                 Raise(null);
                 AddProgramCommand.Refresh();
             };
+            Setup.Dxvk.PropertyChanged += (_, _) => Raise(null);
         }
 
         public SetupViewModel Setup { get; }
@@ -407,7 +518,7 @@ namespace BrovanGUI.ViewModels
         public int RequiredDone => (Setup.BrovanFound ? 1 : 0) + (FilesReady ? 1 : 0);
         public bool EmulatorCurrent => !Setup.BrovanFound;
         public bool FilesCurrent => Setup.BrovanFound && !FilesReady;
-        public bool DxvkActionable => Setup.BrovanFound && Setup.DxvkVersion == null && !Setup.InstallingDxvk;
+        public bool DxvkActionable => Setup.BrovanFound && !Setup.Dxvk.Installed && !Setup.Dxvk.Installing;
         public bool CopyActionable => FilesCurrent && !Setup.CopyingRegistry;
         public bool RuntimesActionable => Setup.BrovanFound && Setup.LicenseAccepted && !Setup.RuntimesReady;
         public bool RuntimesWaiting => !Setup.RuntimesReady && !RuntimesActionable;
@@ -422,7 +533,7 @@ namespace BrovanGUI.ViewModels
 
         public bool RegistryFailed => Setup.CopyRegistryProblem != null && !Setup.RegistryReady;
 
-        private bool ExtrasDone => Setup.HypervisorAvailable && Setup.DxvkVersion != null && (Setup.HostIsWindows || Setup.RuntimesReady);
+        private bool ExtrasDone => Setup.HypervisorAvailable && Setup.Dxvk.Installed && (Setup.HostIsWindows || Setup.RuntimesReady);
 
         public string ReadySummary => RequiredDone == RequiredSteps
             ? "Ready to go"
@@ -471,9 +582,7 @@ namespace BrovanGUI.ViewModels
             ? Setup.HypervisorName + " is on"
             : Setup.HypervisorProblem + " Programs still run, only slower.";
 
-        public string DxvkText => Setup.DxvkVersion != null
-            ? "DXVK " + Setup.DxvkVersion + " installed"
-            : "Runs most Direct3D games through Vulkan. Downloads from the DXVK releases on GitHub.";
+        public string DxvkText => Setup.Dxvk.Message ?? Setup.Dxvk.InstalledText ?? "Runs most Direct3D games through Vulkan. Downloads from the DXVK releases on GitHub.";
 
         private static string FoundText(string Executable)
         {

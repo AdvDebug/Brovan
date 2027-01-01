@@ -126,6 +126,9 @@
                                                         <Button Theme="{StaticResource KeyButton}" Classes="small" Command="{Binding InstallRuntimesCommand}" IsVisible="{Binding CanInstallRuntimes}">
                                                             <TextBlock Text="Install runtimes" Foreground="{DynamicResource OnAccent}" />
                                                         </Button>
+                                                        <Button Theme="{StaticResource KeyButton}" Classes="small" Command="{Binding GraphicsCommand}" IsVisible="{Binding GraphicsText, Converter={x:Static ObjectConverters.IsNotNull}}">
+                                                            <TextBlock Text="{Binding GraphicsText}" Foreground="{DynamicResource OnAccent}" />
+                                                        </Button>
                                                         <Button Theme="{StaticResource KeyButton}" Classes="grey small" Content="Try again" Command="{Binding RetryCommand}" />
                                                         <Button Theme="{StaticResource KeyButton}" Classes="grey small" Content="Save a report" Command="{Binding SaveReportCommand}" IsVisible="{Binding CanSaveReport}" />
                                                     </StackPanel>

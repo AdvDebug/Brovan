@@ -404,12 +404,12 @@ namespace BrovanGUI.ViewModels
             private set => Set(ref CrashValue, value);
         }
 
-        public void ShowCrash(RunRecord Run, RunListingOutcome? Outcome)
+        public void ShowCrash(RunRecord Run, RunListingOutcome? Outcome, string? Direct3D12)
         {
             if (Running || LastRun != Run)
                 return;
 
-            Crash = new CrashNotice(this, Owner, Run, Outcome, () => Crash = null);
+            Crash = new CrashNotice(this, Owner, Run, Outcome, Direct3D12, () => Crash = null);
             ShowingSettings = false;
         }
 
@@ -498,6 +498,13 @@ namespace BrovanGUI.ViewModels
         {
             Raise(nameof(ChangedText));
             Raise(nameof(BackendText));
+        }
+
+        public void Choose(string Key, string Value)
+        {
+            Model.Settings[Key] = Value;
+            Owner.Save();
+            RefreshRows();
         }
 
         public void RefreshRows()
@@ -757,7 +764,7 @@ namespace BrovanGUI.ViewModels
         private const string DllNotFound = "STATUS_DLL_NOT_FOUND";
         private const string Crashed = "The program crashed (";
 
-        public CrashNotice(ProfileViewModel Profile, MainViewModel Owner, RunRecord Run, RunListingOutcome? Outcome, Action Close)
+        public CrashNotice(ProfileViewModel Profile, MainViewModel Owner, RunRecord Run, RunListingOutcome? Outcome, string? Direct3D12, Action Close)
         {
             Title = Profile.Name + (Outcome?.Message != null ? " could not start" : Outcome?.Summary?.StartsWith(Crashed) == true ? " crashed" : " stopped by itself");
             string Summary = Outcome?.Message?.Trim() ?? Outcome?.Summary ?? "Brovan ended before it could record why";
@@ -778,12 +785,47 @@ namespace BrovanGUI.ViewModels
                 if (Owner.Setup.InstallRuntimesCommand.CanExecute(null))
                     Owner.Setup.InstallRuntimesCommand.Execute(null);
             });
+            switch (Direct3D12)
+            {
+                case "on":
+                    Reason += " Direct3D 12 was on.";
+                    OfferDirect3D12(Profile, "Try without Direct3D 12", "off");
+                    break;
+                case "needed":
+                    Reason += " It asked for Direct3D 12, which was off.";
+                    OfferDirect3D12(Profile, "Try with Direct3D 12", "on");
+                    break;
+                case "missing":
+                    Reason += " It asked for Direct3D 12, which needs VKD3D.";
+                    GraphicsText = Owner.Setup.Vkd3d.InstallText;
+                    GraphicsCommand = new RelayCommand(() =>
+                    {
+                        Owner.ShowSetupCommand.Execute(null);
+                        if (Owner.Setup.Vkd3d.InstallCommand.CanExecute(null))
+                            Owner.Setup.Vkd3d.InstallCommand.Execute(null);
+                    });
+                    break;
+            }
+
             if (Run.Session is string Session)
                 SaveReportCommand = new AsyncCommand(() => Owner.ExportRunReport(Session), Owner.ReportError);
         }
 
+        private void OfferDirect3D12(ProfileViewModel Profile, string Text, string Value)
+        {
+            GraphicsText = Text;
+            GraphicsCommand = new RelayCommand(() =>
+            {
+                Profile.Choose("graphics.d3d12", Value);
+                if (Profile.LaunchCommand.CanExecute(null))
+                    Profile.LaunchCommand.Execute(null);
+            });
+        }
+
         public string Title { get; }
         public string Reason { get; }
+        public string? GraphicsText { get; private set; }
+        public RelayCommand? GraphicsCommand { get; private set; }
         public bool CanInstallRuntimes { get; }
         public bool CanSaveReport => SaveReportCommand != null;
         public AsyncCommand RetryCommand { get; }

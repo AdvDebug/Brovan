@@ -317,6 +317,8 @@ namespace BrovanGUI.ViewModels
                 }
 
                 Page = value;
+                if (value == PageKind.Setup)
+                    _ = Setup.AskGraphicsCard();
                 Raise();
                 MarkCurrent();
                 Raise(nameof(CurrentPage));
@@ -462,6 +464,8 @@ namespace BrovanGUI.ViewModels
             }
             RefreshLibrary();
             Setup.Refresh();
+            if (IsSetupPage)
+                _ = Setup.AskGraphicsCard();
             RequestInstalledCatalog();
             SchemaLoad = LoadSchema();
             await SchemaLoad;
@@ -994,9 +998,9 @@ namespace BrovanGUI.ViewModels
 
                 Run.Outcome = Found.Outcome?.Summary ?? "Ended before Brovan recorded why";
                 Profile.RunDescribed();
-                if (!Run.Stopped && (Found.Outcome?.Crashed ?? Run.ExitCode != 0))
+                if (!Run.Stopped && (Found.LackedDirect3D12 || (Found.Outcome?.Crashed ?? Run.ExitCode != 0)))
                 {
-                    Profile.ShowCrash(Run, Found.Outcome);
+                    Profile.ShowCrash(Run, Found.Outcome, Found.Direct3D12);
                     if (Found.Outcome?.Message != null && !Profile.IsDiscarded)
                         SelectedProfile = Profile;
                 }
@@ -1189,7 +1193,7 @@ namespace BrovanGUI.ViewModels
             return null;
         }
 
-        public Task<int> RunTool(string Title, IReadOnlyList<string> Arguments)
+        public Task<int> RunTool(string Title, IReadOnlyList<string> Arguments, bool ShowOutput = true)
         {
             if (BrovanExecutable == null)
                 return Task.FromResult(-1);
@@ -1201,7 +1205,7 @@ namespace BrovanGUI.ViewModels
             }
 
             TaskCompletionSource<int> Done = new TaskCompletionSource<int>();
-            Output.IsOpen = true;
+            Output.IsOpen |= ShowOutput;
             Tool = StartBrovan(BrovanExecutable, Arguments, string.Empty, Code =>
             {
                 Tool = null;

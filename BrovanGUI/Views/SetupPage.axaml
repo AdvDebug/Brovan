@@ -5,6 +5,25 @@
              x:Class="BrovanGUI.Views.SetupPage"
              x:DataType="vm:SetupViewModel">
 
+    <UserControl.Resources>
+        <DataTemplate x:Key="RuntimeSetKeys" DataType="vm:RuntimeSetRow">
+            <Panel IsVisible="{Binding !Installing}">
+                <Button Theme="{StaticResource KeyButton}" Classes="small" Command="{Binding InstallCommand}" IsVisible="{Binding OffersInstall}">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Path Classes="icon onaccent" Width="14" MaxHeight="14" Data="{StaticResource IconDownload}" />
+                        <TextBlock Text="{Binding InstallText}" Foreground="{DynamicResource OnAccent}" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+                <Button Classes="quiet" Command="{Binding InstallCommand}" IsVisible="{Binding !OffersInstall}" ToolTip.Tip="{Binding QuietTip}">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Path Classes="icon" Width="14" MaxHeight="14" Data="{StaticResource IconDownload}" />
+                        <TextBlock Text="{Binding QuietText}" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+            </Panel>
+        </DataTemplate>
+    </UserControl.Resources>
+
     <DockPanel>
         <Border x:Name="Bar" DockPanel.Dock="Top" Classes="topbar">
             <StackPanel Orientation="Horizontal" Spacing="12">
@@ -73,23 +92,10 @@
                     <views:Section Header="For games">
                         <StackPanel>
                             <views:SettingCard Header="Hardware acceleration" Description="{Binding HypervisorDescription}" Status="{Binding HypervisorStatus}" />
-                            <views:SettingCard Header="Direct3D games" Description="{Binding DxvkDescription}" Status="{Binding DxvkStatus}">
-                                <Panel>
-                                    <Button Theme="{StaticResource KeyButton}" Classes="small" Command="{Binding InstallDxvkCommand}" IsVisible="{Binding !DxvkInstalled}">
-                                        <StackPanel Orientation="Horizontal" Spacing="8">
-                                            <Path Classes="icon onaccent" Width="14" MaxHeight="14" Data="{StaticResource IconDownload}" />
-                                            <TextBlock Text="Install DXVK" Foreground="{DynamicResource OnAccent}" VerticalAlignment="Center" />
-                                        </StackPanel>
-                                    </Button>
-                                    <Button Classes="quiet" Command="{Binding InstallDxvkCommand}" IsVisible="{Binding DxvkInstalled}"
-                                            ToolTip.Tip="Download the newest DXVK release and install it over this one">
-                                        <StackPanel Orientation="Horizontal" Spacing="8">
-                                            <Path Classes="icon" Width="14" MaxHeight="14" Data="{StaticResource IconDownload}" />
-                                            <TextBlock Text="Reinstall latest" VerticalAlignment="Center" />
-                                        </StackPanel>
-                                    </Button>
-                                </Panel>
-                            </views:SettingCard>
+                            <views:SettingCard Header="Direct3D 8 to 11 games" DataContext="{Binding Dxvk}" Description="{Binding Description}" Status="{Binding Status}"
+                                               Icon="{StaticResource IconGamepad}" Content="{Binding}" ContentTemplate="{StaticResource RuntimeSetKeys}" />
+                            <views:SettingCard Header="Direct3D 12 games" DataContext="{Binding Vkd3d}" Description="{Binding Description}" Status="{Binding Status}"
+                                               Icon="{StaticResource IconGamepad}" Content="{Binding}" ContentTemplate="{StaticResource RuntimeSetKeys}" />
                             <views:SettingCard Header="Visual C++ runtimes" Description="{Binding RuntimesDescription}" Status="{Binding RuntimesStatus}"
                                                IsVisible="{Binding HostIsLinux}">
                                 <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding InstallRuntimesCommand}" Content="Install" IsVisible="{Binding !RuntimesReady}" />

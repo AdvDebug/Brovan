@@ -182,6 +182,9 @@
                                         <Path Name="PART_StatusCheck" Data="{DynamicResource IconCheck}" Width="12" Height="8.3" Stretch="Uniform"
                                               Stroke="{DynamicResource Good}" StrokeThickness="2.5" StrokeLineCap="Flat" StrokeJoin="Miter"
                                               HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="False" />
+                                        <Path Name="PART_StatusIcon" Data="{TemplateBinding Icon}" Width="16" MaxHeight="16" Stretch="Uniform"
+                                              Stroke="{DynamicResource TextSecondary}" StrokeThickness="1.75" StrokeLineCap="Flat" StrokeJoin="Miter"
+                                              HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="False" />
                                         <TextBlock Name="PART_StatusAlert" Text="!" FontSize="16" FontWeight="Bold"
                                                    HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="False" />
                                     </Panel>
@@ -204,6 +207,15 @@
                     </ControlTemplate>
                 </Setter>
                 <Style Selector="^:changed /template/ Border#PART_Bar">
+                    <Setter Property="IsVisible" Value="True" />
+                </Style>
+                <Style Selector="^:icon /template/ Panel#PART_Status">
+                    <Setter Property="IsVisible" Value="True" />
+                </Style>
+                <Style Selector="^:icon /template/ views|StepBorder#PART_StatusFill">
+                    <Setter Property="Fill" Value="{DynamicResource BgSelected}" />
+                </Style>
+                <Style Selector="^:icon /template/ Path#PART_StatusIcon">
                     <Setter Property="IsVisible" Value="True" />
                 </Style>
                 <Style Selector="^:good /template/ Panel#PART_Status">

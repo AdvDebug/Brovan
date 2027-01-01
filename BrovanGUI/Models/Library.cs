@@ -74,7 +74,11 @@ namespace BrovanGUI.Models
     public sealed class RunListing
     {
         public string? Session { get; set; }
+        public string? Direct3D12 { get; set; }
         public RunListingOutcome? Outcome { get; set; }
+
+        [JsonIgnore]
+        public bool LackedDirect3D12 => Outcome?.Clean != true && Direct3D12 is "needed" or "missing";
     }
 
     public sealed class RunListingOutcome
@@ -97,6 +101,7 @@ namespace BrovanGUI.Models
     [JsonSerializable(typeof(LibraryDocument))]
     [JsonSerializable(typeof(InstalledCatalog))]
     [JsonSerializable(typeof(List<RunListing>))]
+    [JsonSerializable(typeof(Direct3DState))]
     internal sealed partial class LibraryJsonContext : JsonSerializerContext
     {
     }

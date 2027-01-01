@@ -22,9 +22,13 @@ namespace BrovanGUI.Views
         public static readonly StyledProperty<string?> NoteProperty =
             AvaloniaProperty.Register<SettingCard, string?>(nameof(Note));
 
+        public static readonly StyledProperty<Geometry?> IconProperty =
+            AvaloniaProperty.Register<SettingCard, Geometry?>(nameof(Icon));
+
         static SettingCard()
         {
             StatusProperty.Changed.AddClassHandler<SettingCard>((Card, _) => Card.UpdateStatusClasses());
+            IconProperty.Changed.AddClassHandler<SettingCard>((Card, _) => Card.UpdateStatusClasses());
             IsChangedProperty.Changed.AddClassHandler<SettingCard>((Card, _) => Card.PseudoClasses.Set(":changed", Card.IsChanged));
         }
 
@@ -58,8 +62,15 @@ namespace BrovanGUI.Views
             set => SetValue(NoteProperty, value);
         }
 
+        public Geometry? Icon
+        {
+            get => GetValue(IconProperty);
+            set => SetValue(IconProperty, value);
+        }
+
         private void UpdateStatusClasses()
         {
+            PseudoClasses.Set(":icon", Icon != null && Status == StatusKind.None);
             PseudoClasses.Set(":good", Status == StatusKind.Good);
             PseudoClasses.Set(":warn", Status == StatusKind.Warn);
             PseudoClasses.Set(":bad", Status == StatusKind.Bad);
@@ -80,9 +91,6 @@ namespace BrovanGUI.Views
         public static readonly StyledProperty<bool> IsCurrentProperty =
             AvaloniaProperty.Register<StepCard, bool>(nameof(IsCurrent));
 
-        public static readonly StyledProperty<Geometry?> IconProperty =
-            AvaloniaProperty.Register<StepCard, Geometry?>(nameof(Icon));
-
         public static readonly StyledProperty<object?> DetailProperty =
             AvaloniaProperty.Register<StepCard, object?>(nameof(Detail));
 
@@ -91,7 +99,6 @@ namespace BrovanGUI.Views
             IsDoneProperty.Changed.AddClassHandler<StepCard>((Card, _) => Card.PseudoClasses.Set(":done", Card.IsDone));
             IsProblemProperty.Changed.AddClassHandler<StepCard>((Card, _) => Card.PseudoClasses.Set(":problem", Card.IsProblem));
             IsCurrentProperty.Changed.AddClassHandler<StepCard>((Card, _) => Card.PseudoClasses.Set(":current", Card.IsCurrent));
-            IconProperty.Changed.AddClassHandler<StepCard>((Card, _) => Card.PseudoClasses.Set(":icon", Card.Icon != null));
             DetailProperty.Changed.AddClassHandler<StepCard>((Card, _) => Card.PseudoClasses.Set(":detail", Card.Detail != null));
         }
 
@@ -117,12 +124,6 @@ namespace BrovanGUI.Views
         {
             get => GetValue(IsCurrentProperty);
             set => SetValue(IsCurrentProperty, value);
-        }
-
-        public Geometry? Icon
-        {
-            get => GetValue(IconProperty);
-            set => SetValue(IconProperty, value);
         }
 
         public object? Detail

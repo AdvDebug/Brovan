@@ -143,14 +143,14 @@
                         </views:StepCard>
 
                         <views:StepCard Icon="{StaticResource IconGamepad}" Header="Direct3D games" Description="{Binding DxvkText}"
-                                        IsDone="{Binding Setup.DxvkVersion, Converter={x:Static ObjectConverters.IsNotNull}}">
+                                        IsDone="{Binding Setup.Dxvk.Installed}">
                             <Panel>
                                 <TextBlock Classes="waiting" Text="After step 1" IsVisible="{Binding EmulatorCurrent}" />
-                                <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding Setup.InstallingDxvk}">
+                                <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding Setup.Dxvk.Installing}">
                                     <Path Classes="spinner" VerticalAlignment="Center" />
                                     <TextBlock Classes="waiting" Text="Installing&#8230;" />
                                 </StackPanel>
-                                <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding Setup.InstallDxvkCommand}" IsVisible="{Binding DxvkActionable}"
+                                <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding Setup.Dxvk.InstallCommand}" IsVisible="{Binding DxvkActionable}"
                                         ToolTip.Tip="{Binding BusyTip}" ToolTip.ShowOnDisabled="True">
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <Path Classes="icon" Width="13" MaxHeight="13" Data="{StaticResource IconDownload}" />

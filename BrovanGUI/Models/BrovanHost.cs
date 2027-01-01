@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json.Serialization;
 using Microsoft.Win32.SafeHandles;
 
 namespace BrovanGUI.Models
@@ -14,7 +15,33 @@ namespace BrovanGUI.Models
         public bool Runtimes;
         public bool Registry;
         public string? DxvkVersion;
+        public string? Vkd3dVersion;
         public bool HostIsWindows = OperatingSystem.IsWindows();
+    }
+
+    public sealed class Direct3DState
+    {
+        private const string FullLevel = "12_0";
+
+        public string? Card { get; set; }
+        public string? Level { get; set; }
+        public bool? BigHeap { get; set; }
+
+        [JsonIgnore]
+        public string? Problem
+        {
+            get
+            {
+                if (Card == null)
+                    return "They need a graphics driver with Vulkan 1.3, and none was found";
+
+                string Name = string.Join(' ', Card.Replace("(R)", " ").Replace("(TM)", " ").Split(' ', StringSplitOptions.RemoveEmptyEntries));
+                if (Level == null)
+                    return "The driver of your " + Name + " cannot run them";
+
+                return Level != FullLevel || BigHeap == false ? "The driver of your " + Name + " lacks what many of them need" : null;
+            }
+        }
     }
 
     public static class BrovanHost
@@ -60,20 +87,24 @@ namespace BrovanGUI.Models
                     && (State.HostIsWindows || State.Registry)
                     && (!System.IO.Directory.Exists(SystemRoot) || File.Exists(Path.Combine(SystemRoot, "layout")));
 
-                string VersionFile = Path.Combine(Directory, "dxvk.version");
-                if (File.Exists(VersionFile))
-                {
-                    try
-                    {
-                        State.DxvkVersion = File.ReadAllText(VersionFile).Trim();
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                State.DxvkVersion = ReadVersion(Directory, "dxvk");
+                State.Vkd3dVersion = ReadVersion(Directory, "vkd3d");
             }
 
             return State;
+        }
+
+        private static string? ReadVersion(string Directory, string Set)
+        {
+            string VersionFile = Path.Combine(Directory, Set + ".version");
+            try
+            {
+                return File.Exists(VersionFile) && File.Exists(Path.Combine(Directory, Set + ".files")) ? File.ReadAllText(VersionFile).Trim() : null;
+            }
+            catch (Exception Error) when (Error is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
         }
 
         public static string ShortPath(string Full)
