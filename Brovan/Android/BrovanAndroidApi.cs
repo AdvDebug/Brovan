@@ -759,7 +759,7 @@ namespace Brovan.Android
             if (Volatile.Read(ref _running) != 0)
                 return StatusAlreadyRunning;
 
-            bool installed = DxvkImporter.Import(AppContext.BaseDirectory,
+            bool installed = RuntimeSetImporter.Import(AppContext.BaseDirectory, RuntimeSet.Dxvk,
                 version == null ? null : Marshal.PtrToStringUTF8((IntPtr)version),
                 message => AndroidLog.Write(AndroidNative.LogInfo, message), ReportInstallProgress);
 

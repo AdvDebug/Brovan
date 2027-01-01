@@ -125,10 +125,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         {
             Volatile.Write(ref Current, null);
 
-            HashSet<string> Names = DxvkImporter.ReadInstalledNames(AppContext.BaseDirectory);
+            HashSet<string> Names = RuntimeSetImporter.ReadInstalledNames(AppContext.BaseDirectory, RuntimeSet.Dxvk);
             if (Names == null)
             {
-                if (DxvkImporter.IsInstalled(AppContext.BaseDirectory))
+                if (RuntimeSetImporter.HasVersion(AppContext.BaseDirectory, RuntimeSet.Dxvk))
                     Utils.LogError("[-] DXVK is installed without dxvk.files, so its DLLs in VirtualFS System32 load in every process. Run --install-dxvk to write the list.");
                 return;
             }

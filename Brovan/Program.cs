@@ -131,6 +131,8 @@ namespace Brovan
             Console.WriteLine("                    Download a DXVK release from GitHub into the emulated System32 and SysWOW64,");
             Console.WriteLine("                    then exit. Direct3D 8 to 11 programs are translated to Vulkan through it.");
             Console.WriteLine("                    Defaults to the newest release; pass a release tag such as v2.7.1 to pin one.");
+            Console.WriteLine("  --install-graphics=<dxvk|vkd3d>[@<tag>]");
+            Console.WriteLine("                    The same for DXVK or for VKD3D, which translates Direct3D 12 and needs DXVK.");
             Console.WriteLine("  --windows-iso <p> Use a local ISO/WIM/ESD or a direct URL instead of asking Microsoft for a link.");
             Console.WriteLine("  --windows-image <n>");
             Console.WriteLine("                    Edition index inside the installation image. Defaults to 1.");
@@ -262,8 +264,8 @@ namespace Brovan
         {
             bool Requested = false;
             bool RuntimesOnly = false;
-            bool DxvkRequested = false;
-            string DxvkVersion = null;
+            RuntimeSet GraphicsSet = null;
+            string GraphicsVersion = null;
             WindowsSetupOptions Options = new WindowsSetupOptions();
 
             for (int i = 0; i < args.Length; i++)
@@ -275,11 +277,19 @@ namespace Brovan
                 else if (Arg == "--install-runtimes")
                     RuntimesOnly = true;
                 else if (Arg == "--install-dxvk")
-                    DxvkRequested = true;
+                    GraphicsSet = RuntimeSet.Dxvk;
                 else if (Arg.StartsWith("--install-dxvk=", StringComparison.Ordinal))
+                    (GraphicsSet, GraphicsVersion) = (RuntimeSet.Dxvk, Arg.Substring("--install-dxvk=".Length));
+                else if (Arg.StartsWith("--install-graphics=", StringComparison.Ordinal))
                 {
-                    DxvkRequested = true;
-                    DxvkVersion = Arg.Substring("--install-dxvk=".Length);
+                    string[] Named = Arg.Substring("--install-graphics=".Length).Split('@', 2);
+                    GraphicsSet = RuntimeSet.Named(Named[0]);
+                    GraphicsVersion = Named.Length > 1 ? Named[1] : null;
+                    if (GraphicsSet == null)
+                    {
+                        Console.Error.WriteLine($"[-] There is no graphics runtime named {Named[0]}. Use dxvk or vkd3d.");
+                        Environment.Exit(1);
+                    }
                 }
                 else if (Arg == "--windows-iso" && i + 1 < args.Length)
                     Options.Media = args[++i];
@@ -291,7 +301,7 @@ namespace Brovan
                     int.TryParse(Arg.Substring("--windows-image=".Length), out Options.ImageIndex);
             }
 
-            if (!Requested && !RuntimesOnly && !DxvkRequested)
+            if (!Requested && !RuntimesOnly && GraphicsSet == null)
                 return false;
 
             DiagnosticLog.BeginTool("install");
@@ -303,8 +313,8 @@ namespace Brovan
             else if (RuntimesOnly)
                 Installed = WindowsSetup.InstallRuntimes(AppContext.BaseDirectory, Message => PrintHighlight(Message));
 
-            if (DxvkRequested && Installed)
-                Installed = DxvkImporter.Import(AppContext.BaseDirectory, DxvkVersion, Message => PrintHighlight(Message));
+            if (GraphicsSet != null && Installed)
+                Installed = RuntimeSetImporter.Import(AppContext.BaseDirectory, GraphicsSet, GraphicsVersion, Message => PrintHighlight(Message));
 
             Environment.Exit(Installed ? 0 : 1);
             return true;

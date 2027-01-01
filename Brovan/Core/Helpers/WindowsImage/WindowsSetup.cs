@@ -118,12 +118,13 @@ namespace Brovan.Core.Helpers.WindowsImage
         }
 
         // An import deletes and rewrites files that a running guest has open or mapped.
-        private static bool GuestsAreRunning(string BaseDirectory, Action<string> Report)
+        internal static bool GuestsAreRunning(string BaseDirectory, Action<string> Report)
         {
             if (!GuestSession.HasLiveGuests(BaseDirectory, out string Session))
                 return false;
 
-            Report($"[-] A program is still running from this Brovan folder (session {Session}). Close it, then try again.");
+            Utils.LogError($"[-] Nothing is installed while the guests of session {Session} run.");
+            Report("[-] A program is still running from this Brovan folder. Close it, then try again.");
             return true;
         }
 

@@ -97,6 +97,7 @@ Bug reports, fixes and new system calls are all welcome. [CONTRIBUTING.md](CONTR
 - [Unicorn Engine](https://github.com/unicorn-engine/unicorn) for the core emulator.
 - [FEX](https://github.com/FEX-Emu/FEX) for the fast CPU engine on Android.
 - [DXVK](https://github.com/doitsujin/dxvk) for Direct3D on top of Vulkan.
+- [VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton) for Direct3D 12 on top of Vulkan.
 - [Mesa](https://www.mesa3d.org) for Zink, which gives Windows programs OpenGL.
 - [clvk](https://github.com/kpet/clvk) and [clspv](https://github.com/google/clspv) for OpenCL, built with [LLVM](https://github.com/llvm/llvm-project), [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) and [SPIRV-LLVM-Translator](https://github.com/KhronosGroup/SPIRV-LLVM-Translator).
 

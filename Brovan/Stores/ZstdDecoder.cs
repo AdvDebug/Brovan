@@ -178,7 +178,13 @@ namespace Brovan.Stores
         public static void Decode(ReadOnlySpan<byte> frame, Span<byte> output)
         {
             ZstdDecoder decoder = _cached ??= new ZstdDecoder();
-            decoder.Run(frame, output);
+            decoder.Run(frame, output, true);
+        }
+
+        public static int DecodeUpTo(ReadOnlySpan<byte> frame, Span<byte> output)
+        {
+            ZstdDecoder decoder = _cached ??= new ZstdDecoder();
+            return decoder.Run(frame, output, false);
         }
 
         private static int HighBit(uint value) => 31 - BitOperations.LeadingZeroCount(value);
@@ -189,7 +195,7 @@ namespace Brovan.Stores
                 throw new InvalidDataException("A zstd frame ends early.");
         }
 
-        private void Run(ReadOnlySpan<byte> frame, Span<byte> output)
+        private int Run(ReadOnlySpan<byte> frame, Span<byte> output, bool exact)
         {
             Need(frame, 5);
             if (BinaryPrimitives.ReadUInt32LittleEndian(frame) != Magic)
@@ -225,7 +231,7 @@ namespace Brovan.Stores
                     contentSize = contentSize << 8 | frame[p + i];
                 if (contentSizeBytes == 2)
                     contentSize += 256;
-                if (contentSize != (ulong)output.Length)
+                if (exact ? contentSize != (ulong)output.Length : contentSize > (ulong)output.Length)
                     throw new InvalidDataException("The zstd frame has another size.");
                 p += contentSizeBytes;
             }
@@ -287,8 +293,9 @@ namespace Brovan.Stores
                 p += 4;
             if (p != frame.Length)
                 throw new InvalidDataException("The zstd frame does not end where its data ends.");
-            if (position != output.Length)
+            if (exact && position != output.Length)
                 throw new InvalidDataException("The zstd frame is shorter than its size.");
+            return position;
         }
 
         private void DecodeBlock(ReadOnlySpan<byte> block, Span<byte> output, ref int position)

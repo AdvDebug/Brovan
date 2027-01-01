@@ -241,6 +241,9 @@ namespace Brovan.Core.Settings
         // Learned Direct3D picks. The same in every profile, because a record outlives the run that stored it.
         public static int Direct3DPicks => 256;
 
+        // One DXVK or VKD3D release, unpacked. The same in every profile, because a smaller one would refuse a release.
+        public static int RuntimeSetBytes => 128 << 20;
+
         // Images of a program's own folder read at start to find what it imports.
         public static int ImportWalkImages => 64;
 
