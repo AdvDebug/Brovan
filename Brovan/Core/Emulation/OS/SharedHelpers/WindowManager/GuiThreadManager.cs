@@ -402,7 +402,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (_disposed)
                 return;
 
-            TopLevelFrame present = frame;
+            TopLevelFrame present = GuestDisplay.ToHost(frame);
             present.HostGeometryStale = HostEventQueue.IsGeometryPending(frame.Window, frame.MoveRevision, frame.SizeRevision);
 
             lock (_presentSync)
@@ -1694,7 +1694,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     host.SetEnabled(frame.Enabled);
 
                 if (!baseline.HasShapeOf(frame))
-                    host.SetShape(frame.Shape, frame.ShapeX, frame.ShapeY);
+                {
+                    if (GuestDisplay.Scaled)
+                        host.SetShape(GuestDisplay.ToHost(frame.Shape, frame.ShapeX, frame.ShapeY), 0, 0);
+                    else
+                        host.SetShape(frame.Shape, frame.ShapeX, frame.ShapeY);
+                }
 
                 if (baseline.Owner != frame.Owner)
                     host.SetOwner(frame.Owner != 0 ? EnsureHostWindow(frame.Owner, 1) : null);

@@ -49,6 +49,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             _stats = new PeriodicStats("BROVAN_BACKING_STORE_STATS", "Backing store stats:", Describe, StatsInterval);
         }
 
+        internal static bool Available => !Disabled;
+
         public bool Enabled => !Disabled;
 
         // Set when a reserve did not fit, cleared when bytes come back or a window is shown or resized.
@@ -62,6 +64,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 if (!_freeRoom(keep))
                 {
+                    // Nothing else draws a scaled window right, so one of ordinary size may go past the budget.
+                    if (GuestDisplay.Scaled && bytes <= BytesFor(HostDisplayMetrics.ScreenWidth, HostDisplayMetrics.ScreenHeight)
+                        && _reservedBytes + bytes <= (long)MemoryBudget.ScaledStoreBytes)
+                    {
+                        break;
+                    }
+
                     Refuse();
                     return false;
                 }
@@ -260,6 +269,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public void EndHold()
         {
             _held = false;
+            ShowAgain();
+        }
+
+        public void ShowAgain()
+        {
             foreach (GdiClipRect rect in _valid)
                 AddDirty(rect);
 

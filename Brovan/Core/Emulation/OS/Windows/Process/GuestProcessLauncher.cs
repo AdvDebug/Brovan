@@ -1,6 +1,7 @@
 ﻿using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
@@ -1633,6 +1634,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             if (SharedHelpers.GuiThreadManager.ShowFrameBadge)
                 Arguments.Add("--show-fps");
+
+            if (BrovVulkWsi.RenderScale < 1f)
+            {
+                Arguments.Add($"--render-scale={BrovVulkWsi.RenderScale.ToString(CultureInfo.InvariantCulture)}");
+                Arguments.Add($"--upscaler={BrovVulkWsi.Filter.ToString().ToLowerInvariant()}");
+            }
 
             if (Direct3DRuntimeChoice.Requested != Direct3DRuntime.Auto)
                 Arguments.Add($"--set=graphics.d3d={Direct3DRuntimeChoice.Requested.ToString().ToLowerInvariant()}");

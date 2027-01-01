@@ -94,6 +94,7 @@ namespace BrovanGUI.Models
     {
         public string? Session { get; set; }
         public string? Direct3D12 { get; set; }
+        public string? RenderScale { get; set; }
         public RunListingOutcome? Outcome { get; set; }
 
         [JsonIgnore]

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Brovan.Core.Emulation.OS.SharedHelpers;
 using Brovan.Core.Settings;
 using static Brovan.Core.Emulation.OS.Windows.BrovVulkConstants;
 using static Brovan.Core.Emulation.OS.Windows.BrovVulkLayout;
@@ -313,6 +314,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private void ForgetQueues(IntPtr device)
         {
+            _families.Remove(device);
             foreach (var entry in _queues)
                 if (entry.Value.Device == device)
                     _queues.Remove(entry.Key);
@@ -384,7 +386,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         private static readonly bool Stats = Environment.GetEnvironmentVariable("BROVVULK_UPSCALE_STATS") == "1";
         internal static UpscaleFilter Filter { get; set; }
-        internal static bool Spatial => Brovan.Android.AndroidHost.IsActive && Filter != UpscaleFilter.Auto;
+        internal static bool Spatial => Brovan.Android.AndroidHost.IsActive ? Filter != UpscaleFilter.Auto : GuestDisplay.Scaled;
         private readonly Dictionary<IntPtr, (IntPtr Device, uint Family)> _queues = new();
         private readonly HashSet<IntPtr> _proxies = new();
         private long _imageBytes;
@@ -413,6 +415,43 @@ namespace Brovan.Core.Emulation.OS.Windows
             return family;
         }
 
+        private readonly Dictionary<IntPtr, List<uint>> _families = new();
+
+        internal void NoteDevice(IntPtr device, IntPtr create)
+        {
+            if (!Spatial)
+                return;
+            List<uint> families = new();
+            uint count = *(uint*)(create + MemberOffset["VkDeviceCreateInfo.queueCreateInfoCount"]);
+            IntPtr queue = *(IntPtr*)(create + MemberOffset["VkDeviceCreateInfo.pQueueCreateInfos"]);
+            for (uint i = 0; i < count; i++, queue += StructSize["VkDeviceQueueCreateInfo"])
+            {
+                if (*(uint*)(queue + MemberOffset["VkDeviceQueueCreateInfo.flags"]) != 0)
+                    return;
+                families.Add(*(uint*)(queue + MemberOffset["VkDeviceQueueCreateInfo.queueFamilyIndex"]));
+            }
+            _families[device] = families;
+        }
+
+        private uint PresentFamily(IntPtr device, IntPtr physical, IntPtr surface)
+        {
+            if (!_families.TryGetValue(device, out List<uint> created))
+                return uint.MaxValue;
+            uint[] flags = VulkanStandIns.Gaps(physical).QueueFamilies;
+            foreach (uint family in created)
+            {
+                uint supported = 0;
+                if (family >= flags.Length || (flags[family] & VK_QUEUE_GRAPHICS_BIT) == 0)
+                    continue;
+                if (BrovVulkApi.vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, (IntPtr)(&supported)) != VK_SUCCESS)
+                    return uint.MaxValue;
+                if (supported != 0)
+                    return family;
+            }
+            return uint.MaxValue;
+        }
+
+        // An Android surface offers inherit alone.
         private static bool CanScale(SurfaceState state, byte* caps)
         {
             uint width = *(uint*)(caps + CapsCurrentExtent + ExtentWidth);
@@ -435,6 +474,31 @@ namespace Brovan.Core.Emulation.OS.Windows
                 SpatialAxis(*(uint*)(caps + CapsCurrentExtent + ExtentHeight), RenderScale));
         }
 
+        // A program compares the surface with its window.
+        private static void ShowGuestExtent(byte* caps)
+        {
+            uint width = *(uint*)(caps + CapsCurrentExtent + ExtentWidth);
+            uint height = *(uint*)(caps + CapsCurrentExtent + ExtentHeight);
+            if (width != uint.MaxValue && height != uint.MaxValue)
+                SetExtent(caps, (uint)GuestDisplay.ToGuestX((int)width), (uint)GuestDisplay.ToGuestY((int)height));
+        }
+
+        internal static void ShowGuestRectangles(IntPtr rectangles, uint count)
+        {
+            if (!GuestDisplay.Scaled)
+                return;
+
+            // VkRect2D has the layout of an x, a y, a width and a height.
+            int* values = (int*)rectangles;
+            for (uint i = 0; i < count; i++, values += 4)
+            {
+                values[0] = GuestDisplay.ToGuestX(values[0]);
+                values[1] = GuestDisplay.ToGuestY(values[1]);
+                values[2] = GuestDisplay.ToGuestX(values[2]);
+                values[3] = GuestDisplay.ToGuestY(values[3]);
+            }
+        }
+
         private static void SetExtent(byte* caps, uint width, uint height)
         {
             *(uint*)(caps + CapsCurrentExtent + ExtentWidth) = *(uint*)(caps + CapsMinImageExtent + ExtentWidth) =
@@ -451,7 +515,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             uint outputHeight = *(uint*)(caps + CapsCurrentExtent + ExtentHeight);
             if (width == 0 || height == 0 || outputWidth is 0 or uint.MaxValue || outputHeight is 0 or uint.MaxValue)
                 return null;
-            if (width >= outputWidth || height >= outputHeight)
+            if (GuestDisplay.Scaled ? width == outputWidth && height == outputHeight : width >= outputWidth || height >= outputHeight)
                 return null;
             *(uint*)(info + SwapImageExtent + ExtentWidth) = outputWidth;
             *(uint*)(info + SwapImageExtent + ExtentHeight) = outputHeight;
@@ -523,6 +587,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
             _scaleRefused = true;
             Brovan.Core.Helpers.Utils.LogError($"[BrovVulk] The picture of this program cannot be enlarged ({reason}).");
+            System.Threading.ThreadPool.UnsafeQueueUserWorkItem(static why => Brovan.Core.Helpers.DiagnosticLog.Note(GuestDisplay.RunFact, why), reason, false);
         }
 
         internal void ReleaseImages(IntPtr info)
@@ -678,7 +743,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             byte* caps = (byte*)capabilities;
             if (Spatial && Stats)
                 Console.Error.WriteLine($"[upscale] surface {*(uint*)(caps + CapsCurrentExtent + ExtentWidth)}x{*(uint*)(caps + CapsCurrentExtent + ExtentHeight)}");
-            if (Filter != UpscaleFilter.Auto && CanScale(state, caps))
+            if (!Brovan.Android.AndroidHost.IsActive)
+            {
+                if (GuestDisplay.Scaled)
+                    ShowGuestExtent(caps);
+            }
+            else if (Filter != UpscaleFilter.Auto && CanScale(state, caps))
                 ScaleSurface(caps);
             else
                 ScaleCurrentExtent(caps);
@@ -763,7 +833,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (BrovVulkApi.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(described.PhysicalDevice, surface, (IntPtr)caps) >= 0)
             {
                 ClampImageCount(info, caps);
-                if (Spatial && CanScale(described, caps))
+                if (GuestDisplay.Scaled)
+                    upscale = PlanUpscale(device, PresentFamily(device, physicalDevice, surface), info, caps);
+                else if (Brovan.Android.AndroidHost.IsActive && Filter != UpscaleFilter.Auto && CanScale(described, caps))
                     upscale = PlanUpscale(device, described.PresentFamily, info, caps);
                 if (upscale == null)
                     ClampImageExtent(info, caps);
@@ -941,7 +1013,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             state ??= new SurfaceState();
             state.PhysicalDevice = physicalDevice;
-            if (Spatial)
+            if (Spatial && Brovan.Android.AndroidHost.IsActive)
                 state.PresentFamily = FindPresentFamily(physicalDevice, surface);
             state.Formats = QueryFormats(physicalDevice, surface);
             state.PresentModes = QueryPresentModes(physicalDevice, surface);

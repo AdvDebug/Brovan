@@ -29,6 +29,7 @@ namespace Brovan.Core.Helpers
         public string Image { get; set; }
         public bool Running { get; set; }
         public string Direct3D12 { get; set; }
+        public string RenderScale { get; set; }
         public RunOutcomeRecord Outcome { get; set; }
     }
 
@@ -96,6 +97,7 @@ namespace Brovan.Core.Helpers
                     Guest = Facts.GetValueOrDefault("guest"),
                     Image = Facts.GetValueOrDefault("image"),
                     Direct3D12 = Facts.GetValueOrDefault("direct3d12"),
+                    RenderScale = Facts.GetValueOrDefault("render-scale"),
                     Outcome = Facts.TryGetValue("end", out string Kind) ? new RunOutcomeRecord
                     {
                         Kind = Kind,

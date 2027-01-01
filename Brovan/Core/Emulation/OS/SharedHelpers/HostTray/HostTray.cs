@@ -80,7 +80,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         internal static bool TryGetArea(out int Left, out int Top, out int Right, out int Bottom)
         {
             (Left, Top, Right, Bottom) = (0, 0, 0, 0);
-            return GeneralHelper.IsWindows && !Volatile.Read(ref _ended) && WindowsTray.TryGetArea(out Left, out Top, out Right, out Bottom);
+            if (!GeneralHelper.IsWindows || Volatile.Read(ref _ended) || !WindowsTray.TryGetArea(out Left, out Top, out Right, out Bottom))
+                return false;
+
+            (Left, Top) = (GuestDisplay.ToGuestX(Left), GuestDisplay.ToGuestY(Top));
+            (Right, Bottom) = (GuestDisplay.ToGuestX(Right), GuestDisplay.ToGuestY(Bottom));
+            return true;
         }
 
         // 0 when the host is too far behind.

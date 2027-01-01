@@ -324,6 +324,8 @@ namespace Brovan.Core.Settings
         // Host-side pixels of the top-level windows of one process.
         public static ulong BackingStoreBytes { get; private set; }
 
+        public static ulong ScaledStoreBytes { get; private set; }
+
         // The frames that one process has in session memory, for the windows that another process shows.
         public static ulong ForeignFrameBytes { get; private set; }
 
@@ -470,6 +472,7 @@ namespace Brovan.Core.Settings
             HostTopLevels = GeneralHelper.IsWindows ? int.MaxValue : (int)Pick(Off: 4096, Minimal: 2048, Medium: 512, High: 256, Aggressive: 128);
             ChildSurfaces = (int)Pick(Off: 256, Minimal: 128, Medium: 64, High: 32, Aggressive: 16);
             BackingStoreBytes = Megabytes(Pick(Off: 1024, Minimal: 512, Medium: 256, High: 128, Aggressive: 64));
+            ScaledStoreBytes = Megabytes(Pick(Off: 2048, Minimal: 1024, Medium: 384, High: 192, Aggressive: 96));
             ForeignFrameBytes = Megabytes(Pick(Off: 512, Minimal: 384, Medium: 256, High: 128, Aggressive: 64));
             SentMessageBytes = Megabytes(Pick(Off: 256, Minimal: 192, Medium: 128, High: 64, Aggressive: 32));
             QueuedBlitBytes = (long)Megabytes(Pick(Off: 24, Minimal: 24, Medium: 16, High: 8, Aggressive: 8));

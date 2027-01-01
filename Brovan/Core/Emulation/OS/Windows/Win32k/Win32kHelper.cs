@@ -9974,6 +9974,16 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             int X = (short)(Event.LParam & 0xFFFF) + OriginX;
             int Y = (short)((Event.LParam >> 16) & 0xFFFF) + OriginY;
             WinWindow Through = Event.Injected ? null : Instance.WinHelper.GetWindow(Event.Window != 0 ? Event.Window : Root);
+
+            // The host window reaches up to one guest pixel further than the window of the guest.
+            if (Through != null && GuestDisplay.Scaled && Event.HasOrigin && !Event.Outside)
+            {
+                GetClientRect(Instance, Through, out _, out _, out int Width, out int Height);
+                GetContentInsets(Instance, Through, out int InsetLeft, out int InsetTop, out int InsetRight, out int InsetBottom);
+                X = Math.Min(X, OriginX + Math.Max(InsetLeft + Width + InsetRight - 1, 0));
+                Y = Math.Min(Y, OriginY + Math.Max(InsetTop + Height + InsetBottom - 1, 0));
+            }
+
             if (Through != null)
                 Win32kDpi.ConvertPoint(ref X, ref Y, Through.DpiContext, Win32kDpi.ContextPerMonitor);
             return (X, Y);
@@ -15383,6 +15393,107 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             {
                 ArrayPool<int>.Shared.Return(Rented);
             }
+        }
+
+        // Target gets the part only. Smooth suits premultiplied alpha too, but it makes new colours, which a colour key does not allow.
+        internal static void Enlarge(ReadOnlySpan<uint> source, int width, int height, Span<uint> target, int targetStride, int targetWidth, int targetHeight,
+            in GdiClipRect part, bool smooth)
+        {
+            int columns = part.Right - part.Left;
+            if (columns <= 0 || part.Bottom <= part.Top || width <= 0 || height <= 0)
+                return;
+
+            uint[] rows = ArrayPool<uint>.Shared.Rent(columns * 2);
+            int[] places = ArrayPool<int>.Shared.Rent(columns);
+            try
+            {
+                for (int i = 0; i < columns; i++)
+                    places[i] = SmoothSampleAt(part.Left + i, width, targetWidth, smooth);
+
+                Span<uint> upper = rows.AsSpan(0, columns);
+                Span<uint> lower = rows.AsSpan(columns, columns);
+                int held = -2;
+                for (int y = part.Top; y < part.Bottom; y++)
+                {
+                    int place = SmoothSampleAt(y, height, targetHeight, smooth);
+                    int row = place >> 8;
+                    if (row != held)
+                    {
+                        if (row == held + 1)
+                        {
+                            Span<uint> reused = upper;
+                            upper = lower;
+                            lower = reused;
+                        }
+                        else
+                        {
+                            EnlargeRow(source.Slice(row * width, width), places.AsSpan(0, columns), upper);
+                        }
+
+                        EnlargeRow(source.Slice(Math.Min(row + 1, height - 1) * width, width), places.AsSpan(0, columns), lower);
+                        held = row;
+                    }
+
+                    Span<uint> line = target.Slice((y - part.Top) * targetStride, columns);
+                    uint weight = (uint)(place & 0xFF);
+                    if (weight == 0)
+                    {
+                        upper.CopyTo(line);
+                        continue;
+                    }
+
+                    Blend(upper, lower, weight, line);
+                }
+            }
+            finally
+            {
+                ArrayPool<uint>.Shared.Return(rows);
+                ArrayPool<int>.Shared.Return(places);
+            }
+        }
+
+        // The source pixel in the high bits and the weight of the next one in the low 8.
+        private static int SmoothSampleAt(int target, int length, int targetLength, bool smooth)
+        {
+            return smooth ? (int)Math.Max((2L * target + 1) * length * 128 / targetLength - 128, 0) : SampleAt(target, targetLength, length) << 8;
+        }
+
+        private static void EnlargeRow(ReadOnlySpan<uint> source, ReadOnlySpan<int> places, Span<uint> target)
+        {
+            for (int i = 0; i < target.Length; i++)
+            {
+                int pixel = places[i] >> 8;
+                uint weight = (uint)(places[i] & 0xFF);
+                target[i] = weight == 0 ? source[pixel] : Blend(source[pixel], source[Math.Min(pixel + 1, source.Length - 1)], weight);
+            }
+        }
+
+        private static void Blend(ReadOnlySpan<uint> first, ReadOnlySpan<uint> second, uint weight, Span<uint> target)
+        {
+            int i = 0;
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector128<uint> even = Vector128.Create(0x00FF00FFu);
+                for (; i <= target.Length - Vector128<uint>.Count; i += Vector128<uint>.Count)
+                {
+                    Vector128<uint> a = Vector128.Create(first.Slice(i, Vector128<uint>.Count));
+                    Vector128<uint> b = Vector128.Create(second.Slice(i, Vector128<uint>.Count));
+                    Vector128<uint> low = Vector128.ShiftRightLogical((a & even) * (256 - weight) + (b & even) * weight, 8) & even;
+                    Vector128<uint> high = (Vector128.ShiftRightLogical(a, 8) & even) * (256 - weight) + (Vector128.ShiftRightLogical(b, 8) & even) * weight;
+                    (low | Vector128.AndNot(high, even)).CopyTo(target.Slice(i, Vector128<uint>.Count));
+                }
+            }
+
+            for (; i < target.Length; i++)
+                target[i] = Blend(first[i], second[i], weight);
+        }
+
+        private static uint Blend(uint first, uint second, uint weight)
+        {
+            const uint Even = 0x00FF00FF;
+            uint even = ((first & Even) * (256 - weight) + (second & Even) * weight) >> 8 & Even;
+            uint odd = ((first >> 8 & Even) * (256 - weight) + (second >> 8 & Even) * weight) & ~Even;
+            return even | odd;
         }
 
         internal static void Gather(ReadOnlySpan<uint> SourceLine, ReadOnlySpan<int> Map, Span<uint> Row)

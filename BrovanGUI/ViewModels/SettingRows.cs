@@ -482,6 +482,7 @@ namespace BrovanGUI.ViewModels
                 case "jit.stats": return "Print code cache statistics";
                 case "graphics.relax-vulkan": return "Relaxed Vulkan features";
                 case "graphics.render-scale": return "Render scale";
+                case "graphics.upscaler": return "Upscaling filter";
                 case "graphics.show-fps": return "Show FPS";
                 case "graphics.d3d": return "Direct3D 8 to 11";
                 case "graphics.d3d12": return "Direct3D 12";
@@ -502,6 +503,8 @@ namespace BrovanGUI.ViewModels
             "backend.smp" => "Run several threads of the program at the same time.",
             "backend.x87" => "How FEX computes old x87 floating point. Reduced is much faster, full keeps all 80 bits.",
             "graphics.relax-vulkan" => "Some games need it to start, but may draw wrongly.",
+            "graphics.render-scale" => "Below 1 the program gets a smaller screen. Faster, less sharp.",
+            "graphics.upscaler" => "Applies below native render scale. FSR 1 uses bilinear below 50%.",
             "graphics.d3d" => "DXVK or Windows. Auto picks for each program.",
             "graphics.d3d12" => "Auto turns it on for a program that does not start without it.",
             _ => null,
@@ -515,6 +518,9 @@ namespace BrovanGUI.ViewModels
                 case ("backend.kind", "whp"): return "Windows Hypervisor";
                 case ("backend.kind", "kvm"): return "KVM hypervisor";
                 case ("backend.kind", "fex"): return "FEX";
+                case ("graphics.upscaler", "auto"): return "Auto (edge-aware)";
+                case ("graphics.upscaler", "edge"): return "Edge-aware";
+                case ("graphics.upscaler", "fsr"): return "AMD FSR 1";
                 case ("graphics.d3d", "dxvk"): return "DXVK";
                 case ("net.mode", "none"): return "Blocked";
                 case ("net.mode", "loopback"): return "This computer only";

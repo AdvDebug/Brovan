@@ -15,6 +15,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private const uint WM_SIZE = 0x0005;
         private const uint WM_MOVE = 0x0003;
         private const uint WM_MOUSEMOVE = 0x0200;
+        private const uint WM_MOUSEHWHEEL = 0x020E;
         private const int InitialCapacity = 256;
 
         // Window is 0 on a single surface backend. A pointer position is relative to the origin. A screen pointer
@@ -100,7 +101,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             if (_tray.Count >= MaxTrayEvents || (Event.Message == WM_MOUSEMOVE && Interlocked.Exchange(ref _trayMoveIcon, Event.IconId) == Event.IconId))
                 return;
 
-            _tray.Enqueue(Event);
+            _tray.Enqueue(Event with { X = GuestDisplay.ToGuestX(Event.X), Y = GuestDisplay.ToGuestY(Event.Y) });
             Signal();
         }
 
@@ -287,6 +288,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         public static void Enqueue(uint message, ulong wParam, ulong lParam, ulong window)
         {
             bool geometry = message == WM_SIZE || message == WM_MOVE;
+            if (GuestDisplay.Scaled && (geometry || message is >= WM_MOUSEMOVE and <= WM_MOUSEHWHEEL))
+                lParam = MakeLParam(GuestDisplay.ToGuestX((short)lParam), GuestDisplay.ToGuestY((short)(lParam >> 16)));
+
             Enqueue(new HostEvent
             {
                 Message = message,
@@ -297,8 +301,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             });
         }
 
+        // The point on the screen is what gets rounded, as it is when the guest asks for the cursor.
         public static void EnqueuePointer(uint message, ulong wParam, ulong lParam, ulong window, int originX, int originY, bool outside = false)
         {
+            if (GuestDisplay.Scaled)
+            {
+                int screenX = GuestDisplay.ToGuestX(originX + (short)lParam);
+                int screenY = GuestDisplay.ToGuestY(originY + (short)(lParam >> 16));
+                originX = GuestDisplay.ToGuestX(originX);
+                originY = GuestDisplay.ToGuestY(originY);
+                lParam = MakeLParam(screenX - originX, screenY - originY);
+            }
+
             Enqueue(new HostEvent
             {
                 Message = message,
@@ -526,7 +540,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
         public static int ScreenHeight => Read(ref _screenHeight);
 
-        // Physical pixels.
+        // Pixels of the guest display.
         public static void GetWorkArea(out int left, out int top, out int right, out int bottom)
         {
             Ensure();
@@ -539,8 +553,16 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             }
         }
 
-        // Physical pixels. False on a touch-only host.
-        public static unsafe bool TryGetCursorPosition(out int x, out int y)
+        // Pixels of the guest display. False on a touch-only host.
+        public static bool TryGetCursorPosition(out int x, out int y)
+        {
+            bool found = TryGetHostCursorPosition(out x, out y);
+            x = GuestDisplay.ToGuestX(x);
+            y = GuestDisplay.ToGuestY(y);
+            return found;
+        }
+
+        private static unsafe bool TryGetHostCursorPosition(out int x, out int y)
         {
             x = 0;
             y = 0;
@@ -629,6 +651,26 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (_systemDpi != 0)
                     return;
 
+                ReadHost();
+                GuestDisplay.Begin(_screenWidth, _screenHeight);
+                if (!GuestDisplay.Scaled)
+                    return;
+
+                _screenWidth = GuestDisplay.ToGuestX(_screenWidth);
+                _screenHeight = GuestDisplay.ToGuestY(_screenHeight);
+                _workLeft = GuestDisplay.ToGuestX(_workLeft);
+                _workTop = GuestDisplay.ToGuestY(_workTop);
+                _workRight = GuestDisplay.ToGuestX(_workRight);
+                _workBottom = GuestDisplay.ToGuestY(_workBottom);
+                _rawDpi = GuestDisplay.ToGuestDpi(_rawDpi);
+                _angularDpi = GuestDisplay.ToGuestDpi(_angularDpi);
+            }
+        }
+
+        private static void ReadHost()
+        {
+            lock (Sync)
+            {
                 _systemDpi = DefaultDpi;
                 _rawDpi = DefaultDpi;
                 _angularDpi = DefaultDpi;
@@ -775,6 +817,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (display == IntPtr.Zero)
                     return;
 
+                if (!HasX11Render(display))
+                    GuestDisplay.Refuse("no-xrender");
+
                 int screen = X11.XDefaultScreen(display);
                 int width = X11.XDisplayWidth(display, screen);
                 int height = X11.XDisplayHeight(display, screen);
@@ -803,6 +848,18 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 if (display != IntPtr.Zero)
                     X11.XCloseDisplay(display);
+            }
+        }
+
+        private static bool HasX11Render(IntPtr display)
+        {
+            try
+            {
+                return X11.XRenderQueryExtension(display, out _, out _) != 0;
+            }
+            catch (Exception Error) when (Error is DllNotFoundException or EntryPointNotFoundException)
+            {
+                return false;
             }
         }
 
@@ -1446,10 +1503,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         }
     }
 
-    /// <summary>
-    /// The client rectangle is in guest screen coordinates, which are host pixels unless the host virtualizes the
-    /// guest's DPI awareness (Windows only).
-    /// </summary>
+    // In guest pixels up to EnqueueTopLevel and in host pixels after it, apart from the shape. Both are pixels of its DPI awareness.
     public struct TopLevelFrame
     {
         public ulong Window;

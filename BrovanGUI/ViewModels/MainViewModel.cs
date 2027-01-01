@@ -1181,6 +1181,13 @@ namespace BrovanGUI.ViewModels
             UpdateStatus();
         }
 
+        private static string? RenderScaleProblem(string? State) => State switch
+        {
+            null => null,
+            "no-xrender" => "Install libXrender.",
+            _ => "It does not work with this program here.",
+        };
+
         // Exited runs on the UI thread.
         private async Task DescribeRun(ProfileViewModel Profile, RunRecord Run, string Executable)
         {
@@ -1197,6 +1204,8 @@ namespace BrovanGUI.ViewModels
                 }
 
                 Run.Outcome = Found.Outcome?.Summary ?? "Ended before Brovan recorded why";
+                if (RenderScaleProblem(Found.RenderScale) is string Problem)
+                    Output.WriteLine("[*] No lower render scale for " + Profile.Name + ". " + Problem);
                 Profile.RunDescribed();
                 if (!Run.Stopped && (Found.LackedDirect3D12 || (Found.Outcome?.Crashed ?? Run.ExitCode != 0)))
                 {

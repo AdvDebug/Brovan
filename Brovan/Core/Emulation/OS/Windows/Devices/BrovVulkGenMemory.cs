@@ -147,6 +147,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 }
             }
 
+            st.Wsi.NoteDevice(device, ci);
             st.SetDevicePhysical(device, pd);
             st.SetDeviceStandIns(device, standIns);
             st.SetPipelineCacheControl(device, cacheControl);

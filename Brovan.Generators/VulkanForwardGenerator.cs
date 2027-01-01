@@ -3396,6 +3396,10 @@ namespace Brovan.Generators
                         post.Add("                st.Wsi.NoteSurface(" + pd + ", " + surface + ");");
                     return;
 
+                case "vkGetPhysicalDevicePresentRectanglesKHR":
+                    check.Add("                if (rr >= 0 && p2pr != 0) BrovVulkWsi.ShowGuestRectangles(p2a, p2c);");
+                    return;
+
                 case "vkGetPhysicalDeviceSurfaceFormats2KHR":
                     if (pd != null && info != null)
                         post.Add("                if (" + info + " != System.IntPtr.Zero) st.Wsi.NoteSurface(" + pd

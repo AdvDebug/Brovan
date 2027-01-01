@@ -186,12 +186,11 @@ namespace Brovan.Core.Settings
         public Direct3D12Use Direct3D12 { get; set; }
 
         [Setting("graphics.render-scale", SettingCategory.Graphics, Cli = "--render-scale", Min = 0.25, Max = 1.0,
-            Platforms = SettingPlatforms.Android,
-            Help = "Fraction of the window the guest renders at. Below 1 every render target the program sizes from the surface gets smaller and the display scales the result back up.")]
+            Help = "Give the program a smaller screen and enlarge its picture to the real one. Use 1 for full resolution. The programs of a session share one scale.")]
         public float RenderScale { get; set; } = 1f;
 
-        [Setting("graphics.upscaler", SettingCategory.Graphics, Cli = "--upscaler", Platforms = SettingPlatforms.Android,
-            Help = "Vulkan filter below native resolution. Auto leaves the scaling to the display. FSR 1 enlarges and sharpens from 50% scale up, with bilinear below 50%.")]
+        [Setting("graphics.upscaler", SettingCategory.Graphics, Cli = "--upscaler",
+            Help = "Vulkan filter below native resolution. Auto uses edge-aware scaling on desktop and display scaling on Android. FSR 1 enlarges and sharpens from 50% scale up, with bilinear below 50%.")]
         public UpscaleFilter Upscaler { get; set; }
 
         [Setting("graphics.show-fps", SettingCategory.Graphics, Cli = "--show-fps",

@@ -416,6 +416,34 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         [LibraryImport("libX11.so.6")]
         public static unsafe partial int XFillPolygon(IntPtr display, IntPtr drawable, IntPtr gc, XPoint* points, int count, int shape, int mode);
 
+        private const string RenderLibrary = "libXrender.so.1";
+        public const int RenderSource = 1;
+        public const nuint RenderRepeat = 1;
+        public const int RenderRepeatPad = 2;
+
+        [LibraryImport(RenderLibrary)]
+        public static partial int XRenderQueryExtension(IntPtr display, out int eventBase, out int errorBase);
+
+        [LibraryImport(RenderLibrary)]
+        public static partial IntPtr XRenderFindVisualFormat(IntPtr display, IntPtr visual);
+
+        // The first field of Attributes is the repeat.
+        [LibraryImport(RenderLibrary)]
+        public static unsafe partial nuint XRenderCreatePicture(IntPtr display, IntPtr drawable, IntPtr format, nuint mask, void* attributes);
+
+        [LibraryImport(RenderLibrary)]
+        public static unsafe partial void XRenderSetPictureTransform(IntPtr display, nuint picture, int* matrix);
+
+        [LibraryImport(RenderLibrary, StringMarshalling = StringMarshalling.Utf8)]
+        public static partial void XRenderSetPictureFilter(IntPtr display, nuint picture, string filter, IntPtr values, int count);
+
+        [LibraryImport(RenderLibrary)]
+        public static partial void XRenderComposite(IntPtr display, int operation, nuint source, nuint mask, nuint destination,
+            int sourceX, int sourceY, int maskX, int maskY, int destinationX, int destinationY, uint width, uint height);
+
+        [LibraryImport(RenderLibrary)]
+        public static partial void XRenderFreePicture(IntPtr display, nuint picture);
+
         [LibraryImport("libX11.so.6", StringMarshalling = StringMarshalling.Utf8)]
         public static partial IntPtr XLoadQueryFont(IntPtr display, string name);
 
@@ -1299,6 +1327,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 Bottom = expose.Y + expose.Height,
             };
 
+            if (GuestDisplay.Scaled && topLevel.Store is BackingStore store)
+                exposed = GuestDisplay.ReachedPart(exposed, topLevel.Width, topLevel.Height, store.Width, store.Height);
+
             if (topLevel.Store?.TryServe(exposed) != true)
                 HostEventQueue.MarkRepaint(guest);
         }
@@ -1352,7 +1383,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 case X11.ConfigureNotify:
                     {
                         ref X11.XConfigureEvent configure = ref Unsafe.As<X11.XEvent, X11.XConfigureEvent>(ref nativeEvent);
-                        topLevel.Store?.Resize(configure.Width, configure.Height);
+                        topLevel.Store?.Resize(GuestDisplay.ToGuestX(configure.Width), GuestDisplay.ToGuestY(configure.Height));
 
                         // Only our own requests move an override-redirect window.
                         if (topLevel.OverrideRedirect)
@@ -2285,7 +2316,39 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 this = default;
             }
 
-            public readonly void CopyTo(LinuxWinManager manager, IntPtr window, in GdiClipRect rect) => manager.CopyStore(Pixmap, window, rect);
+            public readonly void CopyTo(LinuxWinManager manager, IntPtr window, in GdiClipRect rect, int width, int height)
+            {
+                if (GuestDisplay.Scaled)
+                    manager.StretchStore(Pixmap, _width, _height, window, width, height, rect);
+                else
+                    manager.CopyStore(Pixmap, window, rect);
+            }
+        }
+
+        private unsafe void StretchStore(IntPtr store, int storeWidth, int storeHeight, IntPtr window, int width, int height, in GdiClipRect rect)
+        {
+            if (store == IntPtr.Zero || storeWidth <= 0 || storeHeight <= 0)
+                return;
+
+            GdiClipRect part = GuestDisplay.ReachedPart(rect, storeWidth, storeHeight, width, height);
+            IntPtr format = X11.XRenderFindVisualFormat(_xDisplay, X11.XDefaultVisual(_xDisplay, _screen));
+            if (format == IntPtr.Zero || part.Right <= part.Left || part.Bottom <= part.Top)
+                return;
+
+            const int One = 0x10000;
+            int* matrix = stackalloc int[9] { (int)((long)storeWidth * One / width), 0, 0, 0, (int)((long)storeHeight * One / height), 0, 0, 0, One };
+            byte* attributes = stackalloc byte[256];
+            new Span<byte>(attributes, 256).Clear();
+            *(int*)attributes = X11.RenderRepeatPad;
+
+            nuint source = X11.XRenderCreatePicture(_xDisplay, store, format, X11.RenderRepeat, attributes);
+            nuint destination = X11.XRenderCreatePicture(_xDisplay, window, format, 0, null);
+            X11.XRenderSetPictureTransform(_xDisplay, source, matrix);
+            X11.XRenderSetPictureFilter(_xDisplay, source, "bilinear", IntPtr.Zero, 0);
+            X11.XRenderComposite(_xDisplay, X11.RenderSource, source, 0, destination, part.Left, part.Top, 0, 0, part.Left, part.Top,
+                (uint)(part.Right - part.Left), (uint)(part.Bottom - part.Top));
+            X11.XRenderFreePicture(_xDisplay, source);
+            X11.XRenderFreePicture(_xDisplay, destination);
         }
 
         internal void CopyStore(IntPtr store, IntPtr window, in GdiClipRect rect)
@@ -3169,8 +3232,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public bool TryGetStoreSize(out int width, out int height)
             {
-                width = _width;
-                height = _height;
+                width = GuestDisplay.ToGuestX(_width);
+                height = GuestDisplay.ToGuestY(_height);
                 return _window != IntPtr.Zero && !_hidden;
             }
 
@@ -3178,7 +3241,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void ReleaseStore() => _store.Release(_manager, _window);
 
-            public void CopyToWindow(in GdiClipRect rect) => _store.CopyTo(_manager, _window, rect);
+            public void CopyToWindow(in GdiClipRect rect) => _store.CopyTo(_manager, _window, rect, _width, _height);
 
             public string Title
             {
@@ -3367,6 +3430,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             // so a request for the place the client already has would move it again.
             public void SetClientBounds(int x, int y, int width, int height)
             {
+                if (_configured)
+                    GuestDisplay.KeepPlace(ref x, ref y, ref width, ref height, _configuredX, _configuredY, _configuredWidth, _configuredHeight);
+
                 _width = Math.Max(width, 1);
                 _height = Math.Max(height, 1);
                 if (_configured && x == _configuredX && y == _configuredY && _width == _configuredWidth && _height == _configuredHeight)
@@ -3377,6 +3443,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 X11.XMoveResizeWindow(_display, _window, x, y, (uint)_width, (uint)_height);
                 X11.XFlush(_display);
+
+                // No window manager answers for this one.
+                if (OverrideRedirect)
+                    OnConfigured(x, y, _width, _height);
             }
 
             private static bool _shapeFailed;
@@ -3472,7 +3542,10 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
             public void WarpCursor(int clientX, int clientY)
             {
-                X11.XWarpPointer(_display, IntPtr.Zero, _window, 0, 0, 0, 0, clientX, clientY);
+                // The place of the window is known once the window manager has answered.
+                int hostX = GuestDisplay.ToHostX(_configuredX, clientX) - _configuredX;
+                int hostY = GuestDisplay.ToHostY(_configuredY, clientY) - _configuredY;
+                X11.XWarpPointer(_display, IntPtr.Zero, _window, 0, 0, 0, 0, hostX, hostY);
                 X11.XFlush(_display);
             }
 

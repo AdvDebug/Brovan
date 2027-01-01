@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Brovan.Core.Settings;
+using Brovan.Core.Emulation.OS.Windows.Win32k;
 
 namespace Brovan.Core.Emulation.OS.SharedHelpers
 {
@@ -21,6 +22,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
         private static readonly object MetricsLock = new();
         private static IntPtr _metricsDc = IntPtr.Zero;
         private static DibSurface _raster;
+
+        // GUI thread only.
+        private static DibSurface _stretched;
         private static IntPtr _metricsFont = IntPtr.Zero;
         private static IntPtr _metricsPreviousFont = IntPtr.Zero;
 
@@ -1805,6 +1809,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             private int _boundsHeight;
 
             private DibSurface _layered;
+            private DibSurface _layeredStretched;
+            private bool _colorKeyed;
 
             private IntPtr _overlay;
             private DibSurface _overlayPixels;
@@ -1899,8 +1905,8 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (_disposed || IsIconic(_hwnd) || !GetClientRect(_hwnd, out RECT client))
                     return false;
 
-                width = client.Right - client.Left;
-                height = client.Bottom - client.Top;
+                width = GuestDisplay.ToGuestX(client.Right - client.Left);
+                height = GuestDisplay.ToGuestY(client.Bottom - client.Top);
                 return true;
             }
 
@@ -1946,19 +1952,52 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (hdc == IntPtr.Zero || _store.Dc == IntPtr.Zero)
                     return;
 
-                BitBlt(hdc, rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top, _store.Dc, rect.Left, rect.Top, SRCCOPY);
+                if (GuestDisplay.Scaled)
+                    CopyStretched(hdc, rect);
+                else
+                    BitBlt(hdc, rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top, _store.Dc, rect.Left, rect.Top, SRCCOPY);
+            }
+
+            private void CopyStretched(IntPtr hdc, in GdiClipRect rect)
+            {
+                if (!GetClientRect(_hwnd, out RECT client))
+                    return;
+
+                GdiClipRect part = GuestDisplay.ReachedPart(rect, _store.Width, _store.Height, client.Right, client.Bottom);
+                int width = part.Right - part.Left;
+                if (width <= 0)
+                    return;
+
+                // The largest block that EnsureRoom keeps.
+                int rows = (int)Math.Max(MemoryBudget.ScratchSurfaceBytes / sizeof(uint) / ((width + 255) & ~255) & ~31, 1);
+                for (int top = part.Top; top < part.Bottom; top += rows)
+                {
+                    GdiClipRect band = new GdiClipRect { Left = part.Left, Top = top, Right = part.Right, Bottom = Math.Min(top + rows, part.Bottom) };
+                    if (!_stretched.EnsureRoom(width, band.Bottom - top))
+                        return;
+
+                    // The DIB bits are only current once the batch is flushed, and the last band is still in it.
+                    GdiFlush();
+                    BlitRows.Enlarge(_store.Pixels, _store.Width, _store.Height, _stretched.Pixels, _stretched.Width, client.Right, client.Bottom, band, !_colorKeyed);
+                    BitBlt(hdc, band.Left, top, width, band.Bottom - top, _stretched.Dc, 0, 0, SRCCOPY);
+                }
             }
 
             private void ServePaint()
             {
                 IntPtr hdc = BeginPaint(_hwnd, out PAINTSTRUCT paint);
-                bool served = Store.TryServe(new GdiClipRect
+                GdiClipRect painted = new GdiClipRect
                 {
                     Left = paint.rcPaint.Left,
                     Top = paint.rcPaint.Top,
                     Right = paint.rcPaint.Right,
                     Bottom = paint.rcPaint.Bottom,
-                });
+                };
+
+                if (GuestDisplay.Scaled && GetClientRect(_hwnd, out RECT client) && client.Right > 0 && client.Bottom > 0)
+                    painted = GuestDisplay.ReachedPart(painted, client.Right, client.Bottom, Store.Width, Store.Height);
+
+                bool served = Store.TryServe(painted);
 
                 if (hdc != IntPtr.Zero)
                     EndPaint(_hwnd, ref paint);
@@ -2210,7 +2249,9 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 _layeredByUpdate = false;
                 _layeredByAttributes = false;
+                _colorKeyed = false;
                 _layered.Release();
+                _layeredStretched.Release();
             }
 
             public void SetOwner(ITopLevelWindow owner)
@@ -2222,6 +2263,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             public void SetClientBounds(int x, int y, int width, int height)
             {
                 Enter();
+                GuestDisplay.KeepPlace(ref x, ref y, ref width, ref height, _boundsX, _boundsY, _boundsWidth, _boundsHeight);
 
                 _boundsX = x;
                 _boundsY = y;
@@ -2391,6 +2433,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
 
                 SetLayeredWindowAttributes(_hwnd, colorKey, alpha, flags);
                 _layeredByAttributes = true;
+
+                // The pixels that show were stretched the other way.
+                bool keyed = (flags & LayeredPixels.ColorKey) != 0;
+                if (GuestDisplay.Scaled && keyed != _colorKeyed)
+                    Store?.ShowAgain();
+                _colorKeyed = keyed;
             }
 
             public unsafe void UpdateLayered(LayeredUpdate update)
@@ -2433,9 +2481,34 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 }
 
                 bool haveSurface = _layered.Matches(update.Width, update.Height);
+                DibSurface shown = _layered;
+                POINT destination = new POINT { X = GuestDisplay.ToHostX(update.X), Y = GuestDisplay.ToHostY(update.Y) };
+                SIZE size = new SIZE { cx = GuestDisplay.ToHostX(update.Width), cy = GuestDisplay.ToHostY(update.Height) };
+                if (GuestDisplay.Scaled && haveSurface)
+                {
+                    GdiClipRect dirty = new GdiClipRect { Left = 0, Top = 0, Right = update.Width, Bottom = update.Height };
+                    if (_layeredStretched.Matches(size.cx, size.cy))
+                    {
+                        dirty = update.Pixels == null ? default : new GdiClipRect
+                        {
+                            Left = update.DirtyLeft,
+                            Top = update.DirtyTop,
+                            Right = update.DirtyLeft + update.DirtyWidth,
+                            Bottom = update.DirtyTop + update.DirtyHeight,
+                        };
+                    }
 
-                POINT destination = new POINT { X = update.X, Y = update.Y };
-                SIZE size = new SIZE { cx = update.Width, cy = update.Height };
+                    haveSurface = _layeredStretched.Ensure(size.cx, size.cy);
+                    if (haveSurface && dirty.Right > dirty.Left && dirty.Bottom > dirty.Top)
+                    {
+                        GdiClipRect part = GuestDisplay.ReachedPart(dirty, update.Width, update.Height, size.cx, size.cy);
+                        BlitRows.Enlarge(_layered.Pixels, update.Width, update.Height,
+                            _layeredStretched.Pixels.Slice(part.Top * size.cx + part.Left), size.cx, size.cx, size.cy, part, (update.Flags & ULW_COLORKEY) == 0);
+                    }
+
+                    shown = _layeredStretched;
+                }
+
                 POINT source0 = new POINT { X = 0, Y = 0 };
                 BLENDFUNCTION blend = new BLENDFUNCTION
                 {
@@ -2450,12 +2523,12 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                     // NT: with no source DC, UpdateLayeredWindow fails a size or source point.
                     if (!haveSurface)
                     {
-                        SetWindowPos(_hwnd, IntPtr.Zero, update.X, update.Y, update.Width, update.Height,
+                        SetWindowPos(_hwnd, IntPtr.Zero, destination.X, destination.Y, size.cx, size.cy,
                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
                     }
 
                     UpdateLayeredWindow(_hwnd, IntPtr.Zero, haveSurface ? &destination : null, haveSurface ? &size : null,
-                        haveSurface ? _layered.Dc : IntPtr.Zero, haveSurface ? &source0 : null, update.ColorKey, &blend,
+                        haveSurface ? shown.Dc : IntPtr.Zero, haveSurface ? &source0 : null, update.ColorKey, &blend,
                         update.Flags & (ULW_COLORKEY | ULW_ALPHA | ULW_OPAQUE));
                 }
             }
@@ -2659,9 +2732,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
             {
                 Enter();
 
-                POINT Point = new POINT { X = clientX, Y = clientY };
-                if (ClientToScreen(_hwnd, ref Point))
-                    SetCursorPos(Point.X, Point.Y);
+                POINT Corner = new POINT { X = 0, Y = 0 };
+                if (ClientToScreen(_hwnd, ref Corner))
+                {
+                    SetCursorPos(GuestDisplay.ToHostX(Corner.X, clientX), GuestDisplay.ToHostY(Corner.Y, clientY));
+                }
             }
 
             // The host clip is global, so only the window that holds it sets or releases it.
@@ -2690,21 +2765,19 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 if (!GetClientRect(_hwnd, out RECT Client))
                     return;
 
-                int Left = Math.Max(_cursorClip.Left, Client.Left);
-                int Top = Math.Max(_cursorClip.Top, Client.Top);
-                int Right = Math.Min(_cursorClip.Right, Client.Right);
-                int Bottom = Math.Min(_cursorClip.Bottom, Client.Bottom);
-
-                if (Right - Left < 1 || Bottom - Top < 1)
+                POINT Corner = new POINT { X = 0, Y = 0 };
+                if (!ClientToScreen(_hwnd, ref Corner))
                     return;
 
-                POINT TopLeft = new POINT { X = Left, Y = Top };
-                POINT BottomRight = new POINT { X = Right, Y = Bottom };
-                if (!ClientToScreen(_hwnd, ref TopLeft) || !ClientToScreen(_hwnd, ref BottomRight))
-                    return;
-
-                RECT Screen = new RECT { Left = TopLeft.X, Top = TopLeft.Y, Right = BottomRight.X, Bottom = BottomRight.Y };
-                ClipCursor(ref Screen);
+                RECT Screen = new RECT
+                {
+                    Left = Math.Max(GuestDisplay.ToHostX(Corner.X, Math.Max(_cursorClip.Left, 0)), Corner.X),
+                    Top = Math.Max(GuestDisplay.ToHostY(Corner.Y, Math.Max(_cursorClip.Top, 0)), Corner.Y),
+                    Right = Math.Min(GuestDisplay.ToHostX(Corner.X, Math.Min(_cursorClip.Right, Client.Right)), Corner.X + Client.Right),
+                    Bottom = Math.Min(GuestDisplay.ToHostY(Corner.Y, Math.Min(_cursorClip.Bottom, Client.Bottom)), Corner.Y + Client.Bottom),
+                };
+                if (Screen.Right > Screen.Left && Screen.Bottom > Screen.Top)
+                    ClipCursor(ref Screen);
             }
 
             private void ReleaseCursorClip()
@@ -2897,6 +2970,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 ReleaseStore();
                 HideOverlay();
                 _layered.Release();
+                _layeredStretched.Release();
                 _cursorClipped = false;
                 _disposed = true;
                 _hdc = IntPtr.Zero;
@@ -3113,7 +3187,7 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 {
                     _width = width;
                     _height = height;
-                    Store?.Resize(width, height);
+                    Store?.Resize(GuestDisplay.ToGuestX(width), GuestDisplay.ToGuestY(height));
                 }
 
                 if (EchoesGuest)
