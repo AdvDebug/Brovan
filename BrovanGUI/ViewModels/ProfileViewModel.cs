@@ -43,7 +43,9 @@ namespace BrovanGUI.ViewModels
             ShowSettingsCommand = new RelayCommand(() => ShowingSettings = true);
             ChooseCoverCommand = new AsyncCommand(ChooseCover, Owner.ReportError);
             ClearCoverCommand = new RelayCommand(() => SetOwnCover(null));
-            LaunchCommand = new AsyncCommand(() => Owner.Launch(this), Owner.ReportError, () => !ExecutableMissing);
+            LaunchCommand = new AsyncCommand(() => Owner.Launch(this), Owner.ReportError, () => !ExecutableMissing && StoreBlock == null);
+            UpdateCommand = new AsyncCommand(() => Owner.Downloads.Update(this), Owner.ReportError);
+            RepairCommand = new AsyncCommand(() => Owner.Downloads.Repair(this), Owner.ReportError);
             StopCommand = new RelayCommand(() => Owner.Stop(this));
             ShowOutputCommand = new RelayCommand(() => Owner.Output.IsOpen = true);
             ToggleRunsCommand = new RelayCommand(() =>
@@ -54,7 +56,13 @@ namespace BrovanGUI.ViewModels
             });
             Owner.Output.PropertyChanged += OutputChanged;
             RemoveCommand = new RelayCommand(() => Owner.Remove(this));
-            UninstallCommand = new RelayCommand(() => Owner.Uninstall(this));
+            UninstallCommand = new RelayCommand(() =>
+            {
+                if (IsStoreGame)
+                    _ = Owner.UninstallStoreGame(this);
+                else
+                    Owner.Uninstall(this);
+            });
             BrowseExecutableCommand = new AsyncCommand(BrowseExecutable, Owner.ReportError);
             BrowseWorkingDirectoryCommand = new AsyncCommand(BrowseWorkingDirectory, Owner.ReportError);
             OpenFolderCommand = new RelayCommand(() =>
@@ -82,15 +90,72 @@ namespace BrovanGUI.ViewModels
         public RelayCommand UninstallCommand { get; }
         public bool IsInstalled => Model.Source == ProfileSource.Installed;
         public bool CanUninstall => IsInstalled && (Model.MsiUninstall || Model.UninstallExecutable != null);
-        public bool CanLeave => !IsInstalled || CanUninstall;
-        public RelayCommand LeaveCommand => IsInstalled ? UninstallCommand : RemoveCommand;
-        public string LeaveText => IsInstalled ? "Uninstall" : "Remove from library";
-        public string LeaveVerb => IsInstalled ? "Uninstall" : Running ? "Stop and remove" : "Remove";
-        public string LeaveQuestion => IsInstalled ? "Uninstall " + Name + "? Its own uninstaller does it, inside Brovan."
+        public bool CanLeave => IsStoreGame ? !Running && !IsStarting && !WillChange && (Download == null || Download.CanResume) : !IsInstalled || CanUninstall;
+        public RelayCommand LeaveCommand => IsInstalled || IsStoreGame ? UninstallCommand : RemoveCommand;
+        public string LeaveText => IsInstalled || IsStoreGame ? "Uninstall" : "Remove from library";
+        public string LeaveVerb => IsInstalled || IsStoreGame ? "Uninstall" : Running ? "Stop and remove" : "Remove";
+        public string LeaveQuestion => IsStoreGame ? "Uninstall " + Name + "? This deletes " + Model.Store!.Root + " with everything in it. It stays in your " + StoreTitle + " library."
+            : IsInstalled ? "Uninstall " + Name + "? Its own uninstaller does it, inside Brovan."
             : Running ? "Stop " + Name + " and remove it from the library? What it has not saved is lost. Its files stay where they are."
             : "Remove " + Name + " from the library? Its files stay where they are.";
         public RelayCommand ShowOutputCommand { get; }
         public RelayCommand ToggleRunsCommand { get; }
+        public AsyncCommand UpdateCommand { get; }
+        public AsyncCommand RepairCommand { get; }
+
+        private DownloadViewModel? DownloadValue;
+
+        public DownloadViewModel? Download
+        {
+            get => DownloadValue;
+            set
+            {
+                if (value == null && DownloadValue == null)
+                    return;
+
+                DownloadValue = value;
+                WillChange = false;
+                RaiseStore();
+            }
+        }
+
+        public bool IsStarting { get; set; }
+
+        private bool WillChange;
+
+        public bool FilesChange
+        {
+            set
+            {
+                WillChange = value;
+                RaiseStore();
+            }
+        }
+
+        public bool IsStoreGame => Model.Store != null;
+        public bool CanRepair => IsStoreGame && !Running && Download == null;
+        public bool HasUpdate => Download == null && Model.Store is { Latest.Length: > 0 } Kept && !string.Equals(Kept.Latest, Kept.Build, StringComparison.OrdinalIgnoreCase);
+        public bool HasStoreNotice => HasUpdate || Download != null;
+        public bool HasDownload => Download != null;
+        public string? SteamNote => Model.Store is { MayNeedSteam: true } ? StoreGameViewModel.NeedsSteam : null;
+        public string StoreNotice => Download?.Detail ?? "A new version is ready. You can play until it is downloaded.";
+        public string StoreTitle => Array.Find(StoreKind.All, Kind => Kind.Id == Model.Store?.Id)?.Title ?? string.Empty;
+        public string? StoreBlock => WillChange ? Name + " cannot start now. Its files are about to change."
+            : Download is { ChangesFiles: true } ? Name + " cannot start now. " + Download.Detail : null;
+
+        public void StoreChanged()
+        {
+            RaiseStore();
+            LoadArt();
+        }
+
+        private void RaiseStore()
+        {
+            foreach (string Changed in new[] { nameof(Download), nameof(HasDownload), nameof(HasUpdate), nameof(HasStoreNotice), nameof(StoreNotice), nameof(SteamNote), nameof(CanRepair), nameof(CanLeave) })
+                Raise(Changed);
+            RaiseStatus();
+            LaunchCommand.Refresh();
+        }
         public AsyncCommand BrowseExecutableCommand { get; }
         public AsyncCommand BrowseWorkingDirectoryCommand { get; }
         public RelayCommand OpenFolderCommand { get; }
@@ -290,6 +355,9 @@ namespace BrovanGUI.ViewModels
                 if (Running)
                     return "Running";
 
+                if (Download is { ShortDetail.Length: > 0 })
+                    return Download.ShortDetail;
+
                 if (ExecutableMissing)
                     return IsInstalled && Executable.Length == 0 ? "No launch shortcut" : "File missing";
 
@@ -412,8 +480,8 @@ namespace BrovanGUI.ViewModels
             ShowingSettings = false;
         }
 
-        public bool CanLocate => !IsInstalled && ExecutableMissing && !Running;
-        public bool CanLaunch => !ExecutableMissing && !Running;
+        public bool CanLocate => !IsInstalled && !IsStoreGame && ExecutableMissing && !Running;
+        public bool CanLaunch => !ExecutableMissing && !Running && StoreBlock == null;
 
         private void RaiseLast()
         {
@@ -457,7 +525,8 @@ namespace BrovanGUI.ViewModels
             }
         }
 
-        public string? InstalledProblem => !IsInstalled || !FileMissing || Running ? null
+        public string? InstalledProblem => IsStoreGame && FileMissing && Download == null ? "The program of this game is gone. Repair the game to get it back."
+            : !IsInstalled || !FileMissing || Running ? null
             : Executable.Length == 0 ? "The installer of this program made no shortcut, so Brovan has nothing to launch."
             : "The file of this installed program is gone, so it cannot be launched.";
 
@@ -613,9 +682,9 @@ namespace BrovanGUI.ViewModels
                     if (IsDiscarded || Executable != Program || Model.Cover != Own)
                         return;
 
-                    Cover.Point(Found.Cover);
+                    Cover.Point(Found.Cover ?? Model.Store?.Cover);
                     FileSeen(Check, Missing);
-                    HeroArtwork.Point(Found.Hero);
+                    HeroArtwork.Point(Found.Hero ?? Model.Store?.Hero);
                 });
             });
         }

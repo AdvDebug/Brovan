@@ -14,6 +14,8 @@ namespace BrovanGUI.Models
 
         public static bool Flag(this JsonObject Reply, string Name) => Reply[Name] is JsonValue Value && Value.TryGetValue(out bool Found) && Found;
 
+        public static long Long(this JsonObject Reply, string Name) => Reply[Name] is JsonValue Value && Value.TryGetValue(out long Found) ? Found : 0;
+
         public static int Number(this JsonObject Reply, string Name) => Reply[Name] is JsonValue Value && Value.TryGetValue(out int Found) ? Found : 0;
 
         public static JsonObject Failure(string Error, string Message) => new JsonObject { ["ok"] = false, ["error"] = Error, ["message"] = Message };

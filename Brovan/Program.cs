@@ -103,6 +103,9 @@ namespace Brovan
             Console.WriteLine("  --no-smp          Run guest threads one at a time, through the cooperative scheduler.");
             Console.WriteLine("  --no-guest-kernel Send every system call to the host, even those a hypervisor backend can serve inside the guest.");
             Console.WriteLine("  --cwd <dir>       Directory the emulated program starts in. Defaults to the directory of the binary.");
+            Console.WriteLine("  --program-root <dir>");
+            Console.WriteLine("                    Folder that holds all files of the program, when the binary is in a subfolder. On Linux");
+            Console.WriteLine("                    the program sees only the directory of the binary without it.");
             Console.WriteLine("  --jit-cache[=<dir>]");
             Console.WriteLine("                    Directory for the persisted Unicorn JIT code cache, which lets a");
             Console.WriteLine("                    program skip re-translating itself on every launch. Defaults to");
@@ -490,6 +493,7 @@ namespace Brovan
             string Command = null;
             string FilePath = null;
             string WorkingDirectory = null;
+            string ProgramRoot = null;
             string GuestCommandLine = null;
             List<string> ProgramArgumentsList = new List<string>();
 
@@ -524,6 +528,13 @@ namespace Brovan
                             continue;
 
                         WorkingDirectory = DecodeArgumentValue(RemainingArgs[i + 1]);
+                        i++;
+                        continue;
+                    case "--program-root":
+                        if (i + 1 >= RemainingArgs.Count)
+                            continue;
+
+                        ProgramRoot = DecodeArgumentValue(RemainingArgs[i + 1]);
                         i++;
                         continue;
                     case "--guest-cmdline":
@@ -566,6 +577,10 @@ namespace Brovan
             BinaryFormat TargetFormat = BinaryFile.GetBinaryFormat(FilePath);
             if (TargetFormat != BinaryFormat.ELF && !TryPrepareWindowsFiles())
                 return;
+
+            if (ProgramRoot != null && !GeneralHelper.IO.MountWindowsProgramRoot(FilePath, ProgramRoot, WindowsGuestIdentity.ProfilePath)
+                && GeneralHelper.IO.ToGuestWindowsPath(FilePath) == null)
+                Utils.LogError("[-] The folder of the program could not be mounted whole.");
 
             string[] ProgramArguments = ProgramArgumentsList.ToArray();
             string RawProgramArguments = GuestCommandLine ?? BuildRawProgramArguments(ProgramArguments);

@@ -523,6 +523,26 @@
         <Setter Property="FontWeight" Value="Normal" />
     </Style>
 
+    <Style Selector="Button.nav.recent Path.icon">
+        <Setter Property="Stroke" Value="{DynamicResource TextSecondary}" />
+    </Style>
+
+    <Style Selector="Button.nav.recent Path.icon.accent">
+        <Setter Property="Stroke" Value="{DynamicResource Accent}" />
+    </Style>
+
+    <Style Selector="Button.nav TextBlock.badge">
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="FontFeatures" Value="tnum" />
+        <Setter Property="Foreground" Value="{DynamicResource Accent}" />
+    </Style>
+
+    <Style Selector="views|BlockBar">
+        <Setter Property="Fill" Value="{DynamicResource Accent}" />
+        <Setter Property="Rest" Value="{DynamicResource BgSelected}" />
+    </Style>
+
     <Style Selector="Button.small:not(.grey):not(.danger) TextBlock">
         <Setter Property="Foreground" Value="{DynamicResource OnAccent}" />
     </Style>

@@ -135,7 +135,7 @@ namespace BrovanGUI.ViewModels
         public void Refresh()
         {
             List<ProfileViewModel> All = Owner.ProfilesForSelectedBase().ToList();
-            bool Both = All.Exists(Profile => Profile.IsInstalled) && All.Exists(Profile => !Profile.IsInstalled);
+            bool Both = All.Exists(Profile => Profile.IsInstalled) && All.Exists(IsAddedProgram);
             if (Both != BothKinds)
             {
                 BothKinds = Both;
@@ -163,7 +163,7 @@ namespace BrovanGUI.ViewModels
                 return;
             }
 
-            List<ProfileViewModel> Shown = All.FindAll(Profile => (Tab == LibraryTab.All || Profile.IsInstalled == (Tab == LibraryTab.Installed))
+            List<ProfileViewModel> Shown = All.FindAll(Profile => (Tab == LibraryTab.All || (Tab == LibraryTab.Installed ? Profile.IsInstalled : IsAddedProgram(Profile)))
                 && (Wanted.Length == 0 || Profile.Name.Contains(Wanted, StringComparison.OrdinalIgnoreCase)));
             if (Owner.Library.SortByRecent)
                 Shown = Shown.OrderByDescending(Profile => Profile.Model.LastLaunched).ToList();
@@ -179,10 +179,13 @@ namespace BrovanGUI.ViewModels
             Show(Next, Shown);
         }
 
+        private static bool IsAddedProgram(ProfileViewModel Profile) => !Profile.IsInstalled && !Profile.IsStoreGame;
+
         private void ShowGames(StoreViewModel Store, string Wanted)
         {
-            List<StoreGameViewModel> Shown = Store.Games.FindAll(Game => Wanted.Length == 0 || Game.Name.Contains(Wanted, StringComparison.OrdinalIgnoreCase));
-            Shown.Sort((Left, Right) => string.Compare(Left.Name, Right.Name, StringComparison.CurrentCultureIgnoreCase));
+            List<StoreGameViewModel> Games = Store.Games.FindAll(Game => Wanted.Length == 0 || Game.Name.Contains(Wanted, StringComparison.OrdinalIgnoreCase));
+            Games.Sort((Left, Right) => string.Compare(Left.Name, Right.Name, StringComparison.CurrentCultureIgnoreCase));
+            List<object> Shown = Games.ConvertAll<object>(Game => (object?)Owner.StoreProfile(Store.Id, Game.App) ?? Game);
             List<object> Next = new List<object>();
             if (Shown.Count != 0)
                 Next.Add(new HeadRow(this, Store.CountText, Store.CountNote, false));

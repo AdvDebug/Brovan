@@ -35,6 +35,24 @@ namespace BrovanGUI.Models
         public string CatalogName { get; set; } = string.Empty;
         public string CatalogArguments { get; set; } = string.Empty;
         public string CatalogWorkingDirectory { get; set; } = string.Empty;
+        public StoreInstall? Store { get; set; }
+    }
+
+    public sealed class StoreInstall
+    {
+        public string Id { get; set; } = string.Empty;
+        public string App { get; set; } = string.Empty;
+        public string Namespace { get; set; } = string.Empty;
+        public string Item { get; set; } = string.Empty;
+        public string Root { get; set; } = string.Empty;
+        public string Program { get; set; } = string.Empty;
+        public string Build { get; set; } = string.Empty;
+        public string Version { get; set; } = string.Empty;
+        public string Latest { get; set; } = string.Empty;
+        public bool MayNeedSteam { get; set; }
+        public DateTime? Checked { get; set; }
+        public string? Cover { get; set; }
+        public string? Hero { get; set; }
     }
 
     public sealed class RunRecord
@@ -52,6 +70,7 @@ namespace BrovanGUI.Models
         public string BrovanPath { get; set; } = string.Empty;
         public string Theme { get; set; } = "dark";
         public string SelectedProfile { get; set; } = string.Empty;
+        public string GamesFolder { get; set; } = string.Empty;
         public bool OutputOpen { get; set; }
         public double OutputHeight { get; set; } = 260;
         public bool LicenseAccepted { get; set; }
@@ -161,6 +180,7 @@ namespace BrovanGUI.Models
             Document.BrovanPath ??= string.Empty;
             Document.Theme ??= "dark";
             Document.SelectedProfile ??= string.Empty;
+            Document.GamesFolder ??= string.Empty;
             Document.Defaults = WithoutNulls(Document.Defaults);
             Document.Profiles ??= new();
             Document.Profiles.RemoveAll(Profile => Profile == null);
@@ -182,9 +202,24 @@ namespace BrovanGUI.Models
                 Profile.Settings = WithoutNulls(Profile.Settings);
                 Profile.Runs ??= new();
                 Profile.Runs.RemoveAll(Run => Run == null);
+                Profile.Store = WithoutGaps(Profile.Store);
             }
 
             return Document;
+        }
+
+        private static StoreInstall? WithoutGaps(StoreInstall? Store)
+        {
+            if (Store == null || string.IsNullOrEmpty(Store.Id) || string.IsNullOrEmpty(Store.App) || !Path.IsPathFullyQualified(Store.Root ?? string.Empty))
+                return null;
+
+            Store.Namespace ??= string.Empty;
+            Store.Item ??= string.Empty;
+            Store.Program ??= string.Empty;
+            Store.Build ??= string.Empty;
+            Store.Version ??= string.Empty;
+            Store.Latest ??= string.Empty;
+            return Store;
         }
 
         private static Dictionary<string, string> WithoutNulls(Dictionary<string, string>? Settings)

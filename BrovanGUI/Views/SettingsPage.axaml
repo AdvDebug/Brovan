@@ -61,6 +61,14 @@
                         </ItemsControl>
                     </views:Section>
 
+                    <views:Section Header="Games">
+                        <StackPanel>
+                            <views:SettingCard Header="Games folder" Description="{Binding GamesFolderText}">
+                                <Button Classes="quiet" Content="Change" Command="{Binding ChangeGamesFolderCommand}" />
+                            </views:SettingCard>
+                        </StackPanel>
+                    </views:Section>
+
                     <ItemsControl ItemsSource="{Binding Categories}">
                         <ItemsControl.ItemsPanel>
                             <ItemsPanelTemplate>

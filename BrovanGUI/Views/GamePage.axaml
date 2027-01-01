@@ -18,12 +18,26 @@
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" MaxWidth="1400" />
                     </Grid.ColumnDefinitions>
-                    <Grid ColumnDefinitions="Auto,*" Margin="28,14,28,18">
+                    <Grid ColumnDefinitions="Auto,*,Auto" Margin="28,14,28,18">
                         <views:CoverView Cover="{Binding Cover}" Initial="{Binding Initial}" Width="68" Margin="0,0,18,0" IsVisible="{Binding !HasHero}" />
                         <StackPanel Grid.Column="1" VerticalAlignment="Center">
                             <TextBlock Classes="title" Text="{Binding Name}" FontSize="28" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" />
                             <TextBlock Classes="soft" Text="{Binding StateText}" Margin="1,2,0,0" HorizontalAlignment="Left" />
+                            <TextBlock Classes="warntext" Text="{Binding SteamNote}" TextWrapping="Wrap" Margin="1,2,0,0" IsVisible="{Binding SteamNote, Converter={x:Static ObjectConverters.IsNotNull}}" />
                         </StackPanel>
+                        <Panel Grid.Column="2" Margin="18,0,0,0" VerticalAlignment="Center">
+                            <Button Theme="{StaticResource KeyButton}" Classes="launch" AutomationProperties.Name="Install" Command="{Binding InstallCommand}" IsVisible="{Binding CanInstall}" IsEnabled="{Binding CanStartInstall}">
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Path Classes="icon onaccent" Width="15" MaxHeight="15" Data="{StaticResource IconDownload}" />
+                                    <TextBlock Text="Install" Foreground="{DynamicResource OnAccent}" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <StackPanel Orientation="Horizontal" Spacing="10" IsVisible="{Binding HasDownload}">
+                                <Button Theme="{StaticResource KeyButton}" Classes="launch grey" Command="{Binding Download.PauseCommand}" Content="Pause" IsVisible="{Binding Download.CanPause, FallbackValue=False}" />
+                                <Button Theme="{StaticResource KeyButton}" Classes="launch grey" Command="{Binding Download.ResumeCommand}" Content="{Binding Download.ResumeText}" IsVisible="{Binding Download.CanResume, FallbackValue=False}" />
+                                <Button Classes="quiet" Command="{Binding Download.CancelCommand}" Content="Cancel" IsVisible="{Binding Download.CanCancel, FallbackValue=False}" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Panel>
                     </Grid>
                 </Grid>
 
@@ -33,7 +47,46 @@
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" MaxWidth="1400" />
                     </Grid.ColumnDefinitions>
-                    <StackPanel Margin="28,20,28,36" MaxWidth="560" HorizontalAlignment="Left" MinWidth="420">
+                    <Grid Margin="28,20,28,36">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.3*" MaxWidth="560" />
+                            <ColumnDefinition Width="44" />
+                            <ColumnDefinition Width="1*" MaxWidth="560" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock Classes="listhead" Text="{Binding InstallHead}" Margin="0,0,0,4" />
+                            <StackPanel Spacing="12" Margin="0,8,0,14" IsVisible="{Binding HasDownload}">
+                                <TextBlock Text="{Binding Download.Detail}" Classes.warntext="{Binding Download.IsFailed, FallbackValue=False}" FontFeatures="tnum" TextWrapping="Wrap" />
+                                <views:BlockBar Value="{Binding Download.Fraction, FallbackValue=0}" AutomationProperties.Name="Progress" />
+                            </StackPanel>
+                            <StackPanel Spacing="8" Margin="0,8,0,12" IsVisible="{Binding InstallProblem, Converter={x:Static ObjectConverters.IsNotNull}}">
+                                <TextBlock Classes="warntext" Text="{Binding InstallProblem}" TextWrapping="Wrap" />
+                                <Button Classes="quiet" Command="{Binding AgainCommand}" Content="Try again" IsVisible="{Binding CanAskAgain}" HorizontalAlignment="Left" />
+                            </StackPanel>
+                            <Border Classes="line">
+                                <Grid ColumnDefinitions="110,*,Auto">
+                                    <TextBlock Classes="soft" Text="Folder" VerticalAlignment="Center" />
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding FolderText}" TextTrimming="PathSegmentEllipsis" ToolTip.Tip="{Binding FolderText}" />
+                                        <TextBlock Classes="soft" Text="{Binding FreeText}" FontSize="13" />
+                                    </StackPanel>
+                                    <Button Grid.Column="2" Classes="quiet" Command="{Binding ChangeFolderCommand}" Content="Change" Margin="12,0,0,0" VerticalAlignment="Center" IsVisible="{Binding CanInstall}" />
+                                </Grid>
+                            </Border>
+                            <Border Classes="line" IsVisible="{Binding CanInstall}">
+                                <Grid ColumnDefinitions="110,*">
+                                    <TextBlock Classes="soft" Text="Download" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="{Binding DownloadText}" VerticalAlignment="Center" />
+                                </Grid>
+                            </Border>
+                            <Border Classes="line" IsVisible="{Binding CanInstall}">
+                                <Grid ColumnDefinitions="110,*">
+                                    <TextBlock Classes="soft" Text="On disk" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="{Binding DiskText}" VerticalAlignment="Center" />
+                                </Grid>
+                            </Border>
+                        </StackPanel>
+                    <StackPanel Grid.Column="2">
                         <TextBlock Classes="listhead" Text="Details" Margin="0,0,0,4" />
                         <Border Classes="line">
                             <Grid ColumnDefinitions="92,*,Auto">
@@ -43,6 +96,7 @@
                             </Grid>
                         </Border>
                     </StackPanel>
+                    </Grid>
                 </Grid>
             </StackPanel>
         </ScrollViewer>

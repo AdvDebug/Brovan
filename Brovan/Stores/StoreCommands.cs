@@ -504,6 +504,7 @@ namespace Brovan.Stores
                 writer.WriteString("hash", install.BuildKey);
                 writer.WriteNumber("installBytes", install.DiskBytes ?? install.Plan.InstallSize);
                 writer.WriteBoolean("needsClient", needsClient);
+                writer.WriteBoolean("mayNeedSteam", client is SteamClient && install.Plan.MayNeedSteam);
                 writer.WriteNumber("downloadBytes", estimate?.DownloadBytes ?? install.Plan.DownloadSize);
                 writer.WriteNumber("extraBytes", estimate?.ExtraBytes ?? install.Plan.InstallSize);
                 writer.WriteBoolean("update", estimate?.Update ?? false);

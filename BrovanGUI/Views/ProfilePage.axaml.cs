@@ -61,6 +61,12 @@ namespace BrovanGUI.Views
             (DataContext as ProfileViewModel)?.OpenFolderCommand.Execute(null);
         }
 
+        private void RepairClick(object? Sender, RoutedEventArgs Event)
+        {
+            MoreButton.Flyout?.Hide();
+            (DataContext as ProfileViewModel)?.RepairCommand.Execute(null);
+        }
+
         private void CloseMenu(object? Sender, RoutedEventArgs Event) => MoreButton.Flyout?.Hide();
 
         private void MoreClosed(object? Sender, EventArgs Event) => Ask(false);

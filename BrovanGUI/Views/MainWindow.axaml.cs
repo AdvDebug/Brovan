@@ -19,7 +19,7 @@ namespace BrovanGUI.Views
         private const double NarrowWidth = 1100;
         private const double SmallWidth = 960;
         private const double FrameHeight = 40;
-        private static readonly TimeSpan LeaveLimit = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan LeaveLimit = TimeSpan.FromSeconds(10);
 
         private readonly MainViewModel ViewModel;
         private StarCard? Card;
@@ -114,7 +114,7 @@ namespace BrovanGUI.Views
                     return;
                 }
 
-                if (!StoresLeft && Event.CloseReason == WindowCloseReason.WindowClosing && ViewModel.Accounts.IsBusy)
+                if (!StoresLeft && Event.CloseReason == WindowCloseReason.WindowClosing && (ViewModel.Accounts.IsBusy || ViewModel.Downloads.IsDownloading))
                 {
                     Event.Cancel = true;
                     CloseConfirmed = true;

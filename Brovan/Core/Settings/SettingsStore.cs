@@ -329,7 +329,7 @@ namespace Brovan.Core.Settings
         // Options that are not settings but still take a value, which the parser has to step over.
         private static readonly string[] ValueTaking =
         {
-            "-c", "--command", "--cwd", "--guest-cmdline", "--windows-iso", "--windows-image", "--regdir",
+            "-c", "--command", "--cwd", "--program-root", "--guest-cmdline", "--windows-iso", "--windows-image", "--regdir",
         };
 
         // The first bare token is the program path, so nothing after it is read as an option.

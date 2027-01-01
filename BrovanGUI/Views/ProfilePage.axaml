@@ -23,6 +23,7 @@
                         <StackPanel Grid.Column="1" VerticalAlignment="Center">
                             <TextBlock Classes="title" Text="{Binding Name}" FontSize="28" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" />
                             <TextBlock Classes="soft" Classes.failtext="{Binding EndedBadly}" Classes.accenttext="{Binding IsRunning}" Text="{Binding LastSentence}" Margin="1,2,0,0" HorizontalAlignment="Left" ToolTip.Tip="{Binding SidebarTip}" />
+                            <TextBlock Classes="warntext" Text="{Binding SteamNote}" TextWrapping="Wrap" Margin="1,2,0,0" IsVisible="{Binding SteamNote, Converter={x:Static ObjectConverters.IsNotNull}}" />
                         </StackPanel>
                         <Panel Grid.Column="2" Margin="18,0,0,0" VerticalAlignment="Center">
                             <Button Theme="{StaticResource KeyButton}" Classes="launch" AutomationProperties.Name="Launch" Command="{Binding LaunchCommand}" IsVisible="{Binding CanLaunch}" ToolTip.Tip="Ctrl+Enter or F5">
@@ -65,6 +66,12 @@
                                                 <StackPanel Orientation="Horizontal" Spacing="10">
                                                     <Path Classes="icon" Width="14" MaxHeight="14" Data="{StaticResource IconReset}" />
                                                     <TextBlock Text="Use the automatic cover" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Classes="menuitem" Click="RepairClick" IsVisible="{Binding CanRepair}">
+                                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                                    <Path Classes="icon" Width="14" MaxHeight="14" Data="{StaticResource IconWrench}" />
+                                                    <TextBlock Text="Check and repair the files" VerticalAlignment="Center" />
                                                 </StackPanel>
                                             </Button>
                                             <Separator Margin="0,4" />
@@ -111,6 +118,23 @@
                             <ContentControl ContentTemplate="{StaticResource WarningBanner}" Content="{Binding BackendWarning}"
                                             IsVisible="{Binding BackendWarning, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                         </StackPanel>
+
+                        <views:StepBorder Classes="card" Padding="22,16" IsVisible="{Binding HasStoreNotice}">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel VerticalAlignment="Center" Spacing="10">
+                                    <TextBlock Text="{Binding StoreNotice}" FontFeatures="tnum" TextWrapping="Wrap" />
+                                    <views:BlockBar Value="{Binding Download.Fraction, FallbackValue=0}" IsVisible="{Binding HasDownload}" AutomationProperties.Name="Progress" />
+                                </StackPanel>
+                                <Panel Grid.Column="1" Margin="20,0,0,0" VerticalAlignment="Center">
+                                    <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding UpdateCommand}" Content="Update" IsVisible="{Binding HasUpdate}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding HasDownload}">
+                                        <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding Download.PauseCommand}" Content="Pause" IsVisible="{Binding Download.CanPause, FallbackValue=False}" />
+                                        <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding Download.ResumeCommand}" Content="{Binding Download.ResumeText}" IsVisible="{Binding Download.CanResume, FallbackValue=False}" />
+                                        <Button Classes="quiet" Command="{Binding Download.CancelCommand}" Content="Cancel" IsVisible="{Binding Download.CanCancel, FallbackValue=False}" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Panel>
+                            </Grid>
+                        </views:StepBorder>
 
                         <ContentControl x:Name="CrashCard" Content="{Binding Crash}" IsVisible="{Binding Crash, Converter={x:Static ObjectConverters.IsNotNull}}">
                             <ContentControl.ContentTemplate>
@@ -209,6 +233,12 @@
                                     <Grid ColumnDefinitions="92,*,Auto">
                                         <TextBlock Classes="soft" Text="Kind" VerticalAlignment="Center" />
                                         <TextBlock Grid.Column="1" Text="{Binding KindText}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                    </Grid>
+                                </Border>
+                                <Border Classes="line" IsVisible="{Binding IsStoreGame}">
+                                    <Grid ColumnDefinitions="92,*,Auto">
+                                        <TextBlock Classes="soft" Text="Store" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="1" Text="{Binding StoreTitle}" VerticalAlignment="Center" />
                                     </Grid>
                                 </Border>
                                 <Border Classes="line">

@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Text.Json.Nodes;
 using System.Text.Json;
 using Brovan.Core.Helpers;
 using Avalonia;
@@ -15,6 +16,7 @@ namespace BrovanGUI.ViewModels
         Library,
         Profile,
         Game,
+        Downloads,
         Setup,
         Settings,
         Onboarding,
@@ -106,6 +108,7 @@ namespace BrovanGUI.ViewModels
             AddProfileCommand = new AsyncCommand(AddProfile, ReportError);
             Accounts = new StoreAccounts(Array.ConvertAll(StoreKind.All, Kind => Kind.Id), () => InheritedValue(BrovanHost.LowMemoryKey));
             Stores = Array.ConvertAll(StoreKind.All, Kind => new StoreViewModel(this, Accounts, Kind));
+            Downloads = new DownloadsViewModel(this, Accounts);
             Home = new LibraryViewModel(this);
             ApplyingCatalog = true;
             foreach (Profile Model in Library.Profiles)
@@ -116,6 +119,11 @@ namespace BrovanGUI.ViewModels
             CancelPackageCommand = new RelayCommand(() => SetPendingPackage(null));
             ShowSetupCommand = new RelayCommand(ShowSetup);
             ShowSettingsCommand = new RelayCommand(() => CurrentPageKind = PageKind.Settings);
+            ShowDownloadsCommand = new RelayCommand(() =>
+            {
+                CurrentPageKind = PageKind.Downloads;
+                Downloads.PageOpened();
+            });
             OpenManualCommand = new RelayCommand(() => BrovanHost.OpenExternal("https://github.com/AdvDebug/Brovan/wiki"));
 
             Setup = new SetupViewModel(this);
@@ -136,6 +144,7 @@ namespace BrovanGUI.ViewModels
                 Page = BrovanExecutable == null ? PageKind.Setup : PageKind.Library;
 
             SchemaLoad = LoadSchema();
+            Downloads.Start();
             if (LaunchProfile != null)
                 LaunchNamed(LaunchProfile);
         }
@@ -160,6 +169,7 @@ namespace BrovanGUI.ViewModels
         public ObservableCollection<ProfileViewModel> Profiles { get; }
         public StoreAccounts Accounts { get; }
         public StoreViewModel[] Stores { get; }
+        public DownloadsViewModel Downloads { get; }
         public StoreGameViewModel? OpenedGame { get; private set; }
         public LibraryViewModel Home { get; }
         public ObservableCollection<ProfileViewModel> RunningProfiles { get; } = new ObservableCollection<ProfileViewModel>();
@@ -172,6 +182,7 @@ namespace BrovanGUI.ViewModels
         public RelayCommand InstallPackageCommand { get; }
         public RelayCommand CancelPackageCommand { get; }
         public RelayCommand ShowLibraryCommand { get; }
+        public RelayCommand ShowDownloadsCommand { get; }
         public RelayCommand ShowSetupCommand { get; }
         public RelayCommand ShowSettingsCommand { get; }
         public RelayCommand OpenManualCommand { get; }
@@ -285,6 +296,7 @@ namespace BrovanGUI.ViewModels
         private ProfileViewModel? Marked;
         public bool IsProfilePage => Page == PageKind.Profile;
         public bool IsGamePage => Page == PageKind.Game;
+        public bool IsDownloadsPage => Page == PageKind.Downloads;
 
         // A program can be moved, and midnight can pass, while the window is in the back.
         public void RefreshPrograms()
@@ -336,6 +348,8 @@ namespace BrovanGUI.ViewModels
                 Raise(nameof(IsOnboarding));
                 Raise(nameof(IsProfilePage));
                 Raise(nameof(IsGamePage));
+                Raise(nameof(IsDownloadsPage));
+                Downloads.Refresh();
                 Raise(nameof(ShowOutputBar));
             }
         }
@@ -369,14 +383,126 @@ namespace BrovanGUI.ViewModels
         {
             PageKind.Setup => Setup,
             PageKind.Settings => Settings,
+            PageKind.Downloads => Downloads,
             PageKind.Onboarding => Onboarding,
             PageKind.Profile when Selected != null => Selected,
             PageKind.Game when OpenedGame != null => OpenedGame,
             _ => HasProfiles || Home?.ShownStore != null ? Home! : Welcome,
         };
 
+        public string GamesFolder => Library.GamesFolder.Length != 0 ? Library.GamesFolder : Models.GamesFolder.Default;
+
+        public async Task ChangeGamesFolder()
+        {
+            string? Picked = await Dialogs.PickFolderAsync("Choose the folder for new games");
+            if (Picked == null)
+                return;
+
+            Library.GamesFolder = Picked;
+            Save();
+            Settings.GamesFolderChanged();
+        }
+
+        public string NewGameFolder(string Title) => Models.GamesFolder.NewFolder(GamesFolder, Title,
+            Folder => Downloads.Holds(Folder) || Library.Profiles.Exists(Profile => string.Equals(Profile.Store?.Root, Folder, StringComparison.OrdinalIgnoreCase)));
+
+        public ProfileViewModel? StoreProfile(string Store, string App) =>
+            Profiles.FirstOrDefault(Profile => Profile.Model.Store is StoreInstall Kept && Kept.Id == Store && Kept.App == App);
+
+        public StoreGameViewModel? StoreGame(string Store, string App) =>
+            Array.Find(Stores, Known => Known.Id == Store)?.Games.Find(Game => Game.App == App);
+
+        public void StoreDownloadChanged(string Store, string App, DownloadViewModel? Entry)
+        {
+            if (StoreProfile(Store, App) is ProfileViewModel Profile)
+                Profile.Download = Entry;
+            if (StoreGame(Store, App) is StoreGameViewModel Game)
+                Game.Download = Entry;
+        }
+
+        // Null when the game is in the library, else what stopped it.
+        public string? AdoptStoreGame(DownloadViewModel Entry)
+        {
+            string Root = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(Entry.Root));
+            string Program = InFolder(Root, Entry.Installed?.Text("launchExe")) ?? string.Empty;
+            string Start = InFolder(Root, Entry.Installed?.Text("launchDirectory")) ?? string.Empty;
+            string Words = Entry.Installed?.Text("launchCommand") ?? string.Empty;
+            ProfileViewModel? Known = StoreProfile(Entry.Store, Entry.App);
+            Profile Model = Known?.Model ?? new Profile { Name = Entry.Title };
+            Model.Store ??= new StoreInstall { Id = Entry.Store, App = Entry.App };
+            StoreInstall Kept = Model.Store;
+            Kept.Namespace = Entry.Namespace;
+            Kept.Item = Entry.Item;
+            Kept.Root = Root;
+            Kept.Build = Entry.Installed?.Text("hash") ?? string.Empty;
+            Kept.Version = Entry.Installed?.Text("version") ?? string.Empty;
+            Kept.Latest = string.Empty;
+            Kept.MayNeedSteam = Entry.Store == "steam" && Entry.Installed?.Flag("mayNeedSteam") == true;
+            Kept.Checked = null;
+            Kept.Cover = Entry.CoverAddress.Length != 0 ? Entry.CoverAddress : Kept.Cover;
+            Kept.Hero = StoreGame(Entry.Store, Entry.App)?.HeroAddress ?? Kept.Hero;
+            string OldProgram = Kept.Program, OldWords = Model.CatalogArguments, OldStart = Model.CatalogWorkingDirectory;
+            Kept.Program = Program;
+            Model.CatalogArguments = Words;
+            Model.CatalogWorkingDirectory = Start;
+            if (Known == null)
+            {
+                Model.Executable = Program;
+                Model.Arguments = Words;
+                Model.WorkingDirectory = Start;
+                Library.Profiles.Add(Model);
+                Known = new ProfileViewModel(Model, this);
+                Known.Rebuild(Schema);
+                Profiles.Add(Known);
+            }
+            else
+            {
+                if (Known.Executable == OldProgram || Known.ExecutableMissing)
+                    Known.Executable = Program;
+                if (Known.Arguments == OldWords)
+                    Known.Arguments = Words;
+                if (Known.WorkingDirectory == OldStart)
+                    Known.WorkingDirectory = Start;
+            }
+
+            Known.StoreChanged();
+            RefreshLibrary();
+            if (Page == PageKind.Game && OpenedGame?.Store.Id == Entry.Store && OpenedGame.App == Entry.App)
+                SelectedProfile = Known;
+
+            SaveTimer.Stop();
+            return Library.SavingDisabled ? "The library file cannot be written, so " + Entry.Title + " is not in it after the next start." : LibraryStore.Save(Library);
+        }
+
+        private static string? InFolder(string Root, string? Relative)
+        {
+            if (string.IsNullOrEmpty(Relative))
+                return null;
+
+            string Whole = System.IO.Path.GetFullPath(System.IO.Path.Combine(Root, Relative.Replace('\\', '/')));
+            return Whole.StartsWith(Root + System.IO.Path.DirectorySeparatorChar, StringComparison.Ordinal) ? Whole : null;
+        }
+
+        public async Task UninstallStoreGame(ProfileViewModel Profile)
+        {
+            StoreInstall Kept = Profile.Model.Store!;
+            Profile.FilesChange = true;
+            JsonObject Reply = await Accounts.ChangeFolder(Kept.Id, "installRemove", new JsonObject { ["root"] = Kept.Root });
+            Profile.FilesChange = false;
+            // A folder that somebody deleted is gone. One on a drive that is not there is not.
+            if (!Reply.Ok() && (System.IO.Directory.Exists(Kept.Root) || !System.IO.Directory.Exists(System.IO.Path.GetPathRoot(Kept.Root))))
+            {
+                ReportProblem(Profile.Name + " was not uninstalled. " + Reply.Text("message"));
+                return;
+            }
+
+            RemoveProfile(Profile);
+            Downloads.Forget(Kept.Id, Kept.App);
+        }
+
         public void OpenGame(StoreGameViewModel Game)
         {
+            _ = Game.Describe();
             Home.Opened = Game;
             OpenedGame = Game;
             CurrentPageKind = PageKind.Game;
@@ -874,9 +1000,12 @@ namespace BrovanGUI.ViewModels
 
         public void Remove(ProfileViewModel Profile)
         {
-            if (Profile.IsInstalled)
-                return;
+            if (!Profile.IsInstalled && !Profile.IsStoreGame)
+                RemoveProfile(Profile);
+        }
 
+        private void RemoveProfile(ProfileViewModel Profile)
+        {
             Stop(Profile);
             var Available = ProfilesForSelectedBase().ToList();
             int Index = Available.IndexOf(Profile);
@@ -892,9 +1021,25 @@ namespace BrovanGUI.ViewModels
 
         public async Task Launch(ProfileViewModel Profile)
         {
-            if (!CanLaunch(Profile))
+            if (Profile.IsStarting || !CanLaunch(Profile))
                 return;
 
+            Profile.IsStarting = true;
+            try
+            {
+                if (Profile.IsStoreGame)
+                    await Downloads.Ready;
+                if (CanLaunch(Profile))
+                    await LaunchChecked(Profile);
+            }
+            finally
+            {
+                Profile.IsStarting = false;
+            }
+        }
+
+        private async Task LaunchChecked(ProfileViewModel Profile)
+        {
             if (!SchemaLoad.IsCompleted || Schema.Length == 0)
             {
                 await SchemaReady();
@@ -937,6 +1082,12 @@ namespace BrovanGUI.ViewModels
                 !InstalledProgramsFingerprint.ContainsGuestFile(Profile.Model.InstalledBase!, Profile.Executable)))
             {
                 ReportProblem("The installed program is unavailable in this Brovan installation.");
+                return false;
+            }
+
+            if (Profile.StoreBlock is string Block)
+            {
+                ReportProblem(Block);
                 return false;
             }
 
@@ -989,6 +1140,7 @@ namespace BrovanGUI.ViewModels
                 RunningProfiles.Remove(Profile);
                 bool Stopped = StoppedByUser.Remove(Profile);
                 Profile.IsRunning = false;
+                Downloads.FinishStaged();
                 RunRecord Run = Profile.RecordRun(Code, Stopped, Session);
                 RanWell = (Code == 0 || Stopped) && Run.Seconds >= GoodRun.TotalSeconds;
                 _ = DescribeRun(Profile, Run, Executable);

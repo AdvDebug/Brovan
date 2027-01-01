@@ -1,0 +1,101 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:BrovanGUI.ViewModels"
+             xmlns:views="using:BrovanGUI.Views"
+             x:Class="BrovanGUI.Views.DownloadsPage"
+             x:DataType="vm:DownloadsViewModel">
+
+    <UserControl.DataTemplates>
+        <DataTemplate DataType="vm:DownloadViewModel">
+            <Border Classes="line" Padding="0,12">
+                <Grid ColumnDefinitions="Auto,*,Auto">
+                    <views:CoverView Cover="{Binding Cover}" Initial="{Binding Initial}" Steps="1" Width="34" />
+                    <StackPanel Grid.Column="1" Spacing="1" Margin="16,0" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Title}" />
+                        <TextBlock Classes="soft" Classes.warntext="{Binding IsFailed}" Text="{Binding Detail}" FontSize="13" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <Button Classes="quiet" Command="{Binding FirstCommand}" Content="Download now" IsVisible="{Binding CanGoFirst}" VerticalAlignment="Center" />
+                        <Button Classes="quiet" Command="{Binding ResumeCommand}" Content="{Binding ResumeText}" IsVisible="{Binding CanResume}" VerticalAlignment="Center" />
+                        <Button Classes="quiet" Command="{Binding CancelCommand}" Content="Remove" IsVisible="{Binding CanCancel}" VerticalAlignment="Center" />
+                        <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding LaunchCommand}" Content="Launch" IsVisible="{Binding CanLaunch}" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </DataTemplate>
+    </UserControl.DataTemplates>
+
+    <DockPanel>
+        <Border x:Name="Bar" DockPanel.Dock="Top" Classes="topbar">
+            <TextBlock Classes="pagetitle" Text="Downloads" />
+        </Border>
+
+        <ScrollViewer x:Name="Scroller">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" MaxWidth="1100" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Margin="28,6,28,40" Spacing="26">
+                    <ContentControl ContentTemplate="{StaticResource WarningBanner}" Content="{Binding Problem}"
+                                    IsVisible="{Binding Problem, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+
+                    <views:StepBorder Classes="card" Padding="20" IsVisible="{Binding HasCurrent}">
+                        <ContentControl Content="{Binding Current}">
+                            <ContentControl.ContentTemplate>
+                                <DataTemplate DataType="vm:DownloadViewModel">
+                                    <Grid ColumnDefinitions="Auto,*,Auto">
+                                        <Button Classes="tile" Command="{Binding OpenCommand}" AutomationProperties.Name="{Binding Title}">
+                                            <views:CoverView Cover="{Binding Cover}" Initial="{Binding Initial}" Width="92" />
+                                        </Button>
+                                        <StackPanel Grid.Column="1" Margin="24,0" VerticalAlignment="Center">
+                                            <TextBlock Classes="title" Text="{Binding Title}" FontSize="22" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Title}" />
+                                            <TextBlock Classes="soft" Classes.warntext="{Binding IsFailed}" Text="{Binding Detail}" FontFeatures="tnum" TextWrapping="Wrap" Margin="0,3,0,0" />
+                                            <views:BlockBar Value="{Binding Fraction}" Margin="0,16,0,0" AutomationProperties.Name="Progress" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding PauseCommand}" Content="Pause" IsVisible="{Binding CanPause}" />
+                                            <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding ResumeCommand}" Content="{Binding ResumeText}" IsVisible="{Binding CanResume}" />
+                                            <Button Classes="quiet" Command="{Binding CancelCommand}" Content="Cancel" IsVisible="{Binding CanCancel}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Grid>
+                                </DataTemplate>
+                            </ContentControl.ContentTemplate>
+                        </ContentControl>
+                    </views:StepBorder>
+
+                    <StackPanel IsVisible="{Binding HasNext}">
+                        <TextBlock Classes="listhead" Text="Next" />
+                        <ItemsControl ItemsSource="{Binding Next}" />
+                    </StackPanel>
+
+                    <StackPanel IsVisible="{Binding HasUpdates}">
+                        <TextBlock Classes="listhead" Text="Updates" />
+                        <ItemsControl ItemsSource="{Binding Updates}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate DataType="vm:ProfileViewModel">
+                                    <Border Classes="line" Padding="0,12">
+                                        <Grid ColumnDefinitions="Auto,*,Auto">
+                                            <views:CoverView Cover="{Binding Cover}" Icon="{Binding Icon}" Tint="{Binding Tint}" Initial="{Binding Initial}" Steps="1" Width="34" />
+                                            <StackPanel Grid.Column="1" Spacing="1" Margin="16,0" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" />
+                                                <TextBlock Classes="soft" Text="You can play until it is ready" FontSize="13" />
+                                            </StackPanel>
+                                            <Button Grid.Column="2" Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding UpdateCommand}" Content="Update" VerticalAlignment="Center" />
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+
+                    <StackPanel IsVisible="{Binding HasDone}">
+                        <TextBlock Classes="listhead" Text="Done" />
+                        <ItemsControl ItemsSource="{Binding Done}" />
+                    </StackPanel>
+
+                    <TextBlock Classes="soft" Text="Nothing to download. Games from your Steam and Epic libraries show up here when you install them." TextWrapping="Wrap" IsVisible="{Binding IsEmpty}" />
+                </StackPanel>
+            </Grid>
+        </ScrollViewer>
+    </DockPanel>
+</UserControl>

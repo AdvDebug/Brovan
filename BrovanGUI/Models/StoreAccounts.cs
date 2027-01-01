@@ -83,10 +83,33 @@ namespace BrovanGUI.Models
         }
 
         public bool IsBusy => Open.Count != 0;
+        public bool IsLeaving => Leaving;
+
+        private void SaveLate(string Store)
+        {
+            if (Unsaved.Contains(Store) && Record(Store) is string Kept && Keep(Store, Kept))
+                Unsaved.Remove(Store);
+        }
+
+        // Closing the launcher waits for this one.
+        public Task<JsonObject> ChangeFolder(string Store, string Operation, JsonObject Request)
+        {
+            Task<JsonObject> Work = CallWithoutAccount(Store, Operation, Request);
+            Count(Work);
+            return Work;
+        }
+
+        private void Count(Task Work)
+        {
+            Open.Add(Work);
+            _ = Work.ContinueWith(_ => Open.Remove(Work), TaskScheduler.FromCurrentSynchronizationContext());
+        }
 
         public Task Leave(TimeSpan Limit)
         {
             Leaving = true;
+            foreach (string Store in new List<string>(Unsaved))
+                SaveLate(Store);
             List<Task> Left = new List<Task>(Open);
             if (Service.IsRunning)
                 Left.Add(Service.Call(new JsonObject { ["op"] = "queueClose" }));
@@ -99,8 +122,7 @@ namespace BrovanGUI.Models
                 return StoreReply.Failure("failed", "The launcher is closing.");
 
             Task<JsonObject> Work = CallInTurn(Store, Operation, Request);
-            Open.Add(Work);
-            _ = Work.ContinueWith(_ => Open.Remove(Work), TaskScheduler.FromCurrentSynchronizationContext());
+            Count(Work);
             try
             {
                 return await Work.WaitAsync(PageLimit);
@@ -121,6 +143,7 @@ namespace BrovanGUI.Models
             await Gate.WaitAsync();
             try
             {
+                SaveLate(Store);
                 string? Used = Record(Store);
                 Request ??= new JsonObject();
                 Request["dir"] = Directory;

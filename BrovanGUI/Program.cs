@@ -6,7 +6,7 @@ namespace BrovanGUI
 {
     internal static class Program
     {
-        private const int OtherLauncherMilliseconds = 8000;
+        private const int OtherLauncherMilliseconds = 15_000;
         private const int RetryMilliseconds = 200;
 
         [STAThread]

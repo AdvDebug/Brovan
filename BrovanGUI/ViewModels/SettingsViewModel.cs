@@ -28,10 +28,15 @@ namespace BrovanGUI.ViewModels
             Theme ??= Themes[0];
 
             ResetDefaultsCommand = new RelayCommand(Owner.ResetDefaults);
+            ChangeGamesFolderCommand = new AsyncCommand(Owner.ChangeGamesFolder, Owner.ReportError);
             OpenLibraryFolderCommand = new RelayCommand(() => BrovanHost.OpenExternal(LibraryStore.Directory));
         }
 
         public StoreViewModel[] Stores => Owner.Stores;
+        public AsyncCommand ChangeGamesFolderCommand { get; }
+        public string GamesFolderText => "New games from Steam and Epic go to " + Owner.GamesFolder;
+
+        public void GamesFolderChanged() => Raise(nameof(GamesFolderText));
         public Choice[] Themes { get; }
         public RelayCommand ResetDefaultsCommand { get; }
         public RelayCommand OpenLibraryFolderCommand { get; }

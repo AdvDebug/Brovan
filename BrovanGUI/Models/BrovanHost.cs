@@ -343,6 +343,12 @@ namespace BrovanGUI.Models
                 Arguments.Add(Program.WorkingDirectory);
             }
 
+            if (!OperatingSystem.IsWindows() && Program.Store is { Root.Length: > 0 } Installed)
+            {
+                Arguments.Add("--program-root");
+                Arguments.Add(Installed.Root);
+            }
+
             // The interactive prompt would otherwise wait on a pipe that never speaks.
             Arguments.Add("-c");
             Arguments.Add("start;exit");
