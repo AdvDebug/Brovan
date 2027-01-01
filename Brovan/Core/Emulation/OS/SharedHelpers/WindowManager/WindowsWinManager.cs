@@ -2621,6 +2621,13 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                 points[2] = new POINT { X = work.Left - monitor.Left, Y = work.Top - monitor.Top };
             }
 
+            // The guest applied the limits of its own window already, and the host's stop at the size of the screen.
+            private static unsafe void AllowGuestSize(IntPtr minMaxInfo)
+            {
+                POINT* points = (POINT*)minMaxInfo;
+                points[4] = new POINT { X = Math.Max(points[4].X, short.MaxValue), Y = Math.Max(points[4].Y, short.MaxValue) };
+            }
+
             // NT: xxxInitSendValidateMinMaxInfoEx adds what the monitor has more than the primary one to a maximized size that
             // covers the primary one, so the size it was given can end up past the work area.
             private unsafe void KeepInWorkArea(IntPtr windowPos)
@@ -2952,8 +2959,11 @@ namespace Brovan.Core.Emulation.OS.SharedHelpers
                         KeepInWorkArea(lParam);
                         break;
 
-                    case WM_GETMINMAXINFO when _keepsTaskbar:
-                        LimitToWorkArea(lParam);
+                    case WM_GETMINMAXINFO when _keepsTaskbar || EchoesGuest:
+                        if (EchoesGuest)
+                            AllowGuestSize(lParam);
+                        if (_keepsTaskbar)
+                            LimitToWorkArea(lParam);
                         return IntPtr.Zero;
 
                     case WM_ACTIVATE:
