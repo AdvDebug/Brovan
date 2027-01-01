@@ -1,6 +1,8 @@
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using Avalonia.Threading;
+using BrovanGUI.Models;
 using BrovanGUI.Views;
 
 namespace BrovanGUI
@@ -15,12 +17,16 @@ namespace BrovanGUI
         public override void OnFrameworkInitializationCompleted()
         {
             if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime Desktop)
-                Desktop.MainWindow = new MainWindow(LaunchProfile(Desktop.Args));
+            {
+                MainWindow Window = new MainWindow(LaunchProfile(Desktop.Args));
+                Desktop.MainWindow = Window;
+                LauncherInstance.Answer(Profile => Dispatcher.UIThread.Post(() => Window.ComeBack(Profile)));
+            }
 
             base.OnFrameworkInitializationCompleted();
         }
 
-        private static string? LaunchProfile(string[]? Args)
+        internal static string? LaunchProfile(string[]? Args)
         {
             if (Args == null)
                 return null;

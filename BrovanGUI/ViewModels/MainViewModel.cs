@@ -136,7 +136,7 @@ namespace BrovanGUI.ViewModels
                 LaunchNamed(LaunchProfile);
         }
 
-        private void LaunchNamed(string LaunchProfile)
+        public void LaunchNamed(string LaunchProfile)
         {
             foreach (ProfileViewModel Profile in ProfilesForSelectedBase())
             {

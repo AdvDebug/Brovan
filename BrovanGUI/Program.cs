@@ -1,13 +1,35 @@
 using System.Text.RegularExpressions;
 using Avalonia;
+using BrovanGUI.Models;
 
 namespace BrovanGUI
 {
     internal static class Program
     {
+        private const int OtherLauncherMilliseconds = 8000;
+        private const int RetryMilliseconds = 200;
+
         [STAThread]
         public static int Main(string[] Args)
         {
+            long Limit = Environment.TickCount64 + OtherLauncherMilliseconds;
+            while (!LauncherInstance.Own(LibraryStore.Directory))
+            {
+                if (LauncherInstance.HandOver(LibraryStore.Directory, App.LaunchProfile(Args) ?? string.Empty))
+                    return 0;
+
+                if (Environment.TickCount64 >= Limit)
+                {
+                    LauncherInstance.TellNoAnswer();
+                    return 1;
+                }
+
+                // The other launcher can be closing, and then the lock comes free.
+                Thread.Sleep(RetryMilliseconds);
+            }
+
+            LauncherInstance.Serve(LibraryStore.Directory);
+
             try
             {
                 return BuildAvaloniaApp().StartWithClassicDesktopLifetime(Args);

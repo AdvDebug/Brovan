@@ -115,6 +115,16 @@ namespace BrovanGUI.Views
             };
         }
 
+        public void ComeBack(string Profile)
+        {
+            Show();
+            if (WindowState == WindowState.Minimized)
+                WindowState = WindowState.Normal;
+            Activate();
+            if (Profile.Length != 0 && !IsAsking)
+                ViewModel.LaunchNamed(Profile);
+        }
+
         // Not from SizeChanged. It comes in the middle of the layout, and the parts that are placed already stay there.
         private void FitWidth()
         {
