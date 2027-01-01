@@ -15,7 +15,7 @@ namespace BrovanGUI.Views
         private const double TileWidth = 132;
         private const int LayoutTries = 8;
 
-        private ProfileViewModel? Focused;
+        private object? Focused;
         private NavigationMethod FocusedBy;
 
         public LibraryPage()
@@ -33,12 +33,12 @@ namespace BrovanGUI.Views
             };
             AddHandler(GotFocusEvent, (_, Event) =>
             {
-                Focused = (Event.Source as Button)?.DataContext as ProfileViewModel;
+                Focused = Event.Source is Button { DataContext: ProfileViewModel or StoreGameViewModel } Tile ? Tile.DataContext : null;
                 FocusedBy = Event.NavigationMethod;
             });
             Tiles.PropertyChanged += (_, Event) =>
             {
-                if (Event.Property == ItemsControl.ItemsSourceProperty && Focused is ProfileViewModel Kept)
+                if (Event.Property == ItemsControl.ItemsSourceProperty && Focused is object Kept)
                     Dispatcher.UIThread.Post(() => ReturnFocus(Kept, FocusedBy), DispatcherPriority.Loaded);
             };
         }
@@ -63,7 +63,7 @@ namespace BrovanGUI.Views
             Scroller.Offset = new Vector(0, Offset);
             if (Scroller.Offset.Y < Offset - 1 && Tries > 0)
                 Return(Place, Offset, Tries - 1);
-            else if (Place.Opened is ProfileViewModel Opened)
+            else if (Place.Opened is object Opened)
             {
                 Place.Opened = null;
                 Dispatcher.UIThread.Post(() =>
@@ -75,7 +75,7 @@ namespace BrovanGUI.Views
             }
         }, DispatcherPriority.Loaded);
 
-        private void ReturnFocus(ProfileViewModel Wanted, NavigationMethod By)
+        private void ReturnFocus(object Wanted, NavigationMethod By)
         {
             if (TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement() == null)
                 FocusTile(Wanted, By);
@@ -98,7 +98,7 @@ namespace BrovanGUI.Views
             Dispatcher.UIThread.Post(() => FocusTile(null, NavigationMethod.Tab), DispatcherPriority.Loaded);
         }
 
-        private void FocusTile(ProfileViewModel? Wanted, NavigationMethod By) =>
+        private void FocusTile(object? Wanted, NavigationMethod By) =>
             Tiles.GetVisualDescendants().OfType<Button>()
                 .FirstOrDefault(Item => Item.Classes.Contains("tile") && (Wanted == null || Item.DataContext == Wanted))?.Focus(By);
     }

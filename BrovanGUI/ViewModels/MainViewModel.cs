@@ -14,6 +14,7 @@ namespace BrovanGUI.ViewModels
     {
         Library,
         Profile,
+        Game,
         Setup,
         Settings,
         Onboarding,
@@ -103,6 +104,8 @@ namespace BrovanGUI.ViewModels
                     RefreshLibrary();
             };
             AddProfileCommand = new AsyncCommand(AddProfile, ReportError);
+            Accounts = new StoreAccounts(() => InheritedValue(BrovanHost.LowMemoryKey));
+            Stores = Array.ConvertAll(StoreKind.All, Kind => new StoreViewModel(this, Accounts, Kind));
             Home = new LibraryViewModel(this);
             ApplyingCatalog = true;
             foreach (Profile Model in Library.Profiles)
@@ -121,6 +124,7 @@ namespace BrovanGUI.ViewModels
             Onboarding = new OnboardingViewModel(this);
 
             BrovanExecutable = BrovanHost.Locate(Library.BrovanPath);
+            Accounts.Service.Use(BrovanExecutable);
             Setup.Refresh();
 
             var Available = ProfilesForSelectedBase().ToList();
@@ -154,6 +158,9 @@ namespace BrovanGUI.ViewModels
         public Dialogs Dialogs { get; }
         public LibraryDocument Library { get; }
         public ObservableCollection<ProfileViewModel> Profiles { get; }
+        public StoreAccounts Accounts { get; }
+        public StoreViewModel[] Stores { get; }
+        public StoreGameViewModel? OpenedGame { get; private set; }
         public LibraryViewModel Home { get; }
         public ObservableCollection<ProfileViewModel> RunningProfiles { get; } = new ObservableCollection<ProfileViewModel>();
         public OutputViewModel Output { get; }
@@ -277,6 +284,7 @@ namespace BrovanGUI.ViewModels
         private bool HadProfiles;
         private ProfileViewModel? Marked;
         public bool IsProfilePage => Page == PageKind.Profile;
+        public bool IsGamePage => Page == PageKind.Game;
 
         // A program can be moved, and midnight can pass, while the window is in the back.
         public void RefreshPrograms()
@@ -327,6 +335,7 @@ namespace BrovanGUI.ViewModels
                 Raise(nameof(IsSettingsPage));
                 Raise(nameof(IsOnboarding));
                 Raise(nameof(IsProfilePage));
+                Raise(nameof(IsGamePage));
                 Raise(nameof(ShowOutputBar));
             }
         }
@@ -362,8 +371,40 @@ namespace BrovanGUI.ViewModels
             PageKind.Settings => Settings,
             PageKind.Onboarding => Onboarding,
             PageKind.Profile when Selected != null => Selected,
-            _ => HasProfiles ? Home : Welcome,
+            PageKind.Game when OpenedGame != null => OpenedGame,
+            _ => HasProfiles || Home?.ShownStore != null ? Home! : Welcome,
         };
+
+        public void OpenGame(StoreGameViewModel Game)
+        {
+            Home.Opened = Game;
+            OpenedGame = Game;
+            CurrentPageKind = PageKind.Game;
+        }
+
+        public void ShowStore(StoreViewModel Store)
+        {
+            Home.ShowStore(Store);
+            CurrentPageKind = PageKind.Library;
+        }
+
+        public void LibraryTabChanged() => Raise(nameof(CurrentPage));
+
+        public void StoreAccountChanged(StoreViewModel Store)
+        {
+            if (OpenedGame?.Store == Store)
+            {
+                OpenedGame = null;
+                if (Page == PageKind.Game)
+                    CurrentPageKind = PageKind.Library;
+            }
+        }
+
+        public void StoreGamesChanged(StoreViewModel Store)
+        {
+            if (Home?.ShownStore == Store)
+                Home.Refresh();
+        }
 
         // Edits arrive per keystroke; the file is written once they pause.
         public void Save()
@@ -456,6 +497,7 @@ namespace BrovanGUI.ViewModels
         private async Task UseBrovan(string? Executable)
         {
             BrovanExecutable = Executable;
+            Accounts.Service.Use(Executable);
             var Available = ProfilesForSelectedBase().ToList();
             if (Selected == null || !Available.Contains(Selected))
             {
@@ -1158,6 +1200,7 @@ namespace BrovanGUI.ViewModels
         // A child with no window of its own cannot be reached once the launcher goes.
         public void StopAll()
         {
+            Accounts.Service.End();
             foreach (Process Child in Running.Values)
                 Kill(Child);
 

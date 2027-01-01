@@ -6,7 +6,7 @@ using System.Text;
 
 namespace BrovanGUI.Models
 {
-    // Two launchers would write over each other's library.
+    // Two launchers would sign each other out of a store and write over each other's library.
     public static class LauncherInstance
     {
         private const int HandOverMilliseconds = 1000;
@@ -17,6 +17,7 @@ namespace BrovanGUI.Models
         private static readonly Queue<string> Waiting = new Queue<string>();
         private static FileStream? Held;
         private static Action<string>? Handler;
+        private static volatile bool Leaving;
 
         public static bool Own(string Directory)
         {
@@ -47,6 +48,8 @@ namespace BrovanGUI.Models
             }
         }
 
+        public static void Leave() => Leaving = true;
+
         private static void Take(string Profile)
         {
             lock (Waiting)
@@ -62,12 +65,15 @@ namespace BrovanGUI.Models
         {
             Thread Listener = new Thread(() =>
             {
-                while (true)
+                while (!Leaving)
                 {
                     try
                     {
                         using NamedPipeServerStream Pipe = new NamedPipeServerStream(PipeName(Directory), PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly);
                         Pipe.WaitForConnection();
+                        if (Leaving)
+                            return;
+
                         using BinaryWriter Writer = new BinaryWriter(Pipe, Encoding.UTF8, true);
                         using BinaryReader Reader = new BinaryReader(Pipe, Encoding.UTF8, true);
                         Writer.Write(Environment.ProcessId);

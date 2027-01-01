@@ -22,7 +22,7 @@ namespace BrovanGUI.Views
             ScrollRoom.Keep(Page, CompactHeight + LinksSpace);
             Links.Follow(Scroller, Body, CompactHeight);
             Scroller.ScrollChanged += (_, _) => Follow();
-            SizeChanged += (_, _) => Artwork.Height = Math.Clamp(Math.Round(Bounds.Width * 0.24), 236, 320);
+            SizeChanged += (_, _) => Artwork.Height = ArtworkHeight(Bounds.Width);
             DataContextChanged += (_, _) =>
             {
                 MoreButton.Flyout?.Hide();
@@ -35,6 +35,8 @@ namespace BrovanGUI.Views
                     Dispatcher.UIThread.Post(ShowCrash, DispatcherPriority.Background);
             };
         }
+
+        internal static double ArtworkHeight(double Width) => Math.Clamp(Math.Round(Width * 0.24), 236, 320);
 
         private void ShowCrash()
         {

@@ -159,13 +159,12 @@ namespace BrovanGUI.ViewModels
             }
         }
 
-        public string Initial
+        public string Initial => InitialsOf(Name);
+
+        internal static string InitialsOf(string Name)
         {
-            get
-            {
-                string[] Words = Name.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                return Words.Length == 0 ? "?" : string.Concat(Words.Take(2).Select(Word => char.ToUpperInvariant(Word[0])));
-            }
+            string[] Words = Name.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            return Words.Length == 0 ? "?" : string.Concat(Words.Take(2).Select(Word => char.ToUpperInvariant(Word[0])));
         }
 
         public bool ExecutableMissing => FileMissing;
@@ -840,9 +839,11 @@ namespace BrovanGUI.ViewModels
         {
             AddProgramCommand = Owner.AddProfileCommand;
             OpenSetupCommand = Owner.ShowSetupCommand;
+            Stores = Owner.Stores;
         }
 
         public AsyncCommand AddProgramCommand { get; }
         public RelayCommand OpenSetupCommand { get; }
+        public StoreViewModel[] Stores { get; }
     }
 }

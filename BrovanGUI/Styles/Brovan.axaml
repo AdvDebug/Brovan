@@ -451,6 +451,12 @@
         <Setter Property="BoxShadow" Value="none" />
     </Style>
 
+    <Style Selector="views|CoverView.away">
+        <Setter Property="Opacity" Value="0.42" />
+    </Style>
+    <Style Selector="Button.tile:pointerover views|CoverView.away, Button.tile:focus-visible views|CoverView.away">
+        <Setter Property="Opacity" Value="0.7" />
+    </Style>
     <Style Selector="Button.tile:pointerover views|CoverView, Button.tile:focus-visible views|CoverView">
         <Setter Property="Ring" Value="{DynamicResource Accent}" />
     </Style>

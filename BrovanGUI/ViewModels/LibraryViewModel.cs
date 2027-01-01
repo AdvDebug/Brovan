@@ -3,15 +3,16 @@ namespace BrovanGUI.ViewModels
     public enum LibraryTab
     {
         All,
+        Store,
         Installed,
         Added,
     }
 
     public sealed record ContinueRow(ProfileViewModel Profile);
 
-    public sealed record HeadRow(LibraryViewModel Library, string Count);
+    public sealed record HeadRow(LibraryViewModel Library, string Count, string? Note, bool Sorts);
 
-    public sealed record TileRow(ProfileViewModel[] Profiles, int Columns);
+    public sealed record TileRow(object[] Tiles, int Columns);
 
     public sealed class LibraryViewModel : ObservableObject
     {
@@ -60,16 +61,19 @@ namespace BrovanGUI.ViewModels
         }
 
         public double LeftAt { get; set; }
-        public ProfileViewModel? Opened { get; set; }
+        public object? Opened { get; set; }
 
         public bool HasSearch => Search.Length != 0;
-        public bool NothingFound => RowList.Count == 0;
+        public bool NothingFound => RowList.Count == 0 && StorePanel == null;
+        public StoreViewModel[] Stores => Owner.Stores;
+        public StoreViewModel? ShownStore { get; private set; }
+        public object? StorePanel => ShownStore?.Panel;
+        public bool ShowTiles => StorePanel == null;
         public string NothingText => "Nothing called \u201C" + Search.Trim() + "\u201D";
         public bool SortsByRecent => Owner.Library.SortByRecent;
         public string SortText => SortsByRecent ? "Sorted by last launch" : "Sorted by name";
         public ProfileViewModel? Featured => (RowList.FirstOrDefault() as ContinueRow)?.Profile;
-        public bool ShowTabs => BothKinds;
-        public bool ShowTitle => !BothKinds;
+        public bool ShowKinds => BothKinds;
         public bool IsAll => Tab == LibraryTab.All;
         public bool IsInstalled => Tab == LibraryTab.Installed;
         public bool IsAdded => Tab == LibraryTab.Added;
@@ -107,11 +111,16 @@ namespace BrovanGUI.ViewModels
             Refresh();
         }
 
-        private void ShowTab(LibraryTab Next)
+        public void ShowStore(StoreViewModel Store) => ShowTab(LibraryTab.Store, Store);
+
+        private void ShowTab(LibraryTab Next, StoreViewModel? Store = null)
         {
             Tab = Next;
+            ShownStore = Store;
             RaiseTabs();
             Refresh();
+            Owner.LibraryTabChanged();
+            _ = ShownStore?.Load();
         }
 
         private void RaiseTabs()
@@ -119,6 +128,8 @@ namespace BrovanGUI.ViewModels
             Raise(nameof(IsAll));
             Raise(nameof(IsInstalled));
             Raise(nameof(IsAdded));
+            foreach (StoreViewModel Store in Stores)
+                Store.ShownChanged();
         }
 
         public void Refresh()
@@ -128,11 +139,10 @@ namespace BrovanGUI.ViewModels
             if (Both != BothKinds)
             {
                 BothKinds = Both;
-                Raise(nameof(ShowTabs));
-                Raise(nameof(ShowTitle));
+                Raise(nameof(ShowKinds));
             }
 
-            if (!Both && Tab != LibraryTab.All)
+            if (!Both && Tab is LibraryTab.Installed or LibraryTab.Added)
             {
                 Tab = LibraryTab.All;
                 RaiseTabs();
@@ -147,6 +157,12 @@ namespace BrovanGUI.ViewModels
             }
 
             string Wanted = Search.Trim();
+            if (ShownStore is StoreViewModel Store)
+            {
+                ShowGames(Store, Wanted);
+                return;
+            }
+
             List<ProfileViewModel> Shown = All.FindAll(Profile => (Tab == LibraryTab.All || Profile.IsInstalled == (Tab == LibraryTab.Installed))
                 && (Wanted.Length == 0 || Profile.Name.Contains(Wanted, StringComparison.OrdinalIgnoreCase)));
             if (Owner.Library.SortByRecent)
@@ -159,15 +175,30 @@ namespace BrovanGUI.ViewModels
                 Next.Add(new ContinueRow(Launched[0]));
             if (Shown.Count != 0)
                 Next.Add(new HeadRow(this, (Shown.Count == 1 ? "1 program" : Shown.Count + " programs")
-                    + (Tab == LibraryTab.Installed ? " installed inside Brovan" : Tab == LibraryTab.Added ? " added from files" : string.Empty)));
-            for (int i = 0; i < Shown.Count; i += ColumnCount)
-                Next.Add(new TileRow(Shown.GetRange(i, Math.Min(ColumnCount, Shown.Count - i)).ToArray(), ColumnCount));
+                    + (Tab == LibraryTab.Installed ? " installed inside Brovan" : Tab == LibraryTab.Added ? " added from files" : string.Empty), null, true));
+            Show(Next, Shown);
+        }
 
-            if (SameRows(Next, RowList))
-                return;
+        private void ShowGames(StoreViewModel Store, string Wanted)
+        {
+            List<StoreGameViewModel> Shown = Store.Games.FindAll(Game => Wanted.Length == 0 || Game.Name.Contains(Wanted, StringComparison.OrdinalIgnoreCase));
+            Shown.Sort((Left, Right) => string.Compare(Left.Name, Right.Name, StringComparison.CurrentCultureIgnoreCase));
+            List<object> Next = new List<object>();
+            if (Shown.Count != 0)
+                Next.Add(new HeadRow(this, Store.CountText, Store.CountNote, false));
+            Show(Next, Shown);
+        }
 
-            Rows = Next;
+        private void Show<T>(List<object> Next, List<T> Tiles) where T : class
+        {
+            for (int i = 0; i < Tiles.Count; i += ColumnCount)
+                Next.Add(new TileRow(Tiles.GetRange(i, Math.Min(ColumnCount, Tiles.Count - i)).ToArray<object>(), ColumnCount));
+
+            if (!SameRows(Next, RowList))
+                Rows = Next;
             Raise(nameof(NothingFound));
+            Raise(nameof(StorePanel));
+            Raise(nameof(ShowTiles));
         }
 
         private static bool SameRows(List<object> Next, List<object> Old)
@@ -178,7 +209,7 @@ namespace BrovanGUI.ViewModels
             for (int i = 0; i < Next.Count; i++)
             {
                 bool Same = Next[i] is TileRow Row && Old[i] is TileRow Before
-                    ? Row.Columns == Before.Columns && Row.Profiles.AsSpan().SequenceEqual(Before.Profiles)
+                    ? Row.Columns == Before.Columns && Row.Tiles.AsSpan().SequenceEqual(Before.Tiles)
                     : Next[i].Equals(Old[i]);
                 if (!Same)
                     return false;

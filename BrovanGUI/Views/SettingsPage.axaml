@@ -46,6 +46,21 @@
                         </StackPanel>
                     </views:Section>
 
+                    <views:Section Header="Accounts">
+                        <ItemsControl ItemsSource="{Binding Stores}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate DataType="vm:StoreViewModel">
+                                    <views:SettingCard Header="{Binding Kind.FullTitle}" Description="{Binding AccountText}">
+                                        <Panel>
+                                            <Button Classes="quiet" Content="Sign out" Command="{Binding SignOutCommand}" IsVisible="{Binding SignedIn}" />
+                                            <Button Theme="{StaticResource KeyButton}" Classes="grey small" Content="Sign in" Command="{Binding SignInCommand}" IsVisible="{Binding SignedOut}" />
+                                        </Panel>
+                                    </views:SettingCard>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </views:Section>
+
                     <ItemsControl ItemsSource="{Binding Categories}">
                         <ItemsControl.ItemsPanel>
                             <ItemsPanelTemplate>

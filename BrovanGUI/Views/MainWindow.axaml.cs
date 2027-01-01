@@ -19,10 +19,12 @@ namespace BrovanGUI.Views
         private const double NarrowWidth = 1100;
         private const double SmallWidth = 960;
         private const double FrameHeight = 40;
+        private static readonly TimeSpan LeaveLimit = TimeSpan.FromSeconds(5);
 
         private readonly MainViewModel ViewModel;
         private StarCard? Card;
         private bool CloseConfirmed;
+        private bool StoresLeft;
         private double GripStartY;
         private double GripStartHeight;
 
@@ -61,6 +63,8 @@ namespace BrovanGUI.Views
             };
             Activated += (_, _) =>
             {
+                if (ViewModel.Stores.Select(Store => Store.SignIn).OfType<EpicSignInViewModel>().FirstOrDefault() is EpicSignInViewModel Waiting)
+                    _ = OfferCopied(Waiting);
                 ViewModel.RefreshPrograms();
                 _ = ViewModel.SampleInstalledCatalog(IsVisible && WindowState != WindowState.Minimized, true);
             };
@@ -110,9 +114,40 @@ namespace BrovanGUI.Views
                     return;
                 }
 
+                if (!StoresLeft && Event.CloseReason == WindowCloseReason.WindowClosing && ViewModel.Accounts.IsBusy)
+                {
+                    Event.Cancel = true;
+                    CloseConfirmed = true;
+                    _ = LeaveStores();
+                    return;
+                }
+
                 ViewModel.StopAll();
                 ViewModel.SaveNow();
             };
+        }
+
+        // A store can have retired the kept sign-in already, and the new one is in the answer that is still open.
+        private async Task LeaveStores()
+        {
+            Hide();
+            LauncherInstance.Leave();
+            await ViewModel.Accounts.Leave(LeaveLimit);
+            StoresLeft = true;
+            Close();
+        }
+
+        private async Task OfferCopied(EpicSignInViewModel Waiting)
+        {
+            try
+            {
+                if (Clipboard != null && await Clipboard.TryGetTextAsync() is string Copied)
+                    Waiting.Offer(Copied);
+            }
+            catch (Exception)
+            {
+                // The box takes the code too, so a clipboard that does not open is no error.
+            }
         }
 
         public void ComeBack(string Profile)
@@ -199,12 +234,12 @@ namespace BrovanGUI.Views
                 Profile.StopCommand.Execute(null);
             else if (Control && Event.Key == Key.N)
                 ViewModel.AddProfileCommand.Execute(null);
-            else if (Control && Event.Key == Key.F && ViewModel.HasProfiles)
+            else if (Control && Event.Key == Key.F && (ViewModel.HasProfiles || ViewModel.Home.ShownStore != null))
             {
                 ViewModel.ShowLibraryCommand.Execute(null);
                 Dispatcher.UIThread.Post(() => PageHost.FindDescendantOfType<LibraryPage>()?.FocusSearch(), DispatcherPriority.Loaded);
             }
-            else if (Event.KeyModifiers == KeyModifiers.Alt && Event.Key == Key.Left && ViewModel.IsProfilePage)
+            else if (Event.KeyModifiers == KeyModifiers.Alt && Event.Key == Key.Left && (ViewModel.IsProfilePage || ViewModel.IsGamePage))
                 ViewModel.ShowLibraryCommand.Execute(null);
             else if (Control && Event.Key == Key.Oem3)
                 ViewModel.Output.ToggleCommand.Execute(null);

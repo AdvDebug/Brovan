@@ -286,9 +286,10 @@ namespace BrovanGUI.Models
         {
             Asked = true;
             int Mine = Generation;
-            Task.Run(() =>
+            Task.Run(async () =>
             {
-                Bitmap? Loaded = Read(Path);
+                string? Local = StoreCovers.IsAddress(Path) ? await StoreCovers.Fetch(Path) : Path;
+                Bitmap? Loaded = Local == null ? null : Read(Local);
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (Mine != Generation)

@@ -46,6 +46,21 @@
                     </Button>
                     <Button Theme="{StaticResource KeyButton}" Classes="grey" Command="{Binding OpenSetupCommand}" Content="Open Setup" />
                 </StackPanel>
+                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+                    <TextBlock Classes="soft" Text="Or bring the games you own:" VerticalAlignment="Center" />
+                    <ItemsControl ItemsSource="{Binding Stores}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Orientation="Horizontal" Spacing="8" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate DataType="vm:StoreViewModel">
+                                <Button Classes="quiet" Command="{Binding ShowCommand}" Content="{Binding Title}" />
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
             </StackPanel>
         </ScrollViewer>
     </DockPanel>

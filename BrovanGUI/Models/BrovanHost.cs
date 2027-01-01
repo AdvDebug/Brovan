@@ -194,6 +194,7 @@ namespace BrovanGUI.Models
         }
 
         public const string BackendKey = "backend.kind";
+        public const string LowMemoryKey = "platform.low-memory";
 
         public static string BackendValue => OperatingSystem.IsWindows() ? "whp" : "kvm";
 
@@ -356,7 +357,7 @@ namespace BrovanGUI.Models
             return Arguments;
         }
 
-        private static ProcessStartInfo PipedStart(string Executable, IEnumerable<string> Arguments)
+        internal static ProcessStartInfo PipedStart(string Executable, IEnumerable<string> Arguments)
         {
             ProcessStartInfo Info = new ProcessStartInfo(Executable)
             {
@@ -574,7 +575,7 @@ namespace BrovanGUI.Models
             }
         }
 
-        private static void LeaveEfficiencyMode(Process Child)
+        internal static void LeaveEfficiencyMode(Process Child)
         {
             if (!OperatingSystem.IsWindows())
                 return;

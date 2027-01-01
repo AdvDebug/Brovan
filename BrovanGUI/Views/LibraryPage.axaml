@@ -64,8 +64,11 @@
 
         <DataTemplate DataType="vm:HeadRow">
             <Grid ColumnDefinitions="*,Auto" Margin="28,0,28,12">
-                <TextBlock Classes="listhead" Text="{Binding Count}" VerticalAlignment="Center" />
-                <Button Grid.Column="1" Classes="quiet" ToolTip.Tip="The order of the library" AutomationProperties.Name="{Binding Library.SortText}">
+                <StackPanel Orientation="Horizontal" Spacing="12">
+                    <TextBlock Classes="listhead" Text="{Binding Count}" VerticalAlignment="Center" />
+                    <TextBlock Classes="soft" Text="{Binding Note}" VerticalAlignment="Center" />
+                </StackPanel>
+                <Button Grid.Column="1" Classes="quiet" IsVisible="{Binding Sorts}" ToolTip.Tip="The order of the library" AutomationProperties.Name="{Binding Library.SortText}">
                     <Button.Flyout>
                         <MenuFlyout Placement="BottomEdgeAlignedRight">
                             <MenuItem Header="Name" Command="{Binding Library.SortByNameCommand}">
@@ -89,7 +92,7 @@
         </DataTemplate>
 
         <DataTemplate DataType="vm:TileRow">
-            <ItemsControl ItemsSource="{Binding Profiles}" Margin="28,0,28,22" ClipToBounds="False">
+            <ItemsControl ItemsSource="{Binding Tiles}" Margin="28,0,28,22" ClipToBounds="False">
                 <ItemsControl.ItemsPanel>
                     <ItemsPanelTemplate>
                         <UniformGrid Rows="1" Columns="{Binding Columns}" ColumnSpacing="16" ClipToBounds="False" x:DataType="vm:TileRow" />
@@ -121,17 +124,133 @@
                 </StackPanel>
             </Button>
         </DataTemplate>
+
+        <DataTemplate DataType="vm:StoreGameViewModel">
+            <Button Classes="tile" Command="{Binding OpenCommand}" AutomationProperties.Name="{Binding Name}">
+                <Button.ContextFlyout>
+                    <MenuFlyout>
+                        <MenuItem Header="Store page" Command="{Binding StorePageCommand}" IsVisible="{Binding HasStorePage}" />
+                    </MenuFlyout>
+                </Button.ContextFlyout>
+                <StackPanel ClipToBounds="False">
+                    <views:CoverView Classes="away" Cover="{Binding Cover}" Initial="{Binding Initial}" />
+                    <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="SemiBold" Margin="0,10,0,0" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" />
+                    <TextBlock Classes="soft" Text="{Binding TileText}" FontSize="13" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+            </Button>
+        </DataTemplate>
+
+        <DataTemplate DataType="vm:StoreViewModel">
+            <StackPanel Width="420" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,0,0,90">
+                <TextBlock Classes="title" Text="{Binding PanelTitle}" FontSize="22" TextWrapping="Wrap" />
+                <TextBlock Classes="soft" Text="{Binding PanelText}" TextWrapping="Wrap" Margin="0,6,0,0" IsVisible="{Binding PanelText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                <Button Theme="{StaticResource KeyButton}" Classes="small" Command="{Binding PanelCommand}" Margin="0,18,0,0" HorizontalAlignment="Left" IsVisible="{Binding PanelKey, Converter={x:Static ObjectConverters.IsNotNull}}">
+                    <TextBlock Text="{Binding PanelKey}" Foreground="{DynamicResource OnAccent}" />
+                </Button>
+                <TextBlock Classes="soft" Text="{Binding PanelNote}" FontSize="13" Margin="0,18,0,0" IsVisible="{Binding PanelNote, Converter={x:Static ObjectConverters.IsNotNull}}" />
+            </StackPanel>
+        </DataTemplate>
+
+        <DataTemplate DataType="vm:SteamSignInViewModel">
+            <ScrollViewer>
+                <views:StepBorder Classes="card" Width="660" Padding="28,24" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,0,0,50">
+                    <StackPanel Spacing="20">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Classes="title" Text="Sign in with Steam" FontSize="22" />
+                            <Button Grid.Column="1" Classes="quiet" Content="Cancel" Command="{Binding CancelCommand}" IsCancel="True" />
+                        </Grid>
+                        <Grid ColumnDefinitions="230,1,*" IsVisible="{Binding Choosing}">
+                            <StackPanel Spacing="14" Margin="0,0,28,0">
+                                <TextBlock Classes="listhead" Text="With the Steam app" />
+                                <views:QrView Modules="{Binding Qr}" Width="192" Height="192" HorizontalAlignment="Left" AutomationProperties.Name="Code for the Steam app"
+                                              IsVisible="{Binding Qr, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                                <TextBlock Classes="soft" Text="{Binding QrText}" TextWrapping="Wrap" />
+                                <Button Classes="quiet" Content="Get a new code" Command="{Binding NewQrCommand}" HorizontalAlignment="Left" IsVisible="{Binding QrEnded}" />
+                            </StackPanel>
+                            <Border Grid.Column="1" Background="{DynamicResource BorderSubtle}" Margin="0,4" />
+                            <StackPanel Grid.Column="2" Spacing="12" Margin="28,0,0,0">
+                                <TextBlock Classes="listhead" Text="With your password" />
+                                <TextBox Text="{Binding Account}" PlaceholderText="Steam account name" AutomationProperties.Name="Steam account name" IsEnabled="{Binding !Busy}" />
+                                <TextBox Text="{Binding Password}" PlaceholderText="Password" AutomationProperties.Name="Password" PasswordChar="&#8226;" IsEnabled="{Binding !Busy}" />
+                                <Button Theme="{StaticResource KeyButton}" Classes="small" Command="{Binding SignInCommand}" IsDefault="{Binding Choosing}" Margin="0,2,0,0" HorizontalAlignment="Left">
+                                    <TextBlock Text="Sign in" Foreground="{DynamicResource OnAccent}" />
+                                </Button>
+                                <TextBlock Classes="soft warntext" Text="{Binding Status}" TextWrapping="Wrap" IsVisible="{Binding Status, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                                <TextBlock Classes="soft" FontSize="13" TextWrapping="Wrap" Text="Encrypted with Steam's own key before it leaves this window. Brovan never stores it." />
+                            </StackPanel>
+                        </Grid>
+                        <StackPanel Spacing="14" IsVisible="{Binding Guarded}">
+                            <TextBlock Text="{Binding Guard}" TextWrapping="Wrap" />
+                            <StackPanel Orientation="Horizontal" Spacing="10" IsVisible="{Binding AsksCode}">
+                                <TextBox Text="{Binding Code}" PlaceholderText="Steam Guard code" AutomationProperties.Name="Steam Guard code" Width="220" views:TakeFocus.When="{Binding AsksCode}" />
+                                <Button Theme="{StaticResource KeyButton}" Classes="small" Command="{Binding CodeCommand}" IsDefault="{Binding AsksCode}">
+                                    <TextBlock Text="Continue" Foreground="{DynamicResource OnAccent}" />
+                                </Button>
+                            </StackPanel>
+                            <TextBlock Classes="soft" Text="{Binding Status}" TextWrapping="Wrap" IsVisible="{Binding Status, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                        </StackPanel>
+                        <TextBlock Classes="soft" FontSize="13" Text="Brovan is not an official Valve app." />
+                    </StackPanel>
+                </views:StepBorder>
+            </ScrollViewer>
+        </DataTemplate>
+
+        <DataTemplate DataType="vm:EpicSignInViewModel">
+            <ScrollViewer>
+                <views:StepBorder Classes="card" Width="560" Padding="28,24" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,0,0,50">
+                    <StackPanel Spacing="18">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Classes="title" Text="Sign in with Epic" FontSize="22" />
+                            <Button Grid.Column="1" Classes="quiet" Content="Cancel" Command="{Binding CancelCommand}" IsCancel="True" />
+                        </Grid>
+                        <Grid ColumnDefinitions="44,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="18">
+                            <views:StepBorder Width="28" Height="28" Fill="{DynamicResource BgSelected}" VerticalAlignment="Top" HorizontalAlignment="Left">
+                                <TextBlock Text="1" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </views:StepBorder>
+                            <StackPanel Grid.Column="1" Spacing="9" Margin="0,4,0,0">
+                                <TextBlock Text="Sign in on Epic's page. It just opened in your browser." TextWrapping="Wrap" />
+                                <Button Classes="quiet" Content="Open it again" Command="{Binding OpenPageCommand}" HorizontalAlignment="Left" />
+                            </StackPanel>
+                            <views:StepBorder Grid.Row="1" Width="28" Height="28" Fill="{DynamicResource BgSelected}" VerticalAlignment="Top" HorizontalAlignment="Left">
+                                <TextBlock Text="2" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </views:StepBorder>
+                            <TextBlock Grid.Row="1" Grid.Column="1" Text="Epic then shows a page of text with a code. Copy all of it." TextWrapping="Wrap" Margin="0,4,0,0" />
+                            <views:StepBorder Grid.Row="2" Width="28" Height="28" Fill="{DynamicResource BgSelected}" VerticalAlignment="Top" HorizontalAlignment="Left">
+                                <TextBlock Text="3" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </views:StepBorder>
+                            <StackPanel Grid.Row="2" Grid.Column="1" Spacing="9" Margin="0,4,0,0">
+                                <TextBlock Text="Come back here. Brovan takes the code from what you copied." TextWrapping="Wrap" />
+                                <TextBox Text="{Binding Typed}" PlaceholderText="Or paste it here" AutomationProperties.Name="Epic's code" />
+                                <TextBlock Classes="soft" Text="{Binding Status}" TextWrapping="Wrap" IsVisible="{Binding Status, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                            </StackPanel>
+                        </Grid>
+                        <TextBlock Classes="soft" FontSize="13" TextWrapping="Wrap" Text="Brovan never sees your Epic password. Brovan is not an official Epic Games app." />
+                    </StackPanel>
+                </views:StepBorder>
+            </ScrollViewer>
+        </DataTemplate>
     </UserControl.DataTemplates>
 
     <DockPanel>
         <Border x:Name="Bar" DockPanel.Dock="Top" Classes="topbar">
             <Grid ColumnDefinitions="*,Auto,Auto">
                 <Panel VerticalAlignment="Center">
-                    <TextBlock Classes="pagetitle" Text="Library" IsVisible="{Binding ShowTitle}" />
-                    <StackPanel Orientation="Horizontal" Spacing="22" IsVisible="{Binding ShowTabs}">
+                    <StackPanel Orientation="Horizontal" Spacing="22">
                         <Button Classes="tab" Classes.active="{Binding IsAll}" Command="{Binding ShowAllCommand}" Content="All" />
-                        <Button Classes="tab" Classes.active="{Binding IsInstalled}" Command="{Binding ShowInstalledCommand}" Content="Installed" ToolTip.Tip="Installed inside Brovan" />
-                        <Button Classes="tab" Classes.active="{Binding IsAdded}" Command="{Binding ShowAddedCommand}" Content="Added" ToolTip.Tip="Added from a file" />
+                        <ItemsControl ItemsSource="{Binding Stores}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <StackPanel Orientation="Horizontal" Spacing="22" />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate DataType="vm:StoreViewModel">
+                                    <Button Classes="tab" Classes.active="{Binding IsShown}" Command="{Binding ShowCommand}" Content="{Binding Title}" ToolTip.Tip="{Binding ShowTip}" />
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <Button Classes="tab" Classes.active="{Binding IsInstalled}" Command="{Binding ShowInstalledCommand}" Content="Installed" ToolTip.Tip="Installed inside Brovan" IsVisible="{Binding ShowKinds}" />
+                        <Button Classes="tab" Classes.active="{Binding IsAdded}" Command="{Binding ShowAddedCommand}" Content="Added" ToolTip.Tip="Added from a file" IsVisible="{Binding ShowKinds}" />
                     </StackPanel>
                 </Panel>
                 <TextBox Grid.Column="1" x:Name="SearchBox" Classes="search" Text="{Binding SearchText}" PlaceholderText="Search" KeyDown="SearchKeyDown" ToolTip.Tip="Search the library (Ctrl+F)">
@@ -154,7 +273,8 @@
         </Border>
 
         <Panel>
-            <ScrollViewer x:Name="Scroller">
+            <ContentControl Content="{Binding StorePanel}" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+            <ScrollViewer x:Name="Scroller" IsVisible="{Binding ShowTiles}">
                 <ItemsControl x:Name="Tiles" ItemsSource="{Binding Rows}" XYFocus.NavigationModes="Enabled" Margin="0,6,0,8">
                     <ItemsControl.ItemsPanel>
                         <ItemsPanelTemplate>

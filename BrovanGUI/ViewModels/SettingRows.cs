@@ -485,7 +485,7 @@ namespace BrovanGUI.ViewModels
                 case "graphics.show-fps": return "Show FPS";
                 case "graphics.d3d": return "Direct3D 8 to 11";
                 case "graphics.d3d12": return "Direct3D 12";
-                case "platform.low-memory": return "Low memory mode";
+                case BrovanHost.LowMemoryKey: return "Low memory mode";
                 case "net.mode": return "Network access";
                 case "net.allow": return "Allowed addresses";
                 case "log.silent": return "Show only the program's output";

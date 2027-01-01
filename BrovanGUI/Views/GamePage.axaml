@@ -1,0 +1,57 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:BrovanGUI.ViewModels"
+             xmlns:views="using:BrovanGUI.Views"
+             x:Class="BrovanGUI.Views.GamePage"
+             x:DataType="vm:StoreGameViewModel">
+
+    <Panel>
+        <ScrollViewer x:Name="Scroller">
+            <StackPanel>
+                <Border Height="52" Background="Transparent" WindowDecorationProperties.ElementRole="TitleBar" />
+                <Panel x:Name="Artwork" IsVisible="{Binding HasHero}" ClipToBounds="True">
+                    <Image Source="{Binding Hero}" Stretch="UniformToFill" HorizontalAlignment="Center" VerticalAlignment="Center" RenderOptions.BitmapInterpolationMode="HighQuality" />
+                    <views:Dissolve Height="36" VerticalAlignment="Bottom" />
+                </Panel>
+
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" MaxWidth="1400" />
+                    </Grid.ColumnDefinitions>
+                    <Grid ColumnDefinitions="Auto,*" Margin="28,14,28,18">
+                        <views:CoverView Cover="{Binding Cover}" Initial="{Binding Initial}" Width="68" Margin="0,0,18,0" IsVisible="{Binding !HasHero}" />
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                            <TextBlock Classes="title" Text="{Binding Name}" FontSize="28" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" />
+                            <TextBlock Classes="soft" Text="{Binding StateText}" Margin="1,2,0,0" HorizontalAlignment="Left" />
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+
+                <Border Height="1" Background="{DynamicResource BorderSubtle}" />
+
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" MaxWidth="1400" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Margin="28,20,28,36" MaxWidth="560" HorizontalAlignment="Left" MinWidth="420">
+                        <TextBlock Classes="listhead" Text="Details" Margin="0,0,0,4" />
+                        <Border Classes="line">
+                            <Grid ColumnDefinitions="92,*,Auto">
+                                <TextBlock Classes="soft" Text="Store" VerticalAlignment="Center" />
+                                <TextBlock Grid.Column="1" Text="{Binding Store.Title}" VerticalAlignment="Center" />
+                                <Button Grid.Column="2" Classes="quiet" Command="{Binding StorePageCommand}" Content="Store page" Margin="12,0,0,0" VerticalAlignment="Center" IsVisible="{Binding HasStorePage}" />
+                            </Grid>
+                        </Border>
+                    </StackPanel>
+                </Grid>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Button Classes="back" AutomationProperties.Name="Back to the library" Command="{Binding BackCommand}" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="20,9,0,0" ToolTip.Tip="Back to the library (Alt+Left)">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Path Classes="icon" Width="6" MaxHeight="12" Data="{StaticResource IconBack}" />
+                <TextBlock Text="Library" VerticalAlignment="Center" />
+            </StackPanel>
+        </Button>
+    </Panel>
+</UserControl>

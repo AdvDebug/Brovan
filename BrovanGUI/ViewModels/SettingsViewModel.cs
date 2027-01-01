@@ -31,6 +31,7 @@ namespace BrovanGUI.ViewModels
             OpenLibraryFolderCommand = new RelayCommand(() => BrovanHost.OpenExternal(LibraryStore.Directory));
         }
 
+        public StoreViewModel[] Stores => Owner.Stores;
         public Choice[] Themes { get; }
         public RelayCommand ResetDefaultsCommand { get; }
         public RelayCommand OpenLibraryFolderCommand { get; }

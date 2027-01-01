@@ -19,6 +19,9 @@
         <DataTemplate DataType="vm:ProfileViewModel">
             <views:ProfilePage />
         </DataTemplate>
+        <DataTemplate DataType="vm:StoreGameViewModel">
+            <views:GamePage />
+        </DataTemplate>
         <DataTemplate DataType="vm:SetupViewModel">
             <views:SetupPage />
         </DataTemplate>
