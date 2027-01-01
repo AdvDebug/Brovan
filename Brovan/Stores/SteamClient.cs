@@ -1112,7 +1112,7 @@ namespace Brovan.Stores
                 header = "header.jpg";
             string app = appId.ToString(CultureInfo.InvariantCulture);
             return new StoreGame("", "", app, title, CoverHost + app + "/" + header, LibraryAsset(common, app, "library_hero", "library_hero.jpg"),
-                LibraryAsset(common, app, "library_logo", "logo.png"));
+                LibraryAsset(common, app, "library_logo", "logo.png"), LibraryAsset(common, app, "library_capsule", "library_600x900.jpg"));
         }
 
         // Older games name only that the asset exists. Newer ones name its file in a folder of its own.
@@ -1173,7 +1173,7 @@ namespace Brovan.Stores
                         string app = Text(game, "app");
                         string title = Text(game, "title");
                         if (!string.IsNullOrEmpty(app) && !string.IsNullOrEmpty(title))
-                            games.Add(new StoreGame("", "", app, title, Text(game, "cover") ?? "", Text(game, "hero") ?? "", Text(game, "logo") ?? ""));
+                            games.Add(new StoreGame("", "", app, title, Text(game, "cover") ?? "", Text(game, "hero") ?? "", Text(game, "logo") ?? "", Text(game, "tall") ?? ""));
                     }
                     return new LibraryCache(account, fetched, games);
                 }
@@ -1200,6 +1200,7 @@ namespace Brovan.Stores
                     writer.WriteString("cover", game.Cover);
                     writer.WriteString("hero", game.Hero);
                     writer.WriteString("logo", game.Logo);
+                    writer.WriteString("tall", game.Tall);
                     writer.WriteEndObject();
                 }
                 writer.WriteEndArray();

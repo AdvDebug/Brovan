@@ -294,6 +294,7 @@ namespace Brovan.Stores
                 writer.WriteString("cover", game.Cover);
                 writer.WriteString("hero", game.Hero);
                 writer.WriteString("logo", game.Logo);
+                writer.WriteString("tall", game.Tall);
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();

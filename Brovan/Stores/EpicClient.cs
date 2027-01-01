@@ -588,7 +588,7 @@ namespace Brovan.Stores
                 }
                 windows |= !declared;
 
-                return new CatalogEntry(Text(entry, "title") ?? "", PickCover(entry), !addOn && windows);
+                return new CatalogEntry(Text(entry, "title") ?? "", PickImage(entry, WideImages), !addOn && windows, PickImage(entry, TallImages));
             }
             catch (Exception failure) when (failure is JsonException or InvalidOperationException)
             {
@@ -596,12 +596,14 @@ namespace Brovan.Stores
             }
         }
 
-        private static string PickCover(JsonElement entry)
+        private static readonly string[] WideImages = { "DieselGameBox", "OfferImageWide", "DieselStoreFrontWide", "Thumbnail", "DieselGameBoxTall" };
+        private static readonly string[] TallImages = { "DieselGameBoxTall", "OfferImageTall" };
+
+        private static string PickImage(JsonElement entry, string[] preference)
         {
             if (!entry.TryGetProperty("keyImages", out JsonElement images) || images.ValueKind != JsonValueKind.Array)
                 return "";
 
-            string[] preference = { "DieselGameBox", "OfferImageWide", "DieselStoreFrontWide", "Thumbnail", "DieselGameBoxTall" };
             string best = "";
             int bestRank = int.MaxValue;
             foreach (JsonElement image in images.EnumerateArray())
@@ -625,7 +627,7 @@ namespace Brovan.Stores
                 ? url + "?w=640&resize=1&quality=medium"
                 : url;
 
-        internal sealed record CatalogEntry(string Title, string Cover, bool Game);
+        internal sealed record CatalogEntry(string Title, string Cover, bool Game, string Tall = "");
 
         private sealed class LibraryCache
         {
@@ -650,7 +652,7 @@ namespace Brovan.Stores
                     }
                     else if (entry.Game)
                         games.Add(new StoreGame(item.Namespace, item.CatalogItemId, item.AppName,
-                            entry.Title.Length > 0 ? entry.Title : item.AppName, CardCover(entry.Cover)));
+                            entry.Title.Length > 0 ? entry.Title : item.AppName, CardCover(entry.Cover), Tall: CardCover(entry.Tall)));
                 }
                 games.Sort((a, b) => string.Compare(a.Title, b.Title, StringComparison.CurrentCultureIgnoreCase));
                 return new StoreLibrary(games, waiting.Count, held.Count);
@@ -675,7 +677,7 @@ namespace Brovan.Stores
                     foreach (JsonProperty entry in root.GetProperty("catalog").EnumerateObject())
                     {
                         CatalogEntry known = new(Text(entry.Value, "title") ?? "", Text(entry.Value, "cover") ?? "",
-                            entry.Value.GetProperty("game").GetBoolean());
+                            entry.Value.GetProperty("game").GetBoolean(), Text(entry.Value, "tall") ?? "");
                         if (!legacy || known.Game || known.Title.Length > 0)
                             cache.Catalog[entry.Name] = known;
                     }
@@ -713,6 +715,7 @@ namespace Brovan.Stores
                         writer.WriteStartObject(entry.Key);
                         writer.WriteString("title", entry.Value.Title);
                         writer.WriteString("cover", entry.Value.Cover);
+                        writer.WriteString("tall", entry.Value.Tall);
                         writer.WriteBoolean("game", entry.Value.Game);
                         writer.WriteEndObject();
                     }
