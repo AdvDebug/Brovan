@@ -12,6 +12,7 @@ namespace BrovanGUI.ViewModels
 {
     public enum PageKind
     {
+        Library,
         Profile,
         Setup,
         Settings,
@@ -34,8 +35,10 @@ namespace BrovanGUI.ViewModels
         private bool CatalogVisible;
         private bool ApplyingCatalog;
         private static readonly StringComparer BaseComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        private Process? Tool;
+        private Process? ToolProcess;
         private string? ToolTitle;
+        private readonly Dictionary<Process, string> Drafts = new Dictionary<Process, string>();
+        private Process? DraftOwner;
         private string? LastRun;
         private bool LastRunFailed;
         private ProfileViewModel? Selected;
@@ -53,6 +56,7 @@ namespace BrovanGUI.ViewModels
             SaveTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(400) };
             SaveTimer.Tick += (_, _) => SaveNow();
             ApplyTheme();
+            ShowLibraryCommand = new RelayCommand(() => CurrentPageKind = PageKind.Library);
 
             Output = new OutputViewModel(Library.OutputOpen, Library.OutputHeight, () =>
             {
@@ -62,7 +66,7 @@ namespace BrovanGUI.ViewModels
             });
             Output.PropertyChanged += (_, Event) =>
             {
-                if (Event.PropertyName == nameof(OutputViewModel.IsOpen))
+                if (Event.PropertyName is nameof(OutputViewModel.IsOpen) or nameof(OutputViewModel.HasLines))
                     Raise(nameof(ShowOutputBar));
             };
             Output.InputSubmitted += Line =>
@@ -89,29 +93,24 @@ namespace BrovanGUI.ViewModels
                     {
                         Added.PropertyChanged += (_, Change) =>
                         {
-                            if (!ApplyingCatalog && Change.PropertyName == nameof(ProfileViewModel.Name) && !Library.SortByRecent)
-                                RefreshVisible();
+                            if (!ApplyingCatalog && Change.PropertyName == nameof(ProfileViewModel.Name) && (!Library.SortByRecent || Home!.HasSearch))
+                                RefreshLibrary();
                         };
                     }
                 }
 
                 if (!ApplyingCatalog)
-                    RefreshVisible();
+                    RefreshLibrary();
             };
-            SortByNameCommand = new RelayCommand(() => SetSort(false));
-            ClearFilterCommand = new RelayCommand(() =>
-            {
-                FilterText = string.Empty;
-                FilterOpen = false;
-            });
-            SortByRecentCommand = new RelayCommand(() => SetSort(true));
+            AddProfileCommand = new AsyncCommand(AddProfile, ReportError);
+            Home = new LibraryViewModel(this);
+            ApplyingCatalog = true;
             foreach (Profile Model in Library.Profiles)
                 Profiles.Add(new ProfileViewModel(Model, this));
+            ApplyingCatalog = false;
 
-            AddProfileCommand = new AsyncCommand(AddProfile, ReportError);
             InstallPackageCommand = new RelayCommand(InstallPendingPackage);
             CancelPackageCommand = new RelayCommand(() => SetPendingPackage(null));
-            RemoveSelectedCommand = new RelayCommand(RemoveSelected);
             ShowSetupCommand = new RelayCommand(ShowSetup);
             ShowSettingsCommand = new RelayCommand(() => CurrentPageKind = PageKind.Settings);
             OpenManualCommand = new RelayCommand(() => BrovanHost.OpenExternal("https://github.com/AdvDebug/Brovan/wiki"));
@@ -126,11 +125,11 @@ namespace BrovanGUI.ViewModels
 
             var Available = ProfilesForSelectedBase().ToList();
             Selected = Available.Find(Profile => Profile.Id == Library.SelectedProfile) ?? Available.FirstOrDefault();
-            RefreshVisible();
+            RefreshLibrary();
             if (!Library.WelcomeDone && !Setup.IsInitialized)
                 Page = PageKind.Onboarding;
             else
-                Page = BrovanExecutable == null ? PageKind.Setup : PageKind.Profile;
+                Page = BrovanExecutable == null ? PageKind.Setup : PageKind.Library;
 
             SchemaLoad = LoadSchema();
             if (LaunchProfile != null)
@@ -155,6 +154,8 @@ namespace BrovanGUI.ViewModels
         public Dialogs Dialogs { get; }
         public LibraryDocument Library { get; }
         public ObservableCollection<ProfileViewModel> Profiles { get; }
+        public LibraryViewModel Home { get; }
+        public ObservableCollection<ProfileViewModel> RunningProfiles { get; } = new ObservableCollection<ProfileViewModel>();
         public OutputViewModel Output { get; }
         public SetupViewModel Setup { get; }
         public SettingsViewModel Settings { get; }
@@ -163,7 +164,7 @@ namespace BrovanGUI.ViewModels
         public AsyncCommand AddProfileCommand { get; }
         public RelayCommand InstallPackageCommand { get; }
         public RelayCommand CancelPackageCommand { get; }
-        public RelayCommand RemoveSelectedCommand { get; }
+        public RelayCommand ShowLibraryCommand { get; }
         public RelayCommand ShowSetupCommand { get; }
         public RelayCommand ShowSettingsCommand { get; }
         public RelayCommand OpenManualCommand { get; }
@@ -193,13 +194,13 @@ namespace BrovanGUI.ViewModels
             bool Changed = Set(ref Selected, Profile, nameof(SelectedProfile));
             Library.SelectedProfile = Profile?.Id ?? string.Empty;
             Save();
-            if (Changed)
-                Raise(nameof(HasSelection));
-            Raise(nameof(CanSendInput));
-            Raise(nameof(InputPlaceholder));
+            if (Changed && Profile != null)
+                Profile.ShowingSettings = false;
+            MarkCurrent();
+            RaiseInput();
         }
 
-        private IEnumerable<ProfileViewModel> ProfilesForSelectedBase()
+        public IEnumerable<ProfileViewModel> ProfilesForSelectedBase()
         {
             string? Base = System.IO.Path.GetDirectoryName(BrovanExecutable);
             return Profiles.Where(Profile => !Profile.IsInstalled ||
@@ -272,88 +273,36 @@ namespace BrovanGUI.ViewModels
             Save();
         }
 
-        public bool HasSelection => Selected != null;
         public bool HasProfiles => ProfilesForSelectedBase().Any();
-        public bool HasVisibleProfiles => VisibleProfiles.Count != 0;
-        public bool ShowFilter => Opened || Filter.Length != 0 || ProfilesForSelectedBase().Skip(FilterThreshold).Any();
-        public bool HasFilter => Filter.Length != 0;
-        public string SortTip => Library.SortByRecent ? "Sort: last launched" : "Sort: name";
-        public RelayCommand ClearFilterCommand { get; }
-        private bool Opened;
-
-        public bool FilterOpen
-        {
-            get => Opened;
-            set
-            {
-                if (Set(ref Opened, value))
-                    Raise(nameof(ShowFilter));
-            }
-        }
+        private bool HadProfiles;
+        private ProfileViewModel? Marked;
         public bool IsProfilePage => Page == PageKind.Profile;
-        public string EmptyLibraryText => HasProfiles ? "No programs match" : "No programs yet";
-        public ObservableCollection<ProfileViewModel> VisibleProfiles { get; } = new ObservableCollection<ProfileViewModel>();
-        public RelayCommand SortByNameCommand { get; }
-        public RelayCommand SortByRecentCommand { get; }
 
-        private const int FilterThreshold = 5;
-        private string Filter = string.Empty;
-
-        public string FilterText
+        // A program can be moved, and midnight can pass, while the window is in the back.
+        public void RefreshPrograms()
         {
-            get => Filter;
-            set
+            List<(ProfileViewModel Profile, int Check, string Path)> Known = Profiles.Select(Profile => (Profile, Profile.BeginFileCheck(), Profile.Executable)).ToList();
+            Task.Run(() =>
             {
-                if (Set(ref Filter, value ?? string.Empty))
+                List<bool> Missing = Known.ConvertAll(Item => ProfileViewModel.IsMissing(Item.Path));
+                Dispatcher.UIThread.Post(() =>
                 {
-                    Raise(nameof(HasFilter));
-                    RefreshVisible();
-                }
-            }
+                    for (int i = 0; i < Known.Count; i++)
+                        Known[i].Profile.FileSeen(Known[i].Check, Missing[i]);
+                });
+            });
         }
 
-        private void RefreshVisible()
+        private void RefreshLibrary()
         {
-            List<ProfileViewModel> Matching = new List<ProfileViewModel>();
-            foreach (ProfileViewModel Profile in ProfilesForSelectedBase())
-            {
-                if (Filter.Length == 0 || Profile.Name.Contains(Filter, StringComparison.OrdinalIgnoreCase))
-                    Matching.Add(Profile);
-            }
+            Home.Refresh();
+            bool Any = HasProfiles;
+            if (Any == HadProfiles)
+                return;
 
-            if (Library.SortByRecent)
-                Matching.Sort((Left, Right) => Nullable.Compare(Right.Model.LastLaunched, Left.Model.LastLaunched));
-            else
-                Matching.Sort((Left, Right) => string.Compare(Left.Name, Right.Name, StringComparison.CurrentCultureIgnoreCase));
-
-            VisibleProfiles.Clear();
-            foreach (ProfileViewModel Profile in Matching)
-                VisibleProfiles.Add(Profile);
-
+            HadProfiles = Any;
             Raise(nameof(HasProfiles));
-            Raise(nameof(HasVisibleProfiles));
-            Raise(nameof(EmptyLibraryText));
-            Raise(nameof(ShowFilter));
-            Raise(nameof(ListSelection));
-        }
-
-        private void SetSort(bool Recent)
-        {
-            Library.SortByRecent = Recent;
-            Save();
-            Raise(nameof(SortTip));
-            RefreshVisible();
-        }
-
-        // Null while another page is shown, so clicking the selected profile still counts as a selection.
-        public ProfileViewModel? ListSelection
-        {
-            get => Page == PageKind.Profile ? Selected : null;
-            set
-            {
-                if (value != null)
-                    SelectedProfile = value;
-            }
+            Raise(nameof(CurrentPage));
         }
 
         public PageKind CurrentPageKind
@@ -369,14 +318,28 @@ namespace BrovanGUI.ViewModels
 
                 Page = value;
                 Raise();
+                MarkCurrent();
                 Raise(nameof(CurrentPage));
+                Raise(nameof(IsLibraryPage));
                 Raise(nameof(IsSetupPage));
                 Raise(nameof(IsSettingsPage));
                 Raise(nameof(IsOnboarding));
                 Raise(nameof(IsProfilePage));
                 Raise(nameof(ShowOutputBar));
-                Raise(nameof(ListSelection));
             }
+        }
+
+        private void MarkCurrent()
+        {
+            ProfileViewModel? Next = Page == PageKind.Profile ? Selected : null;
+            if (Marked == Next)
+                return;
+
+            if (Marked != null)
+                Marked.IsCurrent = false;
+            if (Next != null)
+                Next.IsCurrent = true;
+            Marked = Next;
         }
 
         private void ShowSetup()
@@ -385,17 +348,19 @@ namespace BrovanGUI.ViewModels
             CurrentPageKind = PageKind.Setup;
         }
 
+        public bool IsLibraryPage => Page == PageKind.Library;
         public bool IsSetupPage => Page == PageKind.Setup;
         public bool IsSettingsPage => Page == PageKind.Settings;
         public bool IsOnboarding => Page == PageKind.Onboarding;
-        public bool ShowOutputBar => Page != PageKind.Onboarding || Output.IsOpen;
+        public bool ShowOutputBar => Output.IsOpen || Page != PageKind.Onboarding && Output.HasLines;
 
         public object CurrentPage => Page switch
         {
             PageKind.Setup => Setup,
             PageKind.Settings => Settings,
             PageKind.Onboarding => Onboarding,
-            _ => (object?)Selected ?? Welcome,
+            PageKind.Profile when Selected != null => Selected,
+            _ => HasProfiles ? Home : Welcome,
         };
 
         // Edits arrive per keystroke; the file is written once they pause.
@@ -473,18 +438,29 @@ namespace BrovanGUI.ViewModels
             };
         }
 
-        public async Task SetBrovanPath(string Path)
+        public Task SetBrovanPath(string Path)
         {
             Library.BrovanPath = Path;
             Save();
-            BrovanExecutable = BrovanHost.Locate(Path);
+            return UseBrovan(BrovanHost.Locate(Path));
+        }
+
+        public Task FindBrovan()
+        {
+            string? Found = BrovanHost.Locate(Library.BrovanPath);
+            return Found == BrovanExecutable ? Task.CompletedTask : UseBrovan(Found);
+        }
+
+        private async Task UseBrovan(string? Executable)
+        {
+            BrovanExecutable = Executable;
             var Available = ProfilesForSelectedBase().ToList();
             if (Selected == null || !Available.Contains(Selected))
             {
                 SelectProfile(Available.FirstOrDefault());
                 Raise(nameof(CurrentPage));
             }
-            RefreshVisible();
+            RefreshLibrary();
             Setup.Refresh();
             RequestInstalledCatalog();
             SchemaLoad = LoadSchema();
@@ -644,11 +620,13 @@ namespace BrovanGUI.ViewModels
 
             if (!Changed)
                 return;
-            RefreshVisible();
-            if (Page == PageKind.Profile && (Selected == null || Selected.IsDiscarded))
-                SelectedProfile = ProfilesForSelectedBase().FirstOrDefault();
-            else if (Selected?.IsDiscarded == true)
+            RefreshLibrary();
+            if (Selected == null || Selected.IsDiscarded)
+            {
                 SelectProfile(ProfilesForSelectedBase().FirstOrDefault());
+                if (Page == PageKind.Profile)
+                    CurrentPageKind = PageKind.Library;
+            }
             Save();
         }
 
@@ -663,7 +641,7 @@ namespace BrovanGUI.ViewModels
                 return;
             }
 
-            if (Profile.IsRunning || Tool != null)
+            if (Profile.IsRunning || Occupied)
             {
                 ReportProblem("Wait for the current operation to finish before uninstalling.");
                 return;
@@ -748,12 +726,17 @@ namespace BrovanGUI.ViewModels
                 AddProfileFromPath(Picked);
         }
 
-        public void AddDroppedFile(string Path)
+        public void AddDroppedFiles(IEnumerable<string> Paths)
         {
-            if (BrovanHost.IsProgram(Path) || IsInstallerPackage(Path) || IsArchive(Path))
-                AddProfileFromPath(Path);
-            else
-                ReportProblem(System.IO.Path.GetFileName(Path) + " was not added. It is not a Windows or Linux program, or it could not be read.");
+            foreach (string Path in Paths.OrderBy(IsInstallerPackage))
+            {
+                if (PackagePromptVisible)
+                    ReportProblem(System.IO.Path.GetFileName(Path) + " was not added. Add one Windows Installer package at a time.");
+                else if (BrovanHost.IsProgram(Path) || IsInstallerPackage(Path) || IsArchive(Path))
+                    AddProfileFromPath(Path);
+                else
+                    ReportProblem(System.IO.Path.GetFileName(Path) + " was not added. It is not a Windows or Linux program, or it could not be read.");
+            }
         }
 
         private static readonly string[] ArchiveExtensions = { ".zip", ".rar", ".7z", ".gz", ".xz", ".iso", ".wim", ".esd" };
@@ -797,7 +780,7 @@ namespace BrovanGUI.ViewModels
                 return;
             }
 
-            if (Tool != null)
+            if (Occupied)
             {
                 ReportProblem("Wait for the current operation to finish before installing " + Name + ".");
                 return;
@@ -843,10 +826,9 @@ namespace BrovanGUI.ViewModels
             SelectedProfile = Profile;
         }
 
-        private void RemoveSelected()
+        public void Remove(ProfileViewModel Profile)
         {
-            ProfileViewModel? Profile = Selected;
-            if (Profile == null || Profile.IsInstalled)
+            if (Profile.IsInstalled)
                 return;
 
             Stop(Profile);
@@ -858,11 +840,8 @@ namespace BrovanGUI.ViewModels
             Profile.Discard();
             SaveNow();
 
-            Selected = null;
-            SelectedProfile = Available.Count == 0 ? null : Available[Math.Min(Index, Available.Count - 1)];
-            Raise(nameof(HasSelection));
-            Raise(nameof(ListSelection));
-            Raise(nameof(CurrentPage));
+            SelectProfile(Available.Count == 0 ? null : Available[Math.Min(Index, Available.Count - 1)]);
+            CurrentPageKind = PageKind.Library;
         }
 
         public async Task Launch(ProfileViewModel Profile)
@@ -915,6 +894,7 @@ namespace BrovanGUI.ViewModels
                 return false;
             }
 
+            Profile.CheckFile();
             if (Profile.ExecutableMissing)
             {
                 ReportProblem("The program file does not exist: " + Profile.Executable);
@@ -958,7 +938,9 @@ namespace BrovanGUI.ViewModels
             string Session = Brovan.Core.Helpers.SessionIdentity.NewId();
             Process? Child = StartBrovan(Executable, Arguments, BackendWarning(Profile.Model), Code =>
             {
-                Running.Remove(Profile);
+                if (Running.Remove(Profile, out Process? Ended))
+                    Drafts.Remove(Ended);
+                RunningProfiles.Remove(Profile);
                 bool Stopped = StoppedByUser.Remove(Profile);
                 Profile.IsRunning = false;
                 RunRecord Run = Profile.RecordRun(Code, Stopped, Session);
@@ -968,8 +950,8 @@ namespace BrovanGUI.ViewModels
                 Profile.LastExitCode = Stopped ? 0 : Code;
                 LastRunFailed = !Stopped && Code != 0;
                 string At = " at " + DateTime.Now.ToString("HH:mm");
-                LastRun = Stopped ? Profile.Name + " stopped" + At : Code == 0 ? Profile.Name + " finished" + At : Profile.Name + " exited with code " + Code + At;
-                Output.WriteLine(LastRunFailed ? "[-] " + Profile.Name + " exited with code " + Code + "." : "[*] " + Profile.Name + (Stopped ? " stopped." : " finished."));
+                LastRun = Stopped ? Profile.Name + " stopped" + At : Code == 0 ? Profile.Name + " finished" + At : Profile.Name + " " + ExitText.Of(Code) + At;
+                Output.WriteLine(LastRunFailed ? "[-] " + Profile.Name + " " + ExitText.Of(Code) + "." : "[*] " + Profile.Name + (Stopped ? " stopped." : " finished."));
                 if (LastRunFailed)
                     Output.IsOpen = true;
 
@@ -984,11 +966,13 @@ namespace BrovanGUI.ViewModels
                 return;
 
             Running[Profile] = Child;
+            RunningProfiles.Add(Profile);
+            if (!IsProfilePage)
+                SelectProfile(Profile);
             Started?.Invoke();
             Profile.Model.LastLaunched = DateTime.Now;
             Profile.IsRunning = true;
-            if (Library.SortByRecent)
-                RefreshVisible();
+            RefreshLibrary();
             Save();
             UpdateStatus();
         }
@@ -1020,7 +1004,8 @@ namespace BrovanGUI.ViewModels
             }
             catch (Exception Error)
             {
-                ReportProblem("Could not read how the run ended. " + Error.Message);
+                if (!Run.Stopped)
+                    ReportProblem("Could not read how " + Profile.Name + " ended. " + Error.Message);
             }
         }
 
@@ -1088,18 +1073,47 @@ namespace BrovanGUI.ViewModels
         private void UpdateStatus()
         {
             if (Running.Count == 0)
-                Output.Status = ToolTitle ?? LastRun ?? OutputViewModel.NoOutput;
+                Output.Status = ToolTitle ?? LastRun ?? OutputViewModel.NothingRan;
             else
                 Output.Status = (ToolTitle != null ? ToolTitle + ". " : string.Empty) + "Running " + string.Join(", ", RunningNames());
 
             Output.StatusIsProblem = Running.Count == 0 && ToolTitle == null && LastRunFailed;
-            Raise(nameof(CanSendInput));
-            Raise(nameof(InputPlaceholder));
+            RaiseInput();
         }
 
+        // A line that was typed for one program must not go to another.
+        private void RaiseInput()
+        {
+            Process? Target = InputTarget();
+            if (Target != DraftOwner)
+            {
+                if (DraftOwner != null && (DraftOwner == Tool || Running.ContainsValue(DraftOwner)))
+                    Drafts[DraftOwner] = Output.Input;
+                Output.Input = Target != null && Drafts.Remove(Target, out string? Draft) ? Draft : string.Empty;
+                DraftOwner = Target;
+            }
+
+            Raise(nameof(CanSendInput));
+            Raise(nameof(InputPlaceholder));
+            Raise(nameof(InputPrompt));
+        }
+
+        private Process? Tool
+        {
+            get => ToolProcess;
+            set
+            {
+                ToolProcess = value;
+                Setup.RefreshCommands();
+            }
+        }
+
+        public bool ToolRunning => ToolProcess != null;
+        private bool Occupied => ToolRunning || Setup.CopyingRegistry;
         public bool HasRunning => Running.Count != 0 || Tool != null;
         public bool CanSendInput => InputTarget() != null;
-        public string InputPlaceholder => CanSendInput ? "Type a line for the program and press Enter" : "Start the program to send it input";
+        public string InputPlaceholder => CanSendInput ? "Type a line and press Enter" : "Start the program to send it input";
+        public string InputPrompt => !CanSendInput ? ">" : (ToolTitle ?? Selected?.Name) + " >";
 
         private List<string> RunningNames()
         {
@@ -1134,7 +1148,7 @@ namespace BrovanGUI.ViewModels
         {
             string Value = BrovanHost.ChosenValue(Model, Library.Defaults, BrovanHost.BackendKey)
                 ?? BrovanHost.LauncherDefault(BrovanHost.BackendKey, Setup.HypervisorAvailable) ?? string.Empty;
-            return Value.Trim().ToLowerInvariant() is "whp" or "kvm" ? "Hypervisor" : "Unicorn";
+            return SettingLabels.ChoiceLabel(BrovanHost.BackendKey, Value.Trim().ToLowerInvariant());
         }
 
         // A child with no window of its own cannot be reached once the launcher goes.
@@ -1179,6 +1193,12 @@ namespace BrovanGUI.ViewModels
         {
             if (BrovanExecutable == null)
                 return Task.FromResult(-1);
+
+            if (Occupied)
+            {
+                ReportProblem("Wait for the current operation to finish first.");
+                return Task.FromResult(-1);
+            }
 
             TaskCompletionSource<int> Done = new TaskCompletionSource<int>();
             Output.IsOpen = true;

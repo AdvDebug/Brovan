@@ -1,3 +1,4 @@
+using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using BrovanGUI.Models;
@@ -7,8 +8,17 @@ namespace BrovanGUI.ViewModels
 {
     public sealed class ProfileViewModel : ObservableObject
     {
+        private static readonly ArtShelf Covers = new ArtShelf(160, 384, true);
+        private static readonly ArtShelf Heroes = new ArtShelf(3, 1400, false);
+
         private readonly MainViewModel Owner;
+        private readonly LazyArt HeroArtwork;
+        private bool FileMissing;
+        private int FileCheck;
         private Bitmap? IconValue;
+        private Color TintValue = NoTint;
+        private bool Current;
+        private bool SettingsShown;
         private bool Running;
         private int? LastExit;
         private bool LinuxProgram;
@@ -19,7 +29,20 @@ namespace BrovanGUI.ViewModels
         {
             this.Model = Model;
             this.Owner = Owner;
+            FileMissing = Model.Executable.Length == 0;
+            Cover = new LazyArt(Covers);
+            HeroArtwork = new LazyArt(Heroes);
+            HeroArtwork.Changed += RaiseHero;
 
+            OpenCommand = new RelayCommand(() =>
+            {
+                Owner.Home.Opened = this;
+                Owner.SelectedProfile = this;
+            });
+            ShowOverviewCommand = new RelayCommand(() => ShowingSettings = false);
+            ShowSettingsCommand = new RelayCommand(() => ShowingSettings = true);
+            ChooseCoverCommand = new AsyncCommand(ChooseCover, Owner.ReportError);
+            ClearCoverCommand = new RelayCommand(() => SetOwnCover(null));
             LaunchCommand = new AsyncCommand(() => Owner.Launch(this), Owner.ReportError, () => !ExecutableMissing);
             StopCommand = new RelayCommand(() => Owner.Stop(this));
             ShowOutputCommand = new RelayCommand(() => Owner.Output.IsOpen = true);
@@ -30,6 +53,7 @@ namespace BrovanGUI.ViewModels
                 Raise(nameof(RecentRuns));
             });
             Owner.Output.PropertyChanged += OutputChanged;
+            RemoveCommand = new RelayCommand(() => Owner.Remove(this));
             UninstallCommand = new RelayCommand(() => Owner.Uninstall(this));
             BrowseExecutableCommand = new AsyncCommand(BrowseExecutable, Owner.ReportError);
             BrowseWorkingDirectoryCommand = new AsyncCommand(BrowseWorkingDirectory, Owner.ReportError);
@@ -43,13 +67,28 @@ namespace BrovanGUI.ViewModels
             LoadIcon();
         }
 
+        private static readonly Color NoTint = Color.FromRgb(0x7C, 0x7C, 0x80);
+
         public Profile Model { get; }
+        public RelayCommand OpenCommand { get; }
+        public RelayCommand ShowOverviewCommand { get; }
+        public RelayCommand ShowSettingsCommand { get; }
+        public AsyncCommand ChooseCoverCommand { get; }
+        public RelayCommand ClearCoverCommand { get; }
+        public RelayCommand BackCommand => Owner.ShowLibraryCommand;
         public AsyncCommand LaunchCommand { get; }
         public RelayCommand StopCommand { get; }
-        public RelayCommand RemoveCommand => Owner.RemoveSelectedCommand;
+        public RelayCommand RemoveCommand { get; }
         public RelayCommand UninstallCommand { get; }
         public bool IsInstalled => Model.Source == ProfileSource.Installed;
         public bool CanUninstall => IsInstalled && (Model.MsiUninstall || Model.UninstallExecutable != null);
+        public bool CanLeave => !IsInstalled || CanUninstall;
+        public RelayCommand LeaveCommand => IsInstalled ? UninstallCommand : RemoveCommand;
+        public string LeaveText => IsInstalled ? "Uninstall" : "Remove from library";
+        public string LeaveVerb => IsInstalled ? "Uninstall" : Running ? "Stop and remove" : "Remove";
+        public string LeaveQuestion => IsInstalled ? "Uninstall " + Name + "? Its own uninstaller does it, inside Brovan."
+            : Running ? "Stop " + Name + " and remove it from the library? What it has not saved is lost. Its files stay where they are."
+            : "Remove " + Name + " from the library? Its files stay where they are.";
         public RelayCommand ShowOutputCommand { get; }
         public RelayCommand ToggleRunsCommand { get; }
         public AsyncCommand BrowseExecutableCommand { get; }
@@ -69,6 +108,7 @@ namespace BrovanGUI.ViewModels
                 Model.Name = value;
                 Raise();
                 Raise(nameof(Initial));
+                Raise(nameof(LeaveQuestion));
                 Owner.Save();
             }
         }
@@ -83,9 +123,8 @@ namespace BrovanGUI.ViewModels
 
                 Model.Executable = value;
                 Raise();
-                Raise(nameof(ExecutableMissing));
-                RaiseStatus();
-                LaunchCommand.Refresh();
+                Raise(nameof(LocationText));
+                Raise(nameof(MissingText));
                 Owner.Save();
                 LoadIcon();
             }
@@ -101,6 +140,7 @@ namespace BrovanGUI.ViewModels
 
                 Model.Arguments = value;
                 Raise();
+                Raise(nameof(ArgumentsText));
                 Owner.Save();
             }
         }
@@ -123,12 +163,38 @@ namespace BrovanGUI.ViewModels
         {
             get
             {
-                string Trimmed = Name.Trim();
-                return Trimmed.Length == 0 ? "?" : Trimmed.Substring(0, 1).ToUpperInvariant();
+                string[] Words = Name.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                return Words.Length == 0 ? "?" : string.Concat(Words.Take(2).Select(Word => char.ToUpperInvariant(Word[0])));
             }
         }
 
-        public bool ExecutableMissing => Executable.Length == 0 || !File.Exists(Executable);
+        public bool ExecutableMissing => FileMissing;
+
+        internal static bool IsMissing(string Path) => Path.Length == 0 || !File.Exists(Path);
+
+        public void CheckFile() => FileSeen(BeginFileCheck(), IsMissing(Executable));
+
+        // Checks run in the background, and only the newest one counts.
+        internal int BeginFileCheck() => ++FileCheck;
+
+        internal void FileSeen(int Check, bool Missing)
+        {
+            if (IsDiscarded || Check != FileCheck)
+                return;
+
+            if (FileMissing == Missing)
+            {
+                RaiseLast();
+                return;
+            }
+
+            FileMissing = Missing;
+            Raise(nameof(ExecutableMissing));
+            RaiseStatus();
+            LaunchCommand.Refresh();
+            if (!Missing)
+                LoadIcon();
+        }
 
         // Avalonia render data keeps its own reference to every bitmap it draws.
         public Bitmap? Icon
@@ -140,12 +206,45 @@ namespace BrovanGUI.ViewModels
                 if (!Set(ref IconValue, value))
                     return;
 
-                Raise(nameof(HasIcon));
                 Old?.Dispose();
             }
         }
 
-        public bool HasIcon => IconValue != null;
+        public Color Tint
+        {
+            get => TintValue;
+            private set => Set(ref TintValue, value);
+        }
+
+        public LazyArt Cover { get; }
+        public Bitmap? Hero => HeroArtwork.Value;
+        public bool HasHero => HeroArtwork.Exists;
+
+        private void RaiseHero()
+        {
+            Raise(nameof(Hero));
+            Raise(nameof(HasHero));
+        }
+
+        public bool HasOwnCover => Model.Cover != null;
+
+        public bool IsCurrent
+        {
+            get => Current;
+            set => Set(ref Current, value);
+        }
+
+        public bool ShowingSettings
+        {
+            get => SettingsShown;
+            set
+            {
+                if (Set(ref SettingsShown, value))
+                    Raise(nameof(ShowingOverview));
+            }
+        }
+
+        public bool ShowingOverview => !SettingsShown;
 
         public bool IsRunning
         {
@@ -181,7 +280,11 @@ namespace BrovanGUI.ViewModels
             }
         }
 
-        public string StatusText
+        private RunRecord? LastRun => Model.Runs.Count == 0 ? null : Model.Runs[0];
+        public bool HasMark => Running || CanLocate || EndedBadly;
+        public bool EndedBadly => !Running && !ExecutableMissing && LastRun is { Stopped: false } Run && Run.ExitCode != 0 && Run.Started == Model.LastLaunched;
+
+        public string TileText
         {
             get
             {
@@ -191,12 +294,45 @@ namespace BrovanGUI.ViewModels
                 if (ExecutableMissing)
                     return IsInstalled && Executable.Length == 0 ? "No launch shortcut" : "File missing";
 
-                return LastExit is int Code && Code != 0 ? "Exited with code " + Code : "Ready";
+                return EndedBadly ? "Last run failed" : LastText;
             }
         }
 
-        public bool StatusGood => Running;
-        public bool ShowChip => Running || LastRunFailed;
+        private string LastText => Model.LastLaunched is not DateTime Last ? "Never launched"
+            : LastRun is RunRecord Run && Run.Started == Last ? RunRow.Day(Last) + ", " + RunRow.Rough(TimeSpan.FromSeconds(Run.Seconds)) : RunRow.Day(Last);
+
+        public string LastSentence
+        {
+            get
+            {
+                if (Model.LastLaunched is not DateTime Last)
+                    return IsInstalled && Executable.Length == 0 ? "Installed, but it has no shortcut to launch" : "Never launched";
+
+                if (Running)
+                    return "Running since " + Last.ToString("HH:mm");
+
+                string Day = Last.Date >= DateTime.Today.AddDays(-1) ? RunRow.Day(Last).ToLowerInvariant() : "on " + RunRow.Day(Last);
+                if (EndedBadly)
+                    return "The last run failed " + Day;
+
+                return LastRun is RunRecord Run && Run.Started == Last ? "Ran for " + RunRow.Rough(TimeSpan.FromSeconds(Run.Seconds)) + " " + Day : "Last launched " + Day;
+            }
+        }
+
+        public string RunningText => Running && Model.LastLaunched is DateTime Started ? "Since " + Started.ToString("HH:mm") : string.Empty;
+        public string KindText => LinuxProgram ? "Linux program" : "Windows program";
+        public string BackendText => Owner.BackendLabel(Model);
+        public string LocationText => Executable.Length == 0 ? "None" : Path.GetDirectoryName(Executable) ?? Executable;
+        public string ArgumentsText => Arguments.Length == 0 ? "None" : Arguments;
+
+        public string ChangedText
+        {
+            get
+            {
+                int Changed = CategoryList.Sum(Category => Category.Rows.Count(Row => Row.IsOverridden));
+                return Changed == 0 ? "Your defaults" : Changed + " changed";
+            }
+        }
         public bool LastRunFailed => !Running && !ExecutableMissing && LastExit is int Code && Code != 0;
 
         private const int KeptRuns = 20;
@@ -217,8 +353,8 @@ namespace BrovanGUI.ViewModels
                 if (CanLocate)
                     return "The program file is missing";
 
-                return LastRunFailed && Model.Runs.Count != 0
-                    ? "Exited with code " + Model.Runs[0].ExitCode + " at " + Model.Runs[0].Started.AddSeconds(Model.Runs[0].Seconds).ToString("HH:mm")
+                return EndedBadly
+                    ? RunRow.Capital(ExitText.Of(Model.Runs[0].ExitCode)) + " at " + Model.Runs[0].Started.AddSeconds(Model.Runs[0].Seconds).ToString("HH:mm")
                     : null;
             }
         }
@@ -235,7 +371,7 @@ namespace BrovanGUI.ViewModels
                     Rows.Add(RunRow.Current(Started, Output));
 
                 int Limit = ShowingAllRuns ? AllRuns : ShownRuns;
-                for (int i = 0; i < Model.Runs.Count && Rows.Count < Limit; i++)
+                for (int i = 0; i < Model.Runs.Count && i < Limit; i++)
                     Rows.Add(new RunRow(Model.Runs[i], i == 0 && LastRunFailed ? Output : null, Owner));
 
                 return Rows;
@@ -254,6 +390,7 @@ namespace BrovanGUI.ViewModels
             Raise(nameof(HasMoreRuns));
             Raise(nameof(RunsToggleText));
             Raise(nameof(RecentRuns));
+            RaiseLast();
             return Run;
         }
 
@@ -269,27 +406,38 @@ namespace BrovanGUI.ViewModels
 
         public void ShowCrash(RunRecord Run, RunListingOutcome? Outcome)
         {
-            if (!Running && Model.Runs.Count != 0 && Model.Runs[0] == Run)
-                Crash = new CrashNotice(this, Owner, Run, Outcome, () => Crash = null);
+            if (Running || LastRun != Run)
+                return;
+
+            Crash = new CrashNotice(this, Owner, Run, Outcome, () => Crash = null);
+            ShowingSettings = false;
         }
-        public bool StatusWarn => !Running && (ExecutableMissing || LastExit is int Code && Code != 0);
+
         public bool CanLocate => !IsInstalled && ExecutableMissing && !Running;
         public bool CanLaunch => !ExecutableMissing && !Running;
 
+        private void RaiseLast()
+        {
+            Raise(nameof(EndedBadly));
+            Raise(nameof(HasMark));
+            Raise(nameof(TileText));
+            Raise(nameof(LastSentence));
+            Raise(nameof(RunningText));
+            Raise(nameof(SidebarTip));
+        }
+
         private void RaiseStatus()
         {
-            Raise(nameof(StatusText));
-            Raise(nameof(StatusGood));
-            Raise(nameof(StatusWarn));
             Raise(nameof(CanLocate));
             Raise(nameof(CanLaunch));
-            Raise(nameof(ShowChip));
             Raise(nameof(LastRunFailed));
             Raise(nameof(HasRuns));
             Raise(nameof(RecentRuns));
-            Raise(nameof(SidebarTip));
+            Raise(nameof(InstalledProblem));
             Raise(nameof(HasNotice));
-            Raise(nameof(HeaderDetail));
+            Raise(nameof(LeaveVerb));
+            Raise(nameof(LeaveQuestion));
+            RaiseLast();
         }
 
         public List<CategoryViewModel> Categories
@@ -310,16 +458,14 @@ namespace BrovanGUI.ViewModels
             }
         }
 
-        public bool HasNotice => CanLocate || SchemaStatus.Length != 0 || BackendWarningValue.Length != 0;
+        public string? InstalledProblem => !IsInstalled || !FileMissing || Running ? null
+            : Executable.Length == 0 ? "The installer of this program made no shortcut, so Brovan has nothing to launch."
+            : "The file of this installed program is gone, so it cannot be launched.";
 
-        public string HeaderDetail
-        {
-            get
-            {
-                string Detail = (LinuxProgram ? "Linux program" : "Windows program") + " \u00b7 " + Owner.BackendLabel(Model);
-                return HasRuns ? Detail : Detail + " \u00b7 Never launched";
-            }
-        }
+        public string MissingText => "Brovan cannot find " + (Executable.Length == 0 ? "the program" : Path.GetFileName(Executable) + " in " + Path.GetDirectoryName(Executable))
+            + ". Locate it to launch it again.";
+
+        public bool HasNotice => CanLocate || InstalledProblem != null || SchemaStatus.Length != 0 || BackendWarningValue.Length != 0;
 
         public bool IsDiscarded { get; private set; }
 
@@ -329,16 +475,29 @@ namespace BrovanGUI.ViewModels
             {
                 Owner.Save();
                 BackendWarning = Owner.BackendWarning(Model);
-                Raise(nameof(HeaderDetail));
+                RaiseSettings();
                 foreach (CategoryViewModel Category in CategoryList)
                     foreach (SettingRow Row in Category.Rows)
                         Row.RefreshNote();
             });
 
             Categories = SettingLabels.BuildCategories(Schema, Scope, false, Owner);
+            foreach (CategoryViewModel Category in Categories)
+                Category.PropertyChanged += (_, Event) =>
+                {
+                    if (Event.PropertyName == nameof(CategoryViewModel.ChangedText))
+                        Raise(nameof(ChangedText));
+                };
             Raise(nameof(SchemaStatus));
             Raise(nameof(HasNotice));
             BackendWarning = Owner.BackendWarning(Model);
+            RaiseSettings();
+        }
+
+        private void RaiseSettings()
+        {
+            Raise(nameof(ChangedText));
+            Raise(nameof(BackendText));
         }
 
         public void RefreshRows()
@@ -348,6 +507,7 @@ namespace BrovanGUI.ViewModels
                     Row.Refresh();
 
             BackendWarning = Owner.BackendWarning(Model);
+            RaiseSettings();
         }
 
         internal bool ApplyInstalledEntry(InstalledEntry Entry, bool Complete)
@@ -398,6 +558,7 @@ namespace BrovanGUI.ViewModels
                     Model.UninstallArguments = Entry.UninstallArguments;
                     Model.MsiUninstall = Entry.MsiUninstall;
                     Raise(nameof(CanUninstall));
+                    Raise(nameof(CanLeave));
                     Changed = true;
                 }
             }
@@ -410,29 +571,70 @@ namespace BrovanGUI.ViewModels
                 Raise(nameof(RecentRuns));
         }
 
+        private async Task ChooseCover()
+        {
+            string? Picked = await Owner.Dialogs.PickFileAsync("Choose a picture for the cover", "Pictures", "*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp");
+            if (Picked == null)
+                return;
+
+            if (await Task.Run(() => Cover.CanRead(Picked)))
+                SetOwnCover(Picked);
+            else
+                Owner.ReportProblem(System.IO.Path.GetFileName(Picked) + " is not a picture that can be shown, so the cover stays as it was.");
+        }
+
+        private void SetOwnCover(string? Picture)
+        {
+            Model.Cover = Picture;
+            Raise(nameof(HasOwnCover));
+            Owner.Save();
+            // The picture can be another one at the same place.
+            Cover.Point(null);
+            LoadArt();
+        }
+
+        private void LoadArt()
+        {
+            string Program = Executable;
+            string? Own = Model.Cover;
+            int Check = BeginFileCheck();
+            Task.Run(() =>
+            {
+                bool Missing = IsMissing(Program);
+                GameArt Found = CoverArt.Find(Program, Model.InstalledBase, Model.InstalledKey, Own);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (IsDiscarded || Executable != Program || Model.Cover != Own)
+                        return;
+
+                    Cover.Point(Found.Cover);
+                    FileSeen(Check, Missing);
+                    HeroArtwork.Point(Found.Hero);
+                });
+            });
+        }
+
         private string IconPath => Model.InstalledIcon ?? Executable;
 
         private void LoadIcon()
         {
+            LoadArt();
             string Path = IconPath;
-            if (Path.Length == 0 || !File.Exists(Path) || (IsInstalled && (Model.InstalledBase == null ||
-                !InstalledProgramsFingerprint.ContainsGuestFile(Model.InstalledBase, Path))))
-            {
-                Icon = null;
-                return;
-            }
-
+            string? Base = Model.InstalledBase;
             Task.Run(() =>
             {
-                Bitmap? Loaded = PeIcon.Load(Path);
-                bool Linux = !IsInstalled && BrovanHost.IsLinuxProgram(Path);
+                bool Usable = !IsMissing(Path) && (!IsInstalled || Base != null && InstalledProgramsFingerprint.ContainsGuestFile(Base, Path));
+                Bitmap? Loaded = Usable ? PeIcon.Load(Path) : null;
+                Color Shade = Loaded == null ? default : PeIcon.TintOf(Loaded);
+                bool Linux = Usable && !IsInstalled && BrovanHost.IsLinuxProgram(Path);
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (IconPath == Path && !IsDiscarded)
                     {
                         Icon = Loaded;
+                        Tint = Shade == default ? NoTint : Shade;
                         LinuxProgram = Linux;
-                        Raise(nameof(HeaderDetail));
+                        Raise(nameof(KindText));
                     }
                     else
                     {
@@ -447,6 +649,11 @@ namespace BrovanGUI.ViewModels
             IsDiscarded = true;
             Owner.Output.PropertyChanged -= OutputChanged;
             Icon = null;
+            Cover.Point(null);
+            HeroArtwork.Changed -= RaiseHero;
+            HeroArtwork.Point(null);
+            if (Owner.Home.Opened == this)
+                Owner.Home.Opened = null;
         }
 
         private async Task BrowseExecutable()
@@ -478,17 +685,15 @@ namespace BrovanGUI.ViewModels
             Stopped = Run.Stopped;
             Failed = !Stopped && Run.ExitCode != 0;
             Finished = !Stopped && !Failed;
-            Result = Stopped ? "Stopped" : Failed ? (string.IsNullOrEmpty(Run.Outcome) ? "Exited with code " + Run.ExitCode : Run.Outcome) : string.Empty;
+            Result = Stopped ? "Stopped" : Failed ? (string.IsNullOrEmpty(Run.Outcome) ? Capital(ExitText.Of(Run.ExitCode)) : Run.Outcome) : string.Empty;
             if (!string.IsNullOrEmpty(Run.Session))
             {
                 string Session = Run.Session;
                 OpenLogCommand = new RelayCommand(() => Owner.OpenRunLog(Session));
                 ExportReportCommand = new AsyncCommand(() => Owner.ExportRunReport(Session), Owner.ReportError);
             }
-            When = Run.Started.Date == DateTime.Today ? "Today at " + Run.Started.ToString("HH:mm")
-                : Run.Started.Date == DateTime.Today.AddDays(-1) ? "Yesterday at " + Run.Started.ToString("HH:mm")
-                : Run.Started.ToString("MMM d, HH:mm");
-            Duration = Format(TimeSpan.FromSeconds(Math.Max(0, Run.Seconds)));
+            When = Day(Run.Started) + (Run.Started.Date < DateTime.Today.AddDays(-1) ? ", " : " at ") + Run.Started.ToString("HH:mm");
+            Duration = Rough(TimeSpan.FromSeconds(Run.Seconds));
             ShowOutputCommand = ShowOutput;
             DateTime Ended = Run.Started.AddSeconds(Math.Max(0, Run.Seconds));
             Tip = Run.Started.ToString("HH:mm") + " \u2013 " + Ended.ToString("HH:mm") + " \u00b7 " + (Stopped ? "stopped" : "exit code " + Run.ExitCode);
@@ -499,7 +704,7 @@ namespace BrovanGUI.ViewModels
             Live = true;
             Result = "Running";
             When = "Now";
-            Duration = Format(DateTime.Now - Started);
+            Duration = Rough(DateTime.Now - Started);
             ShowOutputCommand = ShowOutput;
         }
 
@@ -508,15 +713,13 @@ namespace BrovanGUI.ViewModels
             return new RunRow(Started, ShowOutput);
         }
 
-        private static string Format(TimeSpan Length)
-        {
-            if (Length < TimeSpan.Zero)
-                Length = TimeSpan.Zero;
+        public static string Day(DateTime When) => When.Date == DateTime.Today ? "Today"
+            : When.Date == DateTime.Today.AddDays(-1) ? "Yesterday" : When.ToString("MMM d");
 
-            return Length.TotalHours >= 1 ? (int)Length.TotalHours + "h " + Length.Minutes + "m"
-                : Length.TotalMinutes >= 1 ? (int)Length.TotalMinutes + "m " + Length.Seconds + "s"
-                : Length.Seconds + "s";
-        }
+        public static string Rough(TimeSpan Length) => Length.TotalHours >= 1 ? (int)Length.TotalHours + " h " + Length.Minutes + " min"
+            : Length.TotalMinutes >= 1 ? (int)Length.TotalMinutes + " min" : Math.Max(0, (int)Length.TotalSeconds) + " s";
+
+        public static string Capital(string Text) => char.ToUpperInvariant(Text[0]) + Text.Substring(1);
 
         public bool Failed { get; }
         public bool Finished { get; }
@@ -533,16 +736,36 @@ namespace BrovanGUI.ViewModels
         public bool HasLog => OpenLogCommand != null;
     }
 
+    public static class ExitText
+    {
+        public static string Of(int Code) => unchecked((uint)Code) switch
+        {
+            0xC0000005 => "crashed with an access violation (0xC0000005)",
+            0xC00000FD => "crashed with a stack overflow (0xC00000FD)",
+            0xC0000135 => "ended because a DLL is missing (0xC0000135)",
+            0xC000013A => "was interrupted (0xC000013A)",
+            0xE0434352 => "crashed with a .NET error (0xE0434352)",
+            0xE06D7363 => "crashed with a C++ error (0xE06D7363)",
+            // The range of NTSTATUS errors. A program that returns -1 is not in it.
+            >= 0xC0000000 and < 0xD0000000 => "ended with error 0x" + Code.ToString("X8"),
+            _ => "exited with code " + Code,
+        };
+    }
+
     public sealed class CrashNotice
     {
         private const string DllNotFound = "STATUS_DLL_NOT_FOUND";
+        private const string Crashed = "The program crashed (";
 
         public CrashNotice(ProfileViewModel Profile, MainViewModel Owner, RunRecord Run, RunListingOutcome? Outcome, Action Close)
         {
-            Title = Profile.Name + (Outcome?.Message == null ? " stopped by itself" : " could not start");
+            Title = Profile.Name + (Outcome?.Message != null ? " could not start" : Outcome?.Summary?.StartsWith(Crashed) == true ? " crashed" : " stopped by itself");
             string Summary = Outcome?.Message?.Trim() ?? Outcome?.Summary ?? "Brovan ended before it could record why";
             int Offset = Summary.IndexOf("+0x", StringComparison.Ordinal);
             Reason = (Offset < 0 ? Summary : Summary.Substring(0, Offset)).TrimEnd('.') + ".";
+            // "The program crashed (access violation) in game.exe" below a title that says so already.
+            if (Reason.StartsWith(Crashed) && Reason.IndexOf(')') is int End and > 0)
+                Reason = RunRow.Capital(Reason.Substring(Crashed.Length, End - Crashed.Length) + Reason.Substring(End + 1));
             CanInstallRuntimes = Outcome?.Name == DllNotFound && Owner.Setup.HostIsLinux && !Owner.Setup.RuntimesReady;
             if (CanInstallRuntimes)
                 Reason += " Installing the Visual C++ runtimes usually fixes that.";

@@ -16,7 +16,9 @@ namespace BrovanGUI.Views
     public partial class MainWindow : Window
     {
         private const double MinPageHeight = 240;
-        private const double NarrowWidth = 1000;
+        private const double NarrowWidth = 1100;
+        private const double SmallWidth = 960;
+        private const double FrameHeight = 40;
 
         private readonly MainViewModel ViewModel;
         private StarCard? Card;
@@ -31,14 +33,11 @@ namespace BrovanGUI.Views
             if (OperatingSystem.IsWindows())
             {
                 ExtendClientAreaToDecorationsHint = true;
-                ExtendClientAreaTitleBarHeightHint = 40;
-                ContentHost.Margin = new Thickness(0, 40, 0, 0);
-            }
-            else
-            {
-                ContentHost.Margin = new Thickness(0, 8, 0, 0);
+                ExtendClientAreaTitleBarHeightHint = 52;
+                Classes.Add("captions");
             }
 
+            FitScreen();
             ViewModel = new MainViewModel(new Dialogs(this), LaunchProfile);
             DataContext = ViewModel;
             ViewModel.Output.PropertyChanged += OutputPropertyChanged;
@@ -47,15 +46,10 @@ namespace BrovanGUI.Views
             AddHandler(DragDrop.DragOverEvent, DragOver);
             AddHandler(DragDrop.DragLeaveEvent, (_, _) => ViewModel.FileOffered = false);
             AddHandler(DragDrop.DropEvent, Drop);
-            ProfileList.DoubleTapped += ProfileDoubleTapped;
+            RecentList.DoubleTapped += ProfileDoubleTapped;
             AddHandler(KeyDownEvent, ShortcutKeyDown, RoutingStrategies.Tunnel);
             ContentHost.SizeChanged += (_, _) => OutputPane.MaxHeight = OutputLimit();
-            SizeChanged += (_, _) =>
-            {
-                bool Narrow = Bounds.Width < NarrowWidth;
-                Classes.Set("narrow", Narrow);
-                Sidebar.Width = Narrow ? 216 : 256;
-            };
+            FitWidth();
 
             DispatcherTimer InstalledPoll = new() { Interval = TimeSpan.FromSeconds(2) };
             InstalledPoll.Tick += (_, _) => _ = ViewModel.SampleInstalledCatalog(IsVisible && WindowState != WindowState.Minimized);
@@ -65,12 +59,18 @@ namespace BrovanGUI.Views
                 InstalledPoll.Start();
                 _ = ViewModel.SampleInstalledCatalog(true, true);
             };
-            Activated += (_, _) => _ = ViewModel.SampleInstalledCatalog(IsVisible && WindowState != WindowState.Minimized, true);
+            Activated += (_, _) =>
+            {
+                ViewModel.RefreshPrograms();
+                _ = ViewModel.SampleInstalledCatalog(IsVisible && WindowState != WindowState.Minimized, true);
+            };
             // Activated comes before IsActive is set.
             PropertyChanged += (_, Event) =>
             {
                 if (Event.Property == IsActiveProperty)
                     OfferCard();
+                else if (Event.Property == ClientSizeProperty)
+                    FitWidth();
             };
             ViewModel.AllEnded += OfferCard;
             ViewModel.Started += () => Card?.Leave();
@@ -78,6 +78,12 @@ namespace BrovanGUI.Views
             {
                 if (Event.PropertyName == nameof(MainViewModel.Companion) && !ViewModel.Companion)
                     Card?.Leave();
+                if (Event.PropertyName == nameof(MainViewModel.PackagePromptVisible))
+                {
+                    SetCovered(ViewModel.PackagePromptVisible);
+                    if (ViewModel.PackagePromptVisible)
+                        Dispatcher.UIThread.Post(() => CancelPackageButton.Focus(), DispatcherPriority.Loaded);
+                }
             };
             KeyDown += (_, Event) =>
             {
@@ -97,6 +103,7 @@ namespace BrovanGUI.Views
                 if (!CloseConfirmed && Event.CloseReason == WindowCloseReason.WindowClosing && ViewModel.HasRunning)
                 {
                     Event.Cancel = true;
+                    ViewModel.CancelPackageCommand.Execute(null);
                     CloseMessage.Text = ViewModel.StopWarning();
                     SetCloseOverlay(true);
                     CancelCloseButton.Focus();
@@ -106,6 +113,28 @@ namespace BrovanGUI.Views
                 ViewModel.StopAll();
                 ViewModel.SaveNow();
             };
+        }
+
+        // Not from SizeChanged. It comes in the middle of the layout, and the parts that are placed already stay there.
+        private void FitWidth()
+        {
+            bool Narrow = ClientSize.Width < NarrowWidth;
+            Classes.Set("narrow", Narrow);
+            Classes.Set("small", ClientSize.Width < SmallWidth);
+            Sidebar.Width = Narrow ? 184 : 212;
+        }
+
+        // 900 by 600 is larger than a small laptop screen at 150 percent.
+        private void FitScreen()
+        {
+            if (Screens.Primary is not Screen Main)
+                return;
+
+            Size Room = Main.WorkingArea.Size.ToSize(Main.Scaling);
+            MinWidth = Math.Min(MinWidth, Room.Width);
+            MinHeight = Math.Min(MinHeight, Room.Height - FrameHeight);
+            Width = Math.Min(Width, Room.Width);
+            Height = Math.Min(Height, Room.Height - FrameHeight);
         }
 
         private void OfferCard()
@@ -133,7 +162,7 @@ namespace BrovanGUI.Views
 
         private void ProfileDoubleTapped(object? Sender, TappedEventArgs Event)
         {
-            if (Event.Source is Visual Source && Source.FindAncestorOfType<ListBoxItem>(true)?.DataContext is ProfileViewModel Profile
+            if (Event.Source is Visual Source && Source.FindAncestorOfType<Button>(true)?.DataContext is ProfileViewModel Profile
                 && Profile.LaunchCommand.CanExecute(null))
                 Profile.LaunchCommand.Execute(null);
         }
@@ -145,11 +174,13 @@ namespace BrovanGUI.Views
 
         private void ShortcutKeyDown(object? Sender, KeyEventArgs Event)
         {
-            if (CloseOverlay.IsVisible)
+            if (IsAsking)
                 return;
 
             bool Control = Event.KeyModifiers == KeyModifiers.Control;
-            ProfileViewModel? Profile = ViewModel.IsProfilePage ? ViewModel.SelectedProfile : null;
+            ProfileViewModel? Profile = ViewModel.IsProfilePage ? ViewModel.SelectedProfile
+                : (FocusManager?.GetFocusedElement() as Control)?.DataContext as ProfileViewModel
+                ?? (ViewModel.IsLibraryPage ? ViewModel.Home.Featured : null);
 
             if ((Control && Event.Key == Key.Enter || Event.KeyModifiers == KeyModifiers.None && Event.Key == Key.F5)
                 && Profile != null && Profile.CanLaunch && Profile.LaunchCommand.CanExecute(null))
@@ -160,30 +191,17 @@ namespace BrovanGUI.Views
                 ViewModel.AddProfileCommand.Execute(null);
             else if (Control && Event.Key == Key.F && ViewModel.HasProfiles)
             {
-                ViewModel.FilterOpen = true;
-                Dispatcher.UIThread.Post(() => FilterBox.Focus(NavigationMethod.Tab), DispatcherPriority.Loaded);
+                ViewModel.ShowLibraryCommand.Execute(null);
+                Dispatcher.UIThread.Post(() => PageHost.FindDescendantOfType<LibraryPage>()?.FocusSearch(), DispatcherPriority.Loaded);
             }
+            else if (Event.KeyModifiers == KeyModifiers.Alt && Event.Key == Key.Left && ViewModel.IsProfilePage)
+                ViewModel.ShowLibraryCommand.Execute(null);
             else if (Control && Event.Key == Key.Oem3)
                 ViewModel.Output.ToggleCommand.Execute(null);
             else
                 return;
 
             Event.Handled = true;
-        }
-
-        private void FilterKeyDown(object? Sender, KeyEventArgs Event)
-        {
-            if (Event.Key == Key.Escape)
-            {
-                ViewModel.ClearFilterCommand.Execute(null);
-                ProfileList.Focus(NavigationMethod.Tab);
-                Event.Handled = true;
-            }
-            else if (Event.Key == Key.Down && ViewModel.HasVisibleProfiles)
-            {
-                ProfileList.Focus(NavigationMethod.Tab);
-                Event.Handled = true;
-            }
         }
 
         private void CloseOverlayKeyDown(object? Sender, KeyEventArgs Event)
@@ -198,8 +216,13 @@ namespace BrovanGUI.Views
         private void SetCloseOverlay(bool Visible)
         {
             CloseOverlay.IsVisible = Visible;
-            Sidebar.IsEnabled = !Visible;
-            ContentHost.IsEnabled = !Visible;
+            SetCovered(Visible || ViewModel.PackagePromptVisible);
+        }
+
+        private void SetCovered(bool Covered)
+        {
+            Sidebar.IsEnabled = !Covered;
+            ContentHost.IsEnabled = !Covered;
         }
 
         private void ConfirmCloseClick(object? Sender, RoutedEventArgs Event)
@@ -282,9 +305,11 @@ namespace BrovanGUI.Views
             ViewModel.Output.SaveLayout();
         }
 
+        private bool IsAsking => CloseOverlay.IsVisible || ViewModel.PackagePromptVisible;
+
         private void DragOver(object? Sender, DragEventArgs Event)
         {
-            ViewModel.FileOffered = Event.DataTransfer.Contains(DataFormat.File);
+            ViewModel.FileOffered = !IsAsking && Event.DataTransfer.Contains(DataFormat.File);
             Event.DragEffects = ViewModel.FileOffered ? DragDropEffects.Copy : DragDropEffects.None;
         }
 
@@ -292,7 +317,7 @@ namespace BrovanGUI.Views
         {
             ViewModel.FileOffered = false;
             IStorageItem[]? Items = Event.DataTransfer.TryGetFiles();
-            if (Items == null)
+            if (Items == null || IsAsking)
                 return;
 
             if (Event.Source is Visual Source && Source.FindAncestorOfType<TextBox>(true) is TextBox Box)
@@ -304,12 +329,7 @@ namespace BrovanGUI.Views
                 return;
             }
 
-            foreach (IStorageItem Item in Items)
-            {
-                string? Path = Item.TryGetLocalPath();
-                if (Path != null && File.Exists(Path))
-                    ViewModel.AddDroppedFile(Path);
-            }
+            ViewModel.AddDroppedFiles(Items.Select(Item => Item.TryGetLocalPath()).OfType<string>().Where(File.Exists));
         }
     }
 }

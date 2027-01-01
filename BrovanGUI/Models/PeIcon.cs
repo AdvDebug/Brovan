@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 using Avalonia;
+using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Microsoft.Win32.SafeHandles;
@@ -15,7 +17,12 @@ namespace BrovanGUI.Models
         private const int VersionBlockHeader = 6;
         private const int StringFileInfoDepth = 1;
         private const int VersionStringDepth = 3;
-        private const int PreferredSize = 48;
+        // Still sharp on a tile at 150% scale.
+        private const int PreferredSize = 96;
+        private const int KeptSize = 128;
+        private const int TintSamples = 16;
+        private const int DarkIcon = 48;
+        private static readonly Color DarkIconTint = Color.FromRgb(0xC8, 0xC8, 0xCC);
         private const int MaxIconSize = 1024;
         private const int MaxResourceData = 8 * 1024 * 1024;
 
@@ -37,16 +44,74 @@ namespace BrovanGUI.Models
                 if (Icon == null)
                     return null;
 
-                if (Icon.Length > 8 && Icon[0] == 0x89 && Icon[1] == 'P' && Icon[2] == 'N' && Icon[3] == 'G')
-                    return FromPng(Icon);
+                bool Png = Icon.Length > 8 && Icon[0] == 0x89 && Icon[1] == 'P' && Icon[2] == 'N' && Icon[3] == 'G';
+                Bitmap? Picture = Png ? FromPng(Icon) : FromDib(Icon);
+                if (Picture == null || Picture.PixelSize.Width <= KeptSize)
+                    return Picture;
 
-                return FromDib(Icon);
+                using (Picture)
+                    return Picture.CreateScaledBitmap(new PixelSize(KeptSize, KeptSize), BitmapInterpolationMode.HighQuality);
             }
             catch (Exception)
             {
                 return null;
             }
         }
+
+        public static Color TintOf(Bitmap Icon)
+        {
+            try
+            {
+                using Bitmap Small = Icon.CreateScaledBitmap(new PixelSize(TintSamples, TintSamples), BitmapInterpolationMode.MediumQuality);
+                bool RedFirst = Small.Format == PixelFormat.Rgba8888;
+                if (!RedFirst && Small.Format != PixelFormat.Bgra8888)
+                    return default;
+
+                uint[] Pixels = new uint[TintSamples * TintSamples];
+                GCHandle Pinned = GCHandle.Alloc(Pixels, GCHandleType.Pinned);
+                try
+                {
+                    Small.CopyPixels(new PixelRect(0, 0, TintSamples, TintSamples), Pinned.AddrOfPinnedObject(), Pixels.Length * sizeof(uint), TintSamples * sizeof(uint));
+                }
+                finally
+                {
+                    Pinned.Free();
+                }
+
+                List<Color> Seen = new List<Color>();
+                foreach (uint Pixel in Pixels)
+                {
+                    byte First = (byte)Pixel, Green = (byte)(Pixel >> 8), Third = (byte)(Pixel >> 16);
+                    if (Pixel >> 24 > 127)
+                        Seen.Add(RedFirst ? Color.FromRgb(First, Green, Third) : Color.FromRgb(Third, Green, First));
+                }
+
+                if (Seen.Count == 0)
+                    return default;
+
+                if (Seen.Average(Dot => (Dot.R + Dot.G + Dot.B) / 3.0) < DarkIcon)
+                    return DarkIconTint;
+
+                // A white border or a black outline would grey out an average over all dots.
+                Seen.Sort((Left, Right) => Colourfulness(Right).CompareTo(Colourfulness(Left)));
+                int Used = Math.Max(1, Seen.Count / 3);
+                int Red = 0, Greens = 0, Blue = 0;
+                for (int i = 0; i < Used; i++)
+                {
+                    Red += Seen[i].R;
+                    Greens += Seen[i].G;
+                    Blue += Seen[i].B;
+                }
+
+                return Color.FromRgb((byte)(Red / Used), (byte)(Greens / Used), (byte)(Blue / Used));
+            }
+            catch (Exception)
+            {
+                return default;
+            }
+        }
+
+        private static int Colourfulness(Color Of) => Math.Max(Of.R, Math.Max(Of.G, Of.B)) - Math.Min(Of.R, Math.Min(Of.G, Of.B));
 
         // Windows 11 keeps the icons of its own programs in SystemResources\<file>.mun, a resource-only image.
         private static string SystemResourcesFor(string Program)
@@ -221,7 +286,6 @@ namespace BrovanGUI.Models
             return false;
         }
 
-        // True colour first, then the smallest size that is still sharp at 200% scale, then depth.
         private static (bool, bool, int, int) IconRank(int Size, int Bits)
         {
             bool Large = Size >= PreferredSize;
@@ -310,14 +374,15 @@ namespace BrovanGUI.Models
             if (!AnyVisible)
                 return null;
 
-            WriteableBitmap Bitmap = new WriteableBitmap(new PixelSize(Width, Height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Unpremul);
-            using (ILockedFramebuffer Buffer = Bitmap.Lock())
+            GCHandle Pinned = GCHandle.Alloc(Pixels, GCHandleType.Pinned);
+            try
             {
-                for (int y = 0; y < Height; y++)
-                    System.Runtime.InteropServices.Marshal.Copy(Pixels, y * Width * 4, Buffer.Address + y * Buffer.RowBytes, Width * 4);
+                return new Bitmap(PixelFormat.Bgra8888, AlphaFormat.Unpremul, Pinned.AddrOfPinnedObject(), new PixelSize(Width, Height), new Vector(96, 96), Width * 4);
             }
-
-            return Bitmap;
+            finally
+            {
+                Pinned.Free();
+            }
         }
 
         private static bool HasAlpha(ReadOnlySpan<byte> Pixels)

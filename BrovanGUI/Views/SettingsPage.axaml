@@ -5,98 +5,126 @@
              x:Class="BrovanGUI.Views.SettingsPage"
              x:DataType="vm:SettingsViewModel">
 
-    <Grid RowDefinitions="Auto,*">
-        <Border x:Name="HeaderBar" Classes="pinned" Padding="40,12,40,8">
-            <StackPanel Spacing="4" MaxWidth="1000">
-                <TextBlock Classes="h1 headtitle" Text="Settings" />
-                <TextBlock Classes="muted headdetail" FontSize="13" Text="Defaults for every program. A profile can override any of them." />
+    <Grid RowDefinitions="Auto,*" ColumnDefinitions="Auto,*">
+        <Border x:Name="Bar" Grid.ColumnSpan="2" Classes="topbar">
+            <StackPanel Orientation="Horizontal" Spacing="12">
+                <TextBlock Classes="pagetitle" Text="Settings" />
+                <TextBlock Classes="soft" Text="This window, and the defaults for your programs." VerticalAlignment="Center" />
             </StackPanel>
         </Border>
 
-    <ScrollViewer Grid.Row="1" x:Name="Scroller">
-            <ScrollViewer.OpacityMask>
-                <LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%">
-                    <GradientStop Color="Transparent" Offset="0" />
-                    <GradientStop Color="Black" Offset="0.025" />
-                    <GradientStop Color="Black" Offset="0.975" />
-                    <GradientStop Color="Transparent" Offset="1" />
-                </LinearGradientBrush>
-            </ScrollViewer.OpacityMask>
-        <StackPanel Margin="40,16,40,32" Spacing="28" MaxWidth="1000">
+        <ScrollViewer Grid.Row="1" Margin="28,14,0,14">
+            <views:SectionNav x:Name="Links" Width="150" Spacing="1" />
+        </ScrollViewer>
 
-            <ContentControl ContentTemplate="{StaticResource WarningBanner}" Content="{Binding SchemaStatus}"
-                            IsVisible="{Binding SchemaStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
-            <ContentControl ContentTemplate="{StaticResource WarningBanner}" Content="{Binding BackendWarning}"
-                            IsVisible="{Binding BackendWarning, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+        <ScrollViewer Grid.Row="1" Grid.Column="1" x:Name="Scroller">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" MaxWidth="980" />
+                </Grid.ColumnDefinitions>
+                <StackPanel x:Name="Body" Margin="26,14,28,40" Spacing="24">
 
-            <StackPanel>
-                <TextBlock Classes="group" Text="APPEARANCE" />
-                <Border Classes="groupcard">
-                    <StackPanel>
-                    <views:SettingCard Header="Theme" Description="How this window looks.">
-                        <ComboBox Classes="setting" ItemsSource="{Binding Themes}" SelectedItem="{Binding SelectedTheme}">
-                            <ComboBox.ItemTemplate>
-                                <DataTemplate DataType="vm:Choice">
-                                    <TextBlock Text="{Binding Label}" />
-                                </DataTemplate>
-                            </ComboBox.ItemTemplate>
-                        </ComboBox>
-                    </views:SettingCard>
-                    <views:SettingCard Header="Show the little robot" Description="He shows up in an empty library, during an installation, after a crash and now and then after a good game. Never while a program runs.">
-                        <ToggleSwitch IsChecked="{Binding Companion}" VerticalAlignment="Center" OnContent="" OffContent="" MinWidth="0" />
-                    </views:SettingCard>
-                    </StackPanel>
-                </Border>
-            </StackPanel>
+                    <ContentControl ContentTemplate="{StaticResource WarningBanner}" Content="{Binding SchemaStatus}"
+                                    IsVisible="{Binding SchemaStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                    <ContentControl ContentTemplate="{StaticResource WarningBanner}" Content="{Binding BackendWarning}"
+                                    IsVisible="{Binding BackendWarning, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
 
-            <ItemsControl ItemsSource="{Binding Categories}">
-                <ItemsControl.ItemsPanel>
-                    <ItemsPanelTemplate>
-                        <StackPanel Spacing="28" />
-                    </ItemsPanelTemplate>
-                </ItemsControl.ItemsPanel>
-            </ItemsControl>
+                    <views:Section Header="Appearance">
+                        <StackPanel>
+                            <views:SettingCard Header="Theme" Description="How this window looks.">
+                                <ComboBox Classes="setting" ItemsSource="{Binding Themes}" SelectedItem="{Binding SelectedTheme}">
+                                    <ComboBox.ItemTemplate>
+                                        <DataTemplate DataType="vm:Choice">
+                                            <TextBlock Text="{Binding Label}" />
+                                        </DataTemplate>
+                                    </ComboBox.ItemTemplate>
+                                </ComboBox>
+                            </views:SettingCard>
+                            <views:SettingCard Header="Show the little robot" Description="He shows up in an empty library, during an installation, after a crash and now and then after a good game. Never while a program runs.">
+                                <ToggleSwitch IsChecked="{Binding Companion}" VerticalAlignment="Center" OnContent="" OffContent="" MinWidth="0" />
+                            </views:SettingCard>
+                        </StackPanel>
+                    </views:Section>
 
-            <StackPanel>
-                <TextBlock Classes="group" Text="LIBRARY" />
-                <Border Classes="groupcard">
-                    <StackPanel>
-                        <views:SettingCard Header="Library file" Description="{Binding LibraryShortPath}" ToolTip.Tip="{Binding LibraryPath}">
-                            <Button Classes="secondary ghost" Command="{Binding OpenLibraryFolderCommand}">
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Path Classes="icon" Width="14" Height="14" Data="{StaticResource IconFolder}" />
-                                    <TextBlock Text="Open folder" VerticalAlignment="Center" />
-                                </StackPanel>
-                            </Button>
-                        </views:SettingCard>
-                    </StackPanel>
-                </Border>
-            </StackPanel>
+                    <ItemsControl ItemsSource="{Binding Categories}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Spacing="24" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                    </ItemsControl>
 
-            <StackPanel>
-                <TextBlock Classes="group" Text="RESET" />
-                <Border Classes="groupcard">
-                    <StackPanel>
-                        <views:SettingCard Header="Reset all settings to defaults" Description="Restores Brovan's defaults on this page. Profile overrides are kept.">
-                            <Button Classes="secondary" x:Name="ResetButton">
-                                <Button.Flyout>
-                                    <Flyout Placement="TopEdgeAlignedRight">
-                                        <StackPanel Spacing="12" Width="260">
-                                            <TextBlock Text="{Binding ResetPrompt}" TextWrapping="Wrap" />
-                                            <Button Classes="danger" Content="Reset" HorizontalAlignment="Right" Click="ResetClick" />
-                                        </StackPanel>
-                                    </Flyout>
-                                </Button.Flyout>
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Path Classes="icon" Width="14" Height="14" Data="{StaticResource IconReset}" />
-                                    <TextBlock Text="Reset" VerticalAlignment="Center" />
-                                </StackPanel>
-                            </Button>
-                        </views:SettingCard>
-                    </StackPanel>
-                </Border>
-            </StackPanel>
-        </StackPanel>
-    </ScrollViewer>
+                    <views:Section Header="Keyboard">
+                        <StackPanel>
+                            <Border Classes="shortcut">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Right" Classes="soft" Text="Ctrl+Enter or F5" />
+                                    <TextBlock Text="Launch the program" />
+                                </DockPanel>
+                            </Border>
+                            <Border Classes="shortcut">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Right" Classes="soft" Text="Shift+F5" />
+                                    <TextBlock Text="Stop it" />
+                                </DockPanel>
+                            </Border>
+                            <Border Classes="shortcut">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Right" Classes="soft" Text="Ctrl+N" />
+                                    <TextBlock Text="Add a program" />
+                                </DockPanel>
+                            </Border>
+                            <Border Classes="shortcut">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Right" Classes="soft" Text="Ctrl+F" />
+                                    <TextBlock Text="Search the library" />
+                                </DockPanel>
+                            </Border>
+                            <Border Classes="shortcut">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Right" Classes="soft" Text="Ctrl+`" />
+                                    <TextBlock Text="Show or hide the output" />
+                                </DockPanel>
+                            </Border>
+                            <Border Classes="shortcut">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Right" Classes="soft" Text="Alt+Left" />
+                                    <TextBlock Text="Back to the library" />
+                                </DockPanel>
+                            </Border>
+                        </StackPanel>
+                    </views:Section>
+
+                    <views:Section Header="Library">
+                        <StackPanel>
+                            <views:SettingCard Header="Library file" Description="{Binding LibraryShortPath}" ToolTip.Tip="{Binding LibraryPath}">
+                                <Button Classes="quiet" Command="{Binding OpenLibraryFolderCommand}" Content="Open folder" />
+                            </views:SettingCard>
+                        </StackPanel>
+                    </views:Section>
+
+                    <views:Section Header="Reset">
+                        <StackPanel>
+                            <views:SettingCard Header="Reset the program defaults" Description="Puts Brovan's own defaults back. What you changed for a single program stays.">
+                                <Button x:Name="ResetButton" Classes="quiet">
+                                    <Button.Flyout>
+                                        <Flyout Placement="TopEdgeAlignedRight">
+                                            <StackPanel Spacing="12" Width="260">
+                                                <TextBlock Text="{Binding ResetPrompt}" TextWrapping="Wrap" />
+                                                <Button Theme="{StaticResource KeyButton}" Classes="danger small" Content="Reset" HorizontalAlignment="Right" Click="ResetClick" />
+                                            </StackPanel>
+                                        </Flyout>
+                                    </Button.Flyout>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Path Classes="icon" Width="14" MaxHeight="14" Data="{StaticResource IconReset}" />
+                                        <TextBlock Text="Reset" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                            </views:SettingCard>
+                        </StackPanel>
+                    </views:Section>
+                </StackPanel>
+            </Grid>
+        </ScrollViewer>
     </Grid>
 </UserControl>

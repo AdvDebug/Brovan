@@ -8,25 +8,17 @@
     <UserControl.Styles>
         <Style Selector="Button">
             <Setter Property="FontWeight" Value="SemiBold" />
-            <Setter Property="Padding" Value="14,7" />
-            <Setter Property="CornerRadius" Value="6" />
+            <Setter Property="CornerRadius" Value="3" />
         </Style>
         <Style Selector="Button:disabled">
             <Setter Property="Opacity" Value="0.45" />
-        </Style>
-        <Style Selector="Button.accent:disabled /template/ ContentPresenter#PART_ContentPresenter">
-            <Setter Property="Background" Value="{DynamicResource Accent}" />
-        </Style>
-        <Style Selector="Button.copy">
-            <Setter Property="MinWidth" Value="120" />
-            <Setter Property="HorizontalContentAlignment" Value="Center" />
         </Style>
         <Style Selector="Path.spinner">
             <Setter Property="Width" Value="16" />
             <Setter Property="Height" Value="16" />
             <Setter Property="Stroke" Value="{DynamicResource Accent}" />
             <Setter Property="StrokeThickness" Value="2.5" />
-            <Setter Property="StrokeLineCap" Value="Round" />
+            <Setter Property="StrokeLineCap" Value="Flat" />
             <Setter Property="Data" Value="M8 1A7 7 0 1 1 1 8" />
             <Setter Property="RenderTransform" Value="rotate(0deg)" />
             <Style.Animations>
@@ -40,200 +32,169 @@
                 </Animation>
             </Style.Animations>
         </Style>
-        <Style Selector="views|StepCard Button">
-            <Setter Property="Padding" Value="12,6" />
-            <Setter Property="FontSize" Value="13" />
-        </Style>
-        <Style Selector="Button.primary">
-            <Setter Property="Padding" Value="18,9" />
-        </Style>
         <Style Selector="TextBlock.waiting">
-            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FontSize" Value="13" />
             <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
             <Setter Property="VerticalAlignment" Value="Center" />
-        </Style>
-        <Style Selector="TextBlock.section">
-            <Setter Property="FontSize" Value="11" />
-            <Setter Property="FontWeight" Value="SemiBold" />
-            <Setter Property="LetterSpacing" Value="0.6" />
-            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
-            <Setter Property="Margin" Value="2,10,0,0" />
         </Style>
     </UserControl.Styles>
 
     <Grid RowDefinitions="*,Auto">
         <ScrollViewer>
-            <ScrollViewer.OpacityMask>
-                <LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%">
-                    <GradientStop Color="Black" Offset="0" />
-                    <GradientStop Color="Black" Offset="0.95" />
-                    <GradientStop Color="Transparent" Offset="1" />
-                </LinearGradientBrush>
-            </ScrollViewer.OpacityMask>
-            <StackPanel Margin="32,32,32,8" Spacing="20" Width="640" HorizontalAlignment="Center" VerticalAlignment="Top">
+            <StackPanel Margin="32,64,32,8" Spacing="20" MaxWidth="640" VerticalAlignment="Top">
 
                 <Grid ColumnDefinitions="Auto,*">
                     <Panel Margin="0,0,22,0" VerticalAlignment="Center">
                         <Panel IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).Companion}">
                             <views:CompanionView Scene="Greeting" StepsDone="{Binding RequiredDone}" IsVisible="{Binding Setup.Work, Converter={x:Static ObjectConverters.IsNull}}" />
-                            <Image Source="/Assets/brovan.ico" Width="56" Height="56" RenderOptions.BitmapInterpolationMode="HighQuality"
+                            <views:HeadView Dot="2.4"
                                    IsVisible="{Binding Setup.Work, Converter={x:Static ObjectConverters.IsNotNull}}" />
                         </Panel>
-                        <Image Source="/Assets/brovan.ico" Width="56" Height="56" RenderOptions.BitmapInterpolationMode="HighQuality"
+                        <views:HeadView Dot="2.4"
                                IsVisible="{Binding !$parent[Window].((vm:MainViewModel)DataContext).Companion}" />
                     </Panel>
                     <StackPanel Grid.Column="1" Spacing="6" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding Title}" FontSize="32" FontWeight="SemiBold" LetterSpacing="-0.5" />
+                        <TextBlock Classes="title" Text="{Binding Title}" FontSize="28" />
                         <TextBlock Text="{Binding Lead}"
                                    FontSize="14" LineHeight="21" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
                     </StackPanel>
                 </Grid>
 
-                <StackPanel Spacing="8">
-                    <Grid ColumnDefinitions="Auto,Auto,*">
-                        <Panel Width="18" Height="18" Margin="0,0,8,0" IsVisible="{Binding Setup.IsInitialized}">
-                            <Ellipse Fill="{DynamicResource Good}" />
-                            <Path Classes="icon onaccent" Width="9" Height="6.2" StrokeThickness="2.5" Data="{StaticResource IconCheck}" HorizontalAlignment="Center" />
-                        </Panel>
-                        <TextBlock Grid.Column="1" Text="{Binding ReadySummary}" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
-                        <TextBlock Grid.Column="2" Text="{Binding ReadyHint}" FontSize="13" Foreground="{DynamicResource TextSecondary}"
-                                   Margin="10,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                    </Grid>
-                    <ProgressBar Value="{Binding RequiredDone}" Maximum="{Binding RequiredCount}"
-                                 Height="6" MinHeight="6" CornerRadius="3" Background="{DynamicResource BgTile}">
-                        <ProgressBar.Transitions>
-                            <Transitions>
-                                <DoubleTransition Property="Value" Duration="0:0:0.4" Easing="CubicEaseOut" />
-                            </Transitions>
-                        </ProgressBar.Transitions>
-                        <ProgressBar.Foreground>
-                            <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,0%">
-                                <GradientStop Color="#3DD5DE" Offset="0" />
-                                <GradientStop Color="#6D4AF0" Offset="1" />
-                            </LinearGradientBrush>
-                        </ProgressBar.Foreground>
-                    </ProgressBar>
-                </StackPanel>
+                <Grid ColumnDefinitions="Auto,Auto,*">
+                    <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,0,11,0" VerticalAlignment="Center">
+                        <Rectangle Classes="cell" Classes.current="{Binding EmulatorCurrent}" Classes.done="{Binding Setup.BrovanFound}" />
+                        <Rectangle Classes="cell" Classes.current="{Binding FilesCurrent}" Classes.done="{Binding FilesReady}" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="1" Text="{Binding ReadySummary}" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="2" Text="{Binding ReadyHint}" Foreground="{DynamicResource TextSecondary}"
+                               Margin="10,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                </Grid>
 
                 <Panel IsVisible="{Binding Setup.Work, Converter={x:Static ObjectConverters.IsNotNull}}">
                     <ContentControl Content="{Binding Setup.Work}" ContentTemplate="{StaticResource WorkCard}" IsVisible="{Binding Setup.HostIsLinux}" />
                 </Panel>
 
-                <StackPanel Spacing="10">
-                    <views:StepCard Number="1" Header="Brovan emulator" Description="{Binding EmulatorText}"
-                                    IsDone="{Binding Setup.BrovanFound}" IsCurrent="{Binding EmulatorCurrent}"
-                                    ToolTip.Tip="{Binding Setup.BrovanPath}">
-                        <Button Classes="accent" Command="{Binding Setup.BrowseBrovanCommand}" IsVisible="{Binding !Setup.BrovanFound}">
-                            <TextBlock Text="Find Brovan.exe" Foreground="White" />
-                        </Button>
-                    </views:StepCard>
-
-                    <views:StepCard Number="2" Header="Windows registry" Description="{Binding RegistryText}"
-                                    IsDone="{Binding Setup.RegistryReady}" IsCurrent="{Binding FilesCurrent}" IsProblem="{Binding RegistryFailed}"
-                                    IsVisible="{Binding Setup.HostIsWindows}">
-                        <Panel>
-                            <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding Setup.CopyingRegistry}">
-                                <Path Classes="spinner" VerticalAlignment="Center" />
-                                <TextBlock Classes="waiting" Text="Working&#8230;" />
-                            </StackPanel>
-                            <Button Classes="accent copy" Command="{Binding Setup.CopyRegistryCommand}" IsVisible="{Binding CopyActionable}">
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Path Classes="icon onaccent" Width="13" Height="13" Data="{StaticResource IconShield}" />
-                                    <TextBlock Text="Copy now" Foreground="White" VerticalAlignment="Center" IsVisible="{Binding !RegistryFailed}" />
-                                    <TextBlock Text="Try again" Foreground="White" VerticalAlignment="Center" IsVisible="{Binding RegistryFailed}" />
-                                </StackPanel>
+                <views:Section Header="Required">
+                    <StackPanel>
+                        <views:StepCard Number="1" Header="Brovan emulator" Description="{Binding EmulatorText}"
+                                        IsDone="{Binding Setup.BrovanFound}" IsCurrent="{Binding EmulatorCurrent}"
+                                        ToolTip.Tip="{Binding Setup.BrovanPath}">
+                            <Button Theme="{StaticResource KeyButton}" Classes="small" Command="{Binding Setup.BrowseBrovanCommand}" IsVisible="{Binding !Setup.BrovanFound}">
+                                <TextBlock Text="Find Brovan.exe" Foreground="{DynamicResource OnAccent}" />
                             </Button>
-                            <TextBlock Classes="waiting" Text="After step 1" IsVisible="{Binding EmulatorCurrent}" />
-                        </Panel>
-                    </views:StepCard>
+                        </views:StepCard>
 
-                    <views:StepCard Number="2" Header="Windows system files" Description="{Binding SystemFilesText}"
-                                    IsDone="{Binding Setup.SystemFilesReady}" IsCurrent="{Binding FilesCurrent}" IsProblem="{Binding SystemFilesFailed}"
-                                    IsVisible="{Binding Setup.HostIsLinux}">
-                        <views:StepCard.Detail>
-                            <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding FilesCurrent}">
-                                <CheckBox IsChecked="{Binding Setup.LicenseAccepted}" FontSize="13" VerticalAlignment="Center"
-                                          Content="I have a valid license for this copy of Windows" />
-                                <Button Grid.Column="1" Classes="accent" Command="{Binding Setup.InstallFromIsoCommand}" VerticalAlignment="Center"
-                                        ToolTip.Tip="Confirm the license first." ToolTip.ShowOnDisabled="True">
-                                    <TextBlock Text="Choose an ISO" Foreground="White" />
+                        <views:StepCard Number="2" Header="Windows registry" Description="{Binding RegistryText}"
+                                        IsDone="{Binding Setup.RegistryReady}" IsCurrent="{Binding FilesCurrent}" IsProblem="{Binding RegistryFailed}"
+                                        IsVisible="{Binding Setup.HostIsWindows}">
+                            <Panel>
+                                <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding Setup.CopyingRegistry}">
+                                    <Path Classes="spinner" VerticalAlignment="Center" />
+                                    <TextBlock Classes="waiting" Text="Working&#8230;" />
+                                </StackPanel>
+                                <Button Theme="{StaticResource KeyButton}" Classes="small" Command="{Binding Setup.CopyRegistryCommand}" IsVisible="{Binding CopyActionable}">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Path Classes="icon onaccent" Width="13" MaxHeight="13" Data="{StaticResource IconShield}" />
+                                        <TextBlock Text="Copy now" Foreground="{DynamicResource OnAccent}" VerticalAlignment="Center" IsVisible="{Binding !RegistryFailed}" />
+                                        <TextBlock Text="Try again" Foreground="{DynamicResource OnAccent}" VerticalAlignment="Center" IsVisible="{Binding RegistryFailed}" />
+                                    </StackPanel>
                                 </Button>
-                            </Grid>
-                        </views:StepCard.Detail>
-                        <TextBlock Classes="waiting" Text="After step 1" IsVisible="{Binding EmulatorCurrent}" />
-                    </views:StepCard>
+                                <TextBlock Classes="waiting" Text="After step 1" IsVisible="{Binding EmulatorCurrent}" />
+                            </Panel>
+                        </views:StepCard>
 
-                    <TextBlock Classes="section" Text="RECOMMENDED" />
-
-                    <views:StepCard Icon="{StaticResource IconBolt}" Header="Hardware acceleration" Description="{Binding SpeedText}"
-                                    IsDone="{Binding Setup.HypervisorAvailable}" IsProblem="{Binding !Setup.HypervisorAvailable}">
-                        <Button Classes="secondary" Command="{Binding Setup.RefreshCommand}" IsVisible="{Binding !Setup.HypervisorAvailable}">
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Path Classes="icon" Width="13" Height="13" Data="{StaticResource IconRefresh}" />
-                                <TextBlock Text="Check again" VerticalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-                    </views:StepCard>
-
-                    <views:StepCard Icon="{StaticResource IconPackage}" Header="Visual C++ runtimes" Description="{Binding RuntimesText}"
-                                    IsDone="{Binding Setup.RuntimesReady}" IsVisible="{Binding Setup.HostIsLinux}">
-                        <Panel>
-                            <TextBlock Classes="waiting" Text="{Binding RuntimesWaitText}" IsVisible="{Binding RuntimesWaiting}" />
-                            <Button Classes="secondary" Command="{Binding Setup.InstallRuntimesCommand}" IsVisible="{Binding RuntimesActionable}" Content="Install" />
-                        </Panel>
-                    </views:StepCard>
-
-                    <views:StepCard Icon="{StaticResource IconGamepad}" Header="Direct3D games" Description="{Binding DxvkText}"
-                                    IsDone="{Binding Setup.DxvkVersion, Converter={x:Static ObjectConverters.IsNotNull}}">
-                        <Panel>
+                        <views:StepCard Number="2" Header="Windows system files" Description="{Binding SystemFilesText}"
+                                        IsDone="{Binding Setup.SystemFilesReady}" IsCurrent="{Binding FilesCurrent}" IsProblem="{Binding SystemFilesFailed}"
+                                        IsVisible="{Binding Setup.HostIsLinux}">
+                            <views:StepCard.Detail>
+                                <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding FilesCurrent}">
+                                    <CheckBox IsChecked="{Binding Setup.LicenseAccepted}" VerticalAlignment="Center"
+                                              Content="I have a valid license for this copy of Windows" />
+                                    <Button Grid.Column="1" Theme="{StaticResource KeyButton}" Classes="small" Command="{Binding Setup.InstallFromIsoCommand}" VerticalAlignment="Center"
+                                            ToolTip.Tip="Confirm the license first." ToolTip.ShowOnDisabled="True">
+                                        <TextBlock Text="Choose an ISO" Foreground="{DynamicResource OnAccent}" />
+                                    </Button>
+                                </Grid>
+                            </views:StepCard.Detail>
                             <TextBlock Classes="waiting" Text="After step 1" IsVisible="{Binding EmulatorCurrent}" />
-                            <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding Setup.InstallingDxvk}">
-                                <Path Classes="spinner" VerticalAlignment="Center" />
-                                <TextBlock Classes="waiting" Text="Installing&#8230;" />
-                            </StackPanel>
-                            <Button Classes="secondary" Command="{Binding Setup.InstallDxvkCommand}" IsVisible="{Binding DxvkActionable}"
-                                    ToolTip.Tip="{Binding BusyTip}" ToolTip.ShowOnDisabled="True">
+                        </views:StepCard>
+
+                    </StackPanel>
+                </views:Section>
+
+                <views:Section Header="For games">
+                    <StackPanel>
+                        <views:StepCard Icon="{StaticResource IconBolt}" Header="Hardware acceleration" Description="{Binding SpeedText}"
+                                        IsDone="{Binding Setup.HypervisorAvailable}" IsProblem="{Binding !Setup.HypervisorAvailable}">
+                            <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding Setup.RefreshCommand}" IsVisible="{Binding !Setup.HypervisorAvailable}">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Path Classes="icon" Width="13" Height="13" Data="{StaticResource IconDownload}" />
-                                    <TextBlock Text="Install DXVK" VerticalAlignment="Center" />
+                                    <Path Classes="icon" Width="13" MaxHeight="13" Data="{StaticResource IconRefresh}" />
+                                    <TextBlock Text="Check again" VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
-                        </Panel>
-                    </views:StepCard>
-                </StackPanel>
+                        </views:StepCard>
 
-                <views:DropZone Classes="dropzone" Height="112" Margin="0,4,0,0" Command="{Binding AddProgramCommand}" IsVisible="{Binding Setup.IsInitialized}">
+                        <views:StepCard Icon="{StaticResource IconPackage}" Header="Visual C++ runtimes" Description="{Binding RuntimesText}"
+                                        IsDone="{Binding Setup.RuntimesReady}" IsVisible="{Binding Setup.HostIsLinux}">
+                            <Panel>
+                                <TextBlock Classes="waiting" Text="{Binding RuntimesWaitText}" IsVisible="{Binding RuntimesWaiting}" />
+                                <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding Setup.InstallRuntimesCommand}" IsVisible="{Binding RuntimesActionable}" Content="Install" />
+                            </Panel>
+                        </views:StepCard>
+
+                        <views:StepCard Icon="{StaticResource IconGamepad}" Header="Direct3D games" Description="{Binding DxvkText}"
+                                        IsDone="{Binding Setup.DxvkVersion, Converter={x:Static ObjectConverters.IsNotNull}}">
+                            <Panel>
+                                <TextBlock Classes="waiting" Text="After step 1" IsVisible="{Binding EmulatorCurrent}" />
+                                <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding Setup.InstallingDxvk}">
+                                    <Path Classes="spinner" VerticalAlignment="Center" />
+                                    <TextBlock Classes="waiting" Text="Installing&#8230;" />
+                                </StackPanel>
+                                <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding Setup.InstallDxvkCommand}" IsVisible="{Binding DxvkActionable}"
+                                        ToolTip.Tip="{Binding BusyTip}" ToolTip.ShowOnDisabled="True">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Path Classes="icon" Width="13" MaxHeight="13" Data="{StaticResource IconDownload}" />
+                                        <TextBlock Text="Install DXVK" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                            </Panel>
+                        </views:StepCard>
+                    </StackPanel>
+                </views:Section>
+
+                <Button Classes="dropzone" Classes.over="{Binding $parent[Window].((vm:MainViewModel)DataContext).FileOffered}" Height="112" Margin="0,4,0,0" Command="{Binding AddProgramCommand}" IsVisible="{Binding Setup.IsInitialized}">
                     <Panel>
-                        <Rectangle Classes="dash" StrokeThickness="1.5" StrokeDashArray="4,3" RadiusX="10" RadiusY="10" />
+                        <views:DotFrame />
                         <StackPanel Spacing="6" HorizontalAlignment="Center" VerticalAlignment="Center">
-                            <Path Classes="icon muted" Width="24" Height="24" Data="{StaticResource IconDownload}" HorizontalAlignment="Center" />
-                            <TextBlock Text="Drop a program here" FontSize="14" HorizontalAlignment="Center" />
-                            <TextBlock Text="A Windows .exe or a Linux program" FontSize="12" Foreground="{DynamicResource TextTertiary}" HorizontalAlignment="Center" />
+                            <Path Classes="icon muted" Width="24" MaxHeight="24" Data="{StaticResource IconDownload}" HorizontalAlignment="Center" />
+                            <TextBlock Text="Drop a Windows .exe or a Linux program here" FontSize="14" HorizontalAlignment="Center" />
                         </StackPanel>
                     </Panel>
-                </views:DropZone>
+                </Button>
             </StackPanel>
         </ScrollViewer>
 
-        <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto" Margin="32,12,32,28" Width="640" Height="40" HorizontalAlignment="Center"
+        <Border Height="52" VerticalAlignment="Top" Background="Transparent" WindowDecorationProperties.ElementRole="TitleBar" />
+
+        <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto" Margin="32,12,32,28" MaxWidth="640" MinHeight="44"
               IsEnabled="{Binding !Setup.IsBusy}">
-            <Button Grid.Column="1" Classes="link" Command="{Binding FinishCommand}" VerticalAlignment="Center"
+            <Button Grid.Column="1" Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding FinishCommand}" VerticalAlignment="Center"
                     ToolTip.Tip="You can finish these steps later under Setup.">
                 <Panel>
-                    <TextBlock Text="Skip for now" Foreground="{DynamicResource TextSecondary}" IsVisible="{Binding !Setup.IsInitialized}" />
-                    <TextBlock Text="Open the library" Foreground="{DynamicResource TextSecondary}" IsVisible="{Binding Setup.IsInitialized}" />
+                    <TextBlock Text="Skip for now" IsVisible="{Binding !Setup.IsInitialized}" />
+                    <TextBlock Text="Open the library" IsVisible="{Binding Setup.IsInitialized}" />
                 </Panel>
             </Button>
-            <Panel Grid.Column="2" Margin="20,0,0,0" IsVisible="{Binding Setup.BrovanFound}">
-                <Button Classes="accent primary" Command="{Binding AddProgramCommand}" IsVisible="{Binding Setup.IsInitialized}" IsDefault="{Binding Setup.IsInitialized}">
+            <Panel Grid.Column="2" Margin="10,0,0,0" IsVisible="{Binding Setup.BrovanFound}">
+                <Button Theme="{StaticResource KeyButton}" Command="{Binding AddProgramCommand}" IsVisible="{Binding Setup.IsInitialized}" IsDefault="{Binding Setup.IsInitialized}">
                     <StackPanel Orientation="Horizontal" Spacing="8">
-                        <Path Classes="icon onaccent" Width="13" Height="13" Data="{StaticResource IconPlus}" />
-                        <TextBlock Text="Add your first program" Foreground="White" VerticalAlignment="Center" />
+                        <Path Classes="icon onaccent" Width="13" MaxHeight="13" Data="{StaticResource IconPlus}" />
+                        <TextBlock Text="Add your first program" Foreground="{DynamicResource OnAccent}" VerticalAlignment="Center" />
                     </StackPanel>
                 </Button>
-                <Button Classes="secondary primary" Command="{Binding AddProgramCommand}" IsVisible="{Binding FilesCurrent}">
+                <Button Theme="{StaticResource KeyButton}" Classes="grey small" Command="{Binding AddProgramCommand}" IsVisible="{Binding FilesCurrent}">
                     <StackPanel Orientation="Horizontal" Spacing="8">
-                        <Path Classes="icon" Width="13" Height="13" Data="{StaticResource IconPlus}" />
+                        <Path Classes="icon" Width="13" MaxHeight="13" Data="{StaticResource IconPlus}" />
                         <TextBlock Text="Add a program anyway" VerticalAlignment="Center" />
                     </StackPanel>
                 </Button>

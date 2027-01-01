@@ -2,6 +2,11 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:views="using:BrovanGUI.Views">
 
+    <!-- A menu is a window of its own, so the font has to reach every top level. -->
+    <Style Selector=":is(TopLevel)">
+        <Setter Property="FontFamily" Value="{DynamicResource TextFont}" />
+    </Style>
+
     <Style Selector="TextBlock">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
     </Style>
@@ -13,42 +18,16 @@
     </Style>
 
     <Style Selector="TextBlock.muted">
-        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontSize" Value="13" />
         <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
         <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
 
-    <Style Selector="TextBlock.section">
-        <Setter Property="FontSize" Value="12" />
-        <Setter Property="FontWeight" Value="SemiBold" />
-        <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+    <Style Selector="Separator">
+        <Setter Property="Background" Value="{DynamicResource BorderStrong}" />
     </Style>
 
-    <Style Selector="TextBlock.group">
-        <Setter Property="FontSize" Value="11" />
-        <Setter Property="FontWeight" Value="SemiBold" />
-        <Setter Property="LetterSpacing" Value="0.8" />
-        <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
-        <Setter Property="Margin" Value="2,0,0,10" />
-    </Style>
-
-    <Style Selector="Border.banner">
-        <Setter Property="Background" Value="{DynamicResource WarnBanner}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource WarnBorder}" />
-        <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="CornerRadius" Value="10" />
-        <Setter Property="Padding" Value="14,11" />
-    </Style>
-
-    <Style Selector="Border.groupcard">
-        <Setter Property="Background" Value="{DynamicResource BgCard}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}" />
-        <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="CornerRadius" Value="10" />
-        <Setter Property="ClipToBounds" Value="True" />
-    </Style>
-
-    <Style Selector="Border.groupcard views|SettingCard">
+    <Style Selector="views|Section views|SettingCard">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtle}" />
         <Setter Property="BorderThickness" Value="0,1,0,0" />
@@ -56,7 +35,7 @@
         <Setter Property="MinHeight" Value="64" />
     </Style>
 
-    <Style Selector="Border.groupcard ContentPresenter:nth-child(1) > views|SettingCard, Border.groupcard StackPanel > views|SettingCard:nth-child(1)">
+    <Style Selector="views|Section ContentPresenter:nth-child(1) > views|SettingCard, views|Section StackPanel > views|SettingCard:nth-child(1), views|Section StackPanel > views|StepCard:nth-child(1)">
         <Setter Property="BorderThickness" Value="0" />
     </Style>
 
@@ -68,21 +47,13 @@
         <Setter Property="BorderBrush" Value="{DynamicResource Warn}" />
     </Style>
 
-    <Style Selector="Button.secondary:disabled /template/ ContentPresenter#PART_ContentPresenter">
-        <Setter Property="Background" Value="Transparent" />
-    </Style>
-
-    <Style Selector="Button.secondary:disabled">
-        <Setter Property="Opacity" Value="0.45" />
-    </Style>
-
     <Style Selector="Button.menuitem">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="HorizontalAlignment" Value="Stretch" />
         <Setter Property="HorizontalContentAlignment" Value="Left" />
         <Setter Property="Padding" Value="10,8" />
-        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="CornerRadius" Value="3" />
     </Style>
 
     <Style Selector="Button.menuitem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
@@ -93,29 +64,12 @@
         <Setter Property="Background" Value="Transparent" />
     </Style>
 
-    <Style Selector="Border.navbar">
-        <Setter Property="Width" Value="3" />
-        <Setter Property="Height" Value="18" />
-        <Setter Property="CornerRadius" Value="2" />
-        <Setter Property="VerticalAlignment" Value="Center" />
-        <Setter Property="Background">
-            <LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%">
-                <GradientStop Color="#3DD5DE" Offset="0" />
-                <GradientStop Color="#6D4AF0" Offset="1" />
-            </LinearGradientBrush>
-        </Setter>
-    </Style>
-
     <Style Selector="TextBlock.warntext">
         <Setter Property="Foreground" Value="{DynamicResource WarnText}" />
     </Style>
 
     <Style Selector="TextBlock.failtext">
-        <Setter Property="Foreground" Value="{DynamicResource FailText}" />
-    </Style>
-
-    <Style Selector="TextBlock.brandtext">
-        <Setter Property="Foreground" Value="{DynamicResource BrandText}" />
+        <Setter Property="Foreground" Value="{DynamicResource Bad}" />
     </Style>
 
     <Style Selector="TextBox.pathfield">
@@ -134,8 +88,8 @@
         <Setter Property="IsHitTestVisible" Value="False" />
     </Style>
 
-    <Style Selector="views|SettingCard.inactive ToggleSwitch:checked /template/ Border#SwitchKnobBounds">
-        <Setter Property="Background" Value="{DynamicResource BorderStrong}" />
+    <Style Selector="views|SettingCard.inactive ToggleSwitch:checked /template/ views|StepBorder#Track">
+        <Setter Property="Fill" Value="{DynamicResource TextTertiary}" />
     </Style>
 
     <Style Selector="Button.expander">
@@ -158,166 +112,31 @@
         <Setter Property="Background" Value="{DynamicResource BgHover}" />
     </Style>
 
-    <Style Selector="Border.pinned">
-        <Setter Property="BorderBrush" Value="Transparent" />
-        <Setter Property="BorderThickness" Value="0,0,0,1" />
-    </Style>
-
-    <Style Selector="Border.pinned.scrolled">
-        <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtle}" />
-        <Setter Property="Padding" Value="40,10,40,10" />
-    </Style>
-
-    <Style Selector="Border.headtile">
-        <Setter Property="Background" Value="{DynamicResource BgTile}" />
-        <Setter Property="Width" Value="56" />
-        <Setter Property="Height" Value="56" />
-        <Setter Property="CornerRadius" Value="14" />
-        <Setter Property="Transitions">
-            <Transitions>
-                <DoubleTransition Property="Width" Duration="0:0:0.16" Easing="CubicEaseOut" />
-                <DoubleTransition Property="Height" Duration="0:0:0.16" Easing="CubicEaseOut" />
-            </Transitions>
-        </Setter>
-    </Style>
-
-    <Style Selector="TextBlock.headtitle">
-        <Setter Property="Transitions">
-            <Transitions>
-                <DoubleTransition Property="FontSize" Duration="0:0:0.16" Easing="CubicEaseOut" />
-            </Transitions>
-        </Setter>
-    </Style>
-
-    <Style Selector="Border.headtile.letter">
-        <Setter Property="Background" Value="{DynamicResource TileLetter}" />
-    </Style>
-
-    <Style Selector="Border.runrow">
-        <Setter Property="Padding" Value="18,0" />
-        <Setter Property="Height" Value="44" />
-        <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtle}" />
-        <Setter Property="BorderThickness" Value="0,1,0,0" />
-    </Style>
-
-    <Style Selector="ContentPresenter:nth-child(1) > Border.runrow">
-        <Setter Property="BorderThickness" Value="0" />
-    </Style>
-
-    <Style Selector="ItemsControl.rows">
-        <Setter Property="Opacity" Value="0" />
-        <Setter Property="Transitions">
-            <Transitions>
-                <DoubleTransition Property="Opacity" Duration="0:0:0.15" />
-            </Transitions>
-        </Setter>
-    </Style>
-
-    <Style Selector="ItemsControl.rows.open">
-        <Setter Property="Opacity" Value="1" />
-    </Style>
-
     <Style Selector="Button, ToggleSwitch, ComboBox, ListBoxItem">
         <Setter Property="FocusAdorner" Value="{x:Null}" />
     </Style>
 
     <Style Selector="Button:focus-visible /template/ ContentPresenter#PART_ContentPresenter, ListBoxItem:focus-visible /template/ ContentPresenter#PART_ContentPresenter">
-        <Setter Property="BoxShadow" Value="inset 0 0 0 2 #BFDBFE" />
+        <Setter Property="BoxShadow" Value="{DynamicResource FocusRing}" />
     </Style>
 
-    <Style Selector="ComboBox:focus-visible /template/ Border#Background, ToggleSwitch:focus-visible /template/ Border#OuterBorder">
-        <Setter Property="BoxShadow" Value="inset 0 0 0 2 #BFDBFE" />
-    </Style>
-
-    <Style Selector="Button.headbutton">
-        <Setter Property="MinHeight" Value="40" />
-    </Style>
-
-    <Style Selector="Button.headmore">
-        <Setter Property="Width" Value="40" />
-        <Setter Property="Height" Value="40" />
-    </Style>
-
-    <Style Selector="Border.pinned.scrolled Button.headbutton">
-        <Setter Property="MinHeight" Value="34" />
-        <Setter Property="Padding" Value="16,5" />
-    </Style>
-
-    <Style Selector="Border.pinned.scrolled Button.headmore">
-        <Setter Property="Width" Value="34" />
-        <Setter Property="Height" Value="34" />
-    </Style>
-
-    <Style Selector="Path.chevron">
-        <Setter Property="RenderTransform" Value="rotate(0deg)" />
-        <Setter Property="Transitions">
-            <Transitions>
-                <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.18" Easing="CubicEaseOut" />
-            </Transitions>
-        </Setter>
-    </Style>
-
-    <Style Selector="Button.expander.open Path.chevron">
-        <Setter Property="RenderTransform" Value="rotate(180deg)" />
-    </Style>
-
-    <Style Selector="TextBox.filter">
-        <Setter Property="MinHeight" Value="32" />
-        <Setter Property="FontSize" Value="13" />
-        <Setter Property="VerticalContentAlignment" Value="Center" />
-    </Style>
-
-    <Style Selector="Image.headicon">
-        <Setter Property="Width" Value="40" />
-        <Setter Property="Height" Value="40" />
-    </Style>
-
-    <Style Selector="Border.pinned.scrolled Border.headtile">
-        <Setter Property="Width" Value="36" />
-        <Setter Property="Height" Value="36" />
-        <Setter Property="CornerRadius" Value="9" />
-    </Style>
-
-    <Style Selector="Border.pinned.scrolled Image.headicon">
-        <Setter Property="Width" Value="26" />
-        <Setter Property="Height" Value="26" />
-    </Style>
-
-    <Style Selector="Border.pinned.scrolled TextBlock.headtitle">
-        <Setter Property="FontSize" Value="20" />
-    </Style>
-
-    <Style Selector="Border.pinned.scrolled :is(Control).headdetail">
-        <Setter Property="IsVisible" Value="False" />
-    </Style>
-
-    <Style Selector="Button.square">
-        <Setter Property="Height" Value="36" />
-        <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Style Selector="ComboBox:focus-visible /template/ Border#Background">
+        <Setter Property="BoxShadow" Value="{DynamicResource FocusRing}" />
     </Style>
 
     <Style Selector="Path.icon">
         <Setter Property="Stroke" Value="{DynamicResource TextPrimary}" />
         <Setter Property="StrokeThickness" Value="1.75" />
-        <Setter Property="StrokeLineCap" Value="Round" />
-        <Setter Property="StrokeJoin" Value="Round" />
+        <Setter Property="StrokeLineCap" Value="Flat" />
+        <Setter Property="StrokeJoin" Value="Miter" />
         <Setter Property="Stretch" Value="Uniform" />
         <Setter Property="Width" Value="16" />
-        <Setter Property="Height" Value="16" />
+        <Setter Property="MaxHeight" Value="16" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
 
-    <Style Selector="Path.icon.fill">
-        <Setter Property="Fill" Value="{DynamicResource TextPrimary}" />
-        <Setter Property="StrokeThickness" Value="0" />
-    </Style>
-
     <Style Selector="Path.icon.onaccent">
-        <Setter Property="Stroke" Value="White" />
-    </Style>
-
-    <Style Selector="Path.icon.fill.onaccent">
-        <Setter Property="Fill" Value="White" />
+        <Setter Property="Stroke" Value="{DynamicResource OnAccent}" />
     </Style>
 
     <Style Selector="Path.icon.muted">
@@ -328,14 +147,40 @@
         <Setter Property="Stroke" Value="{DynamicResource Warn}" />
     </Style>
 
+    <Style Selector="Path.icon.bad">
+        <Setter Property="Stroke" Value="{DynamicResource Bad}" />
+    </Style>
+
     <Style Selector="Button:disabled Path.icon">
         <Setter Property="Opacity" Value="0.4" />
     </Style>
 
-    <Style Selector="Ellipse.dot">
+    <Style Selector="Rectangle.dot">
         <Setter Property="Width" Value="8" />
         <Setter Property="Height" Value="8" />
         <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <Style Selector="Button.nav TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+    </Style>
+
+    <Style Selector="Button.nav > StackPanel">
+        <Setter Property="Orientation" Value="Horizontal" />
+        <Setter Property="Spacing" Value="10" />
+    </Style>
+
+    <Style Selector="Button.nav > StackPanel > Path.icon">
+        <Setter Property="Margin" Value="6,0" />
+        <Setter Property="Stroke" Value="{DynamicResource TextSecondary}" />
+    </Style>
+
+    <Style Selector="Button.nav.active TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+    </Style>
+
+    <Style Selector="Button.nav.active > StackPanel > Path.icon">
+        <Setter Property="Stroke" Value="{DynamicResource Accent}" />
     </Style>
 
     <Style Selector="Button.nav">
@@ -343,8 +188,8 @@
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="HorizontalAlignment" Value="Stretch" />
         <Setter Property="HorizontalContentAlignment" Value="Left" />
-        <Setter Property="Padding" Value="12,9" />
-        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="Padding" Value="7,9" />
+        <Setter Property="CornerRadius" Value="3" />
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
     </Style>
 
@@ -363,13 +208,18 @@
         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
     </Style>
 
+    <!-- Everything behind a question is disabled, and the theme would put a grey box behind each of these. -->
+    <Style Selector="Button.nav:not(.active):disabled /template/ ContentPresenter#PART_ContentPresenter, Button.tab:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.back:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.sectionlink:not(.active):disabled /template/ ContentPresenter#PART_ContentPresenter, Button.tile:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.expander:disabled /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="Transparent" />
+    </Style>
+
     <Style Selector="Button.iconbtn">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="Padding" Value="7" />
         <Setter Property="MinWidth" Value="0" />
         <Setter Property="MinHeight" Value="0" />
-        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="CornerRadius" Value="3" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
 
@@ -389,38 +239,6 @@
 
     <Style Selector="Button.iconbtn:pressed /template/ ContentPresenter#PART_ContentPresenter">
         <Setter Property="Background" Value="{DynamicResource BgSelected}" />
-    </Style>
-
-    <Style Selector="Button.launch">
-        <Setter Property="Padding" Value="18,8" />
-        <Setter Property="MinWidth" Value="120" />
-        <Setter Property="FontWeight" Value="SemiBold" />
-        <Setter Property="CornerRadius" Value="6" />
-        <Setter Property="HorizontalContentAlignment" Value="Center" />
-    </Style>
-
-    <Style Selector="Button.danger">
-        <Setter Property="Background" Value="#C42B1C" />
-        <Setter Property="Foreground" Value="White" />
-        <Setter Property="BorderThickness" Value="0" />
-    </Style>
-
-    <Style Selector="Button.danger:pointerover /template/ ContentPresenter#PART_ContentPresenter">
-        <Setter Property="Background" Value="#D13438" />
-        <Setter Property="Foreground" Value="White" />
-    </Style>
-
-    <Style Selector="Button.danger:pressed /template/ ContentPresenter#PART_ContentPresenter">
-        <Setter Property="Background" Value="#A4262C" />
-        <Setter Property="Foreground" Value="White" />
-    </Style>
-
-    <Style Selector="Button.secondary">
-        <Setter Property="Padding" Value="14,7" />
-        <Setter Property="CornerRadius" Value="6" />
-        <Setter Property="Background" Value="{DynamicResource BgButton}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}" />
-        <Setter Property="BorderThickness" Value="1" />
     </Style>
 
     <Style Selector="Button.link">
@@ -449,32 +267,20 @@
         <Setter Property="VerticalContentAlignment" Value="Stretch" />
     </Style>
 
-    <Style Selector="Button.dropzone:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.dropzone.over /template/ ContentPresenter#PART_ContentPresenter">
+    <Style Selector="Button.dropzone:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="Transparent" />
+    </Style>
+
+    <Style Selector="Button.dropzone:pointerover views|DotFrame, Button.dropzone.over views|DotFrame">
         <Setter Property="Background" Value="{DynamicResource AccentSoft}" />
     </Style>
 
-    <Style Selector="Button.dropzone Rectangle.dash">
-        <Setter Property="Stroke" Value="{DynamicResource TextTertiary}" />
-        <Setter Property="Opacity" Value="0.5" />
+    <Style Selector="views|DotFrame">
+        <Setter Property="Fill" Value="{DynamicResource SwitchOff}" />
     </Style>
 
-    <Style Selector="Button.dropzone.over Rectangle.dash">
-        <Setter Property="Stroke" Value="{DynamicResource Accent}" />
-        <Setter Property="Opacity" Value="1" />
-    </Style>
-
-    <Style Selector="Border.chip">
-        <Setter Property="CornerRadius" Value="10" />
-        <Setter Property="Padding" Value="9,2" />
-        <Setter Property="Background" Value="{DynamicResource BgTile}" />
-    </Style>
-
-    <Style Selector="Border.chip.good">
-        <Setter Property="Background" Value="{DynamicResource BrandSoft}" />
-    </Style>
-
-    <Style Selector="Border.chip.warn">
-        <Setter Property="Background" Value="{DynamicResource FailSoft}" />
+    <Style Selector="Button.dropzone.over views|DotFrame">
+        <Setter Property="Fill" Value="{DynamicResource Accent}" />
     </Style>
 
     <Style Selector="ComboBox.setting">
@@ -512,19 +318,25 @@
         <Setter Property="FontFamily" Value="Cascadia Mono, Consolas, DejaVu Sans Mono, Menlo, monospace" />
     </Style>
 
-    <Style Selector="Button.ghost">
-        <Setter Property="Background" Value="Transparent" />
-        <Setter Property="BorderThickness" Value="0" />
-        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
-    </Style>
-
-    <Style Selector="Button.ghost:pointerover /template/ ContentPresenter#PART_ContentPresenter">
-        <Setter Property="Background" Value="{DynamicResource BgHover}" />
-    </Style>
-
-
     <Style Selector=":is(Window).narrow TextBox.form">
         <Setter Property="Width" Value="260" />
+    </Style>
+
+    <Style Selector=":is(Window).small TextBox.form">
+        <Setter Property="Width" Value="204" />
+    </Style>
+
+    <Style Selector="StackPanel.runactions">
+        <Setter Property="Grid.Column" Value="2" />
+        <Setter Property="Margin" Value="12,0,0,0" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <Style Selector=":is(Window).narrow StackPanel.runactions">
+        <Setter Property="Grid.Column" Value="1" />
+        <Setter Property="Grid.ColumnSpan" Value="3" />
+        <Setter Property="Grid.Row" Value="1" />
+        <Setter Property="Margin" Value="0,6,0,2" />
     </Style>
 
     <Style Selector=":is(Window).narrow ComboBox.setting">
@@ -533,6 +345,321 @@
 
     <Style Selector=":is(Window).narrow TextBox.setting, :is(Window).narrow TextBox.list">
         <Setter Property="Width" Value="220" />
+    </Style>
+
+    <Style Selector=":is(Window).small TextBox.setting, :is(Window).small TextBox.list">
+        <Setter Property="Width" Value="190" />
+    </Style>
+
+    <Style Selector="Border.topbar">
+        <Setter Property="Height" Value="52" />
+        <Setter Property="Padding" Value="28,0" />
+        <Setter Property="Background" Value="{DynamicResource BgWindow}" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0,0,0,1" />
+        <Setter Property="WindowDecorationProperties.ElementRole" Value="TitleBar" />
+    </Style>
+
+    <Style Selector="Border.topbar.scrolled">
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtle}" />
+    </Style>
+
+    <Style Selector=":is(Window).captions Border.topbar">
+        <Setter Property="Padding" Value="28,0,150,0" />
+    </Style>
+
+    <Style Selector="Border.topbar Button, Border.topbar TextBox, Button.back">
+        <Setter Property="WindowDecorationProperties.ElementRole" Value="User" />
+    </Style>
+
+    <Style Selector="TextBlock.pagetitle">
+        <Setter Property="FontSize" Value="20" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <Style Selector="Button.tab">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0,0,0,2" />
+        <Setter Property="CornerRadius" Value="0" />
+        <Setter Property="Padding" Value="0,10" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+    </Style>
+
+    <Style Selector="Button.tab:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.tab:pressed /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+    </Style>
+
+    <Style Selector="Button.tab.active">
+        <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+
+    <Style Selector="Button.tab.active /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="BorderBrush" Value="{DynamicResource Accent}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+    </Style>
+
+    <Style Selector="Button.sectionlink">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="CornerRadius" Value="3" />
+        <Setter Property="Padding" Value="10,7" />
+        <Setter Property="FontSize" Value="14" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="HorizontalContentAlignment" Value="Left" />
+        <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+    </Style>
+
+    <Style Selector="Button.sectionlink:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="{DynamicResource BgHover}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+    </Style>
+
+    <Style Selector="Button.sectionlink.active /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="{DynamicResource BgSelected}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+    </Style>
+
+    <Style Selector="views|CoverView">
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Ink" Value="{DynamicResource TextPrimary}" />
+        <Setter Property="Line" Value="{DynamicResource PictureLine}" />
+    </Style>
+
+    <Style Selector="Button.tile">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="CornerRadius" Value="3" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="VerticalAlignment" Value="Top" />
+        <Setter Property="ClipToBounds" Value="False" />
+    </Style>
+
+    <Style Selector="Button.tile:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.tile:pressed /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="Transparent" />
+    </Style>
+
+    <Style Selector="Button.tile:focus-visible /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="BoxShadow" Value="none" />
+    </Style>
+
+    <Style Selector="Button.tile:pointerover views|CoverView, Button.tile:focus-visible views|CoverView">
+        <Setter Property="Ring" Value="{DynamicResource Accent}" />
+    </Style>
+
+    <Style Selector="Button.tileplay">
+        <Setter Property="MinWidth" Value="40" />
+        <Setter Property="Padding" Value="0,0,0,3" />
+        <Setter Property="Margin" Value="9" />
+        <Setter Property="HorizontalAlignment" Value="Right" />
+        <Setter Property="VerticalAlignment" Value="Bottom" />
+        <Setter Property="Opacity" Value="0" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+    </Style>
+
+    <Style Selector="Button.tile:pointerover Button.tileplay">
+        <Setter Property="Opacity" Value="1" />
+        <Setter Property="IsHitTestVisible" Value="True" />
+    </Style>
+
+    <Style Selector="TextBlock.soft">
+        <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+    </Style>
+
+    <Style Selector="TextBlock.accenttext">
+        <Setter Property="Foreground" Value="{DynamicResource AccentText}" />
+    </Style>
+
+    <Style Selector="TextBlock.soft.failtext">
+        <Setter Property="Foreground" Value="{DynamicResource Bad}" />
+    </Style>
+
+    <Style Selector="TextBlock.soft.warntext">
+        <Setter Property="Foreground" Value="{DynamicResource WarnText}" />
+    </Style>
+
+    <Style Selector="TextBox.search">
+        <Setter Property="Width" Value="210" />
+        <Setter Property="MinHeight" Value="35" />
+        <Setter Property="FontSize" Value="14" />
+        <Setter Property="CornerRadius" Value="3" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+
+    <Style Selector=":is(Window).narrow TextBox.search">
+        <Setter Property="Width" Value="160" />
+    </Style>
+
+    <Style Selector="Button.back">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="CornerRadius" Value="3" />
+        <Setter Property="Padding" Value="11,6" />
+        <Setter Property="FontWeight" Value="Normal" />
+    </Style>
+
+    <Style Selector="Button.back:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="{DynamicResource BgHover}" />
+    </Style>
+
+    <Style Selector="Button.nav.recent">
+        <Setter Property="Padding" Value="7,5" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="FontWeight" Value="Normal" />
+    </Style>
+
+    <Style Selector="Button.small:not(.grey):not(.danger) TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource OnAccent}" />
+    </Style>
+
+    <Style Selector="Button.danger TextBlock">
+        <Setter Property="Foreground" Value="White" />
+    </Style>
+
+    <Style Selector="Border.topbar Button.launch, Button.small">
+        <Setter Property="FontSize" Value="14" />
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="Height" Value="35" />
+        <Setter Property="Padding" Value="15,0,15,3" />
+    </Style>
+
+    <Style Selector="Border.topbar Button.launch">
+        <Setter Property="MinWidth" Value="104" />
+    </Style>
+
+    <Style Selector="Border.line">
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtle}" />
+        <Setter Property="BorderThickness" Value="0,0,0,1" />
+        <Setter Property="MinHeight" Value="46" />
+        <Setter Property="Padding" Value="0,8" />
+    </Style>
+
+    <Style Selector="TextBlock.listhead">
+        <Setter Property="FontSize" Value="16" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+
+    <Style Selector="Button.quiet">
+        <Setter Property="Background" Value="{DynamicResource BgQuiet}" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="9,2" />
+        <Setter Property="FontSize" Value="14" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="CornerRadius" Value="3" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+    </Style>
+
+    <Style Selector="Button.quiet:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="{DynamicResource KeyGreyLight}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+    </Style>
+
+    <Style Selector="views|StepBorder.card">
+        <Setter Property="Steps" Value="2" />
+        <Setter Property="Cuts" Value="True" />
+        <Setter Property="Fill" Value="{DynamicResource BgCard}" />
+        <Setter Property="Line" Value="{DynamicResource CardLine}" />
+    </Style>
+
+    <Style Selector="views|DotIcon">
+        <Setter Property="Fill" Value="{DynamicResource TextPrimary}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <Style Selector="views|DotIcon.play">
+        <Setter Property="Rows" Value="11 1111 11111 1111111 11111111 1111111 11111 1111 11" />
+        <Setter Property="Dot" Value="1.6" />
+        <Setter Property="Fill" Value="{DynamicResource OnAccent}" />
+    </Style>
+
+    <Style Selector="views|DotIcon.more">
+        <Setter Property="Rows" Value="1.1.1" />
+        <Setter Property="Dot" Value="3" />
+    </Style>
+
+    <Style Selector="views|DotIcon.stop">
+        <Setter Property="Rows" Value="1" />
+        <Setter Property="Dot" Value="10" />
+    </Style>
+
+    <Style Selector="views|Dissolve">
+        <Setter Property="Fill" Value="{DynamicResource BgWindow}" />
+    </Style>
+
+    <Style Selector="TextBlock.title, TextBlock.h1, TextBlock.pagetitle, TextBlock.listhead">
+        <Setter Property="FontFamily" Value="{DynamicResource TitleFont}" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="LetterSpacing" Value="0" />
+    </Style>
+
+    <Style Selector="Button.more">
+        <Setter Property="MinWidth" Value="43" />
+        <Setter Property="Padding" Value="0,0,0,3" />
+    </Style>
+
+    <Style Selector="Button.stop">
+        <Setter Property="Width" Value="28" />
+        <Setter Property="Height" Value="28" />
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="CornerRadius" Value="3" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Background" Value="{DynamicResource KeyGrey}" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+
+    <Style Selector="Button.stop:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="{DynamicResource KeyGreyLight}" />
+    </Style>
+
+    <!-- Without a state in the selector, the value of the template wins. -->
+    <Style Selector="TextBox:empty /template/ TextBlock#PART_Placeholder">
+        <Setter Property="Opacity" Value="1" />
+        <Setter Property="Foreground" Value="{DynamicResource TextTertiary}" />
+    </Style>
+
+    <Style Selector="ComboBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="BoxShadow" Value="{DynamicResource ChosenBar}" />
+    </Style>
+
+    <Style Selector="ComboBoxItem:disabled TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource TextTertiary}" />
+    </Style>
+
+    <Style Selector="Rectangle.cell">
+        <Setter Property="Width" Value="12" />
+        <Setter Property="Height" Value="12" />
+        <Setter Property="Fill" Value="{DynamicResource SwitchOff}" />
+    </Style>
+
+    <Style Selector="Rectangle.cell.current">
+        <Setter Property="Fill" Value="Transparent" />
+        <Setter Property="Stroke" Value="{DynamicResource Accent}" />
+        <Setter Property="StrokeThickness" Value="2" />
+    </Style>
+
+    <Style Selector="Rectangle.cell.done">
+        <Setter Property="Fill" Value="{DynamicResource Good}" />
+    </Style>
+
+    <Style Selector="Border.shortcut">
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtle}" />
+        <Setter Property="BorderThickness" Value="0,1,0,0" />
+        <Setter Property="Padding" Value="18,9" />
+    </Style>
+
+    <Style Selector="Border.shortcut:nth-child(1)">
+        <Setter Property="BorderThickness" Value="0" />
     </Style>
 
 </Styles>

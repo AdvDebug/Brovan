@@ -96,9 +96,9 @@ namespace BrovanGUI.ViewModels
         private readonly DispatcherTimer Timer;
         private readonly Action Persist;
         private bool TimerArmed;
-        public const string NoOutput = "No output yet";
+        public const string NothingRan = "Nothing has run yet";
 
-        private string StatusValue = NoOutput;
+        private string StatusValue = NothingRan;
         private bool StatusProblem;
         private bool HadLines;
         private string InputValue = string.Empty;
@@ -239,7 +239,9 @@ namespace BrovanGUI.ViewModels
 
         public void WriteLine(string Text)
         {
-            Write(Text + "\n");
+            // A program can leave its last line open, such as a prompt.
+            lock (Gate)
+                Write((OpenLine.Length != 0 ? "\n" : string.Empty) + Text + "\n");
         }
 
         public void SubmitInput()

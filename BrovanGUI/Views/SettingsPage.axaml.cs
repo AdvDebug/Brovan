@@ -9,7 +9,9 @@ namespace BrovanGUI.Views
         public SettingsPage()
         {
             InitializeComponent();
-            Scroller.ScrollChanged += (_, _) => HeaderBar.Classes.Set("scrolled", Scroller.Offset.Y > 0.5);
+            Links.Follow(Scroller, Body, 0);
+            ScrollRoom.Keep(Body, 0);
+            ScrollRoom.Underline(Scroller, Bar);
         }
 
         private void ResetClick(object? Sender, RoutedEventArgs Event)

@@ -13,6 +13,9 @@
         DragDrop.AllowDrop="True">
 
     <Window.DataTemplates>
+        <DataTemplate DataType="vm:LibraryViewModel">
+            <views:LibraryPage />
+        </DataTemplate>
         <DataTemplate DataType="vm:ProfileViewModel">
             <views:ProfilePage />
         </DataTemplate>
@@ -30,42 +33,42 @@
         </DataTemplate>
 
         <DataTemplate DataType="vm:CategoryViewModel">
-            <StackPanel>
-                <Grid ColumnDefinitions="*,Auto">
-                    <TextBlock Classes="group" Text="{Binding Heading}" />
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" Margin="0,0,2,10" IsVisible="{Binding HasChanges}">
-                        <TextBlock Text="{Binding ChangedText}" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" />
+            <views:Section Header="{Binding Title}">
+                <views:Section.Actions>
+                    <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,0,2,0" IsVisible="{Binding HasChanges}">
+                        <TextBlock Text="{Binding ChangedText}" FontSize="13" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" />
                         <Button Classes="link" Command="{Binding ResetAllCommand}" VerticalAlignment="Center">
-                            <TextBlock Text="Reset all" FontSize="12" Foreground="{DynamicResource AccentText}" />
+                            <TextBlock Text="Reset all" FontSize="13" Foreground="{DynamicResource AccentText}" />
                         </Button>
                     </StackPanel>
-                </Grid>
-                <Border Classes="groupcard">
-                    <StackPanel>
-                        <Button Classes="expander" Classes.open="{Binding IsExpanded}" Command="{Binding ToggleCommand}" IsVisible="{Binding IsCollapsible}">
-                            <Grid ColumnDefinitions="Auto,*,Auto">
-                                <Border Width="3" HorizontalAlignment="Left" Margin="-18,-10,0,-10" Background="{DynamicResource Accent}" IsVisible="{Binding ShowHeaderBar}" />
-                                <TextBlock Text="{Binding ToggleLabel}" FontSize="14" Foreground="{DynamicResource AccentText}" VerticalAlignment="Center" />
-                                <TextBlock Grid.Column="1" Text="{Binding Summary}" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="12,0,0,0"
-                                           VerticalAlignment="Center" TextTrimming="CharacterEllipsis" IsVisible="{Binding !IsExpanded}" />
-                                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="14" Margin="16,0,0,0" VerticalAlignment="Center">
-                                    <TextBlock Text="{Binding CountText}" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"
-                                               IsVisible="{Binding !IsExpanded}" />
-                                    <Path Classes="icon muted chevron" Width="14" Height="14" Data="{StaticResource IconChevronDown}" />
-                                </StackPanel>
-                            </Grid>
-                        </Button>
-                        <ItemsControl Classes="rows" Classes.open="{Binding IsExpanded}" ItemsSource="{Binding Rows}" IsVisible="{Binding IsExpanded}" />
-                    </StackPanel>
-                </Border>
-            </StackPanel>
+                </views:Section.Actions>
+                <StackPanel>
+                    <Button Classes="expander" Classes.open="{Binding IsExpanded}" Command="{Binding ToggleCommand}" IsVisible="{Binding IsCollapsible}">
+                        <Grid ColumnDefinitions="Auto,*,Auto">
+                            <Border Width="3" HorizontalAlignment="Left" Margin="-18,-10,0,-10" Background="{DynamicResource Accent}" IsVisible="{Binding ShowHeaderBar}" />
+                            <TextBlock Text="{Binding ToggleLabel}" FontSize="14" Foreground="{DynamicResource AccentText}" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1" Text="{Binding Summary}" FontSize="13" Foreground="{DynamicResource TextSecondary}" Margin="12,0,0,0"
+                                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis" IsVisible="{Binding !IsExpanded}" />
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="14" Margin="16,0,0,0" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding CountText}" FontSize="13" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"
+                                           IsVisible="{Binding !IsExpanded}" />
+                                <Panel>
+                                    <Path Classes="icon muted" Width="14" MaxHeight="14" Data="{StaticResource IconChevronDown}" IsVisible="{Binding !IsExpanded}" />
+                                    <Path Classes="icon muted" Width="14" MaxHeight="14" Data="{StaticResource IconChevronUp}" IsVisible="{Binding IsExpanded}" />
+                                </Panel>
+                            </StackPanel>
+                        </Grid>
+                    </Button>
+                    <ItemsControl ItemsSource="{Binding Rows}" IsVisible="{Binding IsExpanded}" />
+                </StackPanel>
+            </views:Section>
         </DataTemplate>
 
         <DataTemplate DataType="vm:ToggleRow">
-            <views:SettingCard Header="{Binding Label}" Description="{Binding Help}" IsChanged="{Binding IsOverridden}" Note="{Binding ApplyNote}" Classes.inactive="{Binding IsInactive}">
+            <views:SettingCard Header="{Binding Label}" Description="{Binding Help}" ToolTip.Tip="{Binding FullHelp}" IsChanged="{Binding IsOverridden}" Note="{Binding ApplyNote}" Classes.inactive="{Binding IsInactive}">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                     <Button Classes="iconbtn" Command="{Binding ResetCommand}" IsVisible="{Binding IsOverridden}" ToolTip.Tip="Back to the default">
-                        <Path Classes="icon muted" Width="13" Height="13" Data="{StaticResource IconReset}" />
+                        <Path Classes="icon muted" Width="13" MaxHeight="13" Data="{StaticResource IconReset}" />
                     </Button>
                     <ToggleSwitch IsChecked="{Binding IsOn}" VerticalAlignment="Center" OnContent="" OffContent="" MinWidth="0" />
                 </StackPanel>
@@ -73,10 +76,10 @@
         </DataTemplate>
 
         <DataTemplate DataType="vm:ChoiceRow">
-            <views:SettingCard Header="{Binding Label}" Description="{Binding Help}" IsChanged="{Binding IsOverridden}" Note="{Binding ApplyNote}" Classes.inactive="{Binding IsInactive}">
+            <views:SettingCard Header="{Binding Label}" Description="{Binding Help}" ToolTip.Tip="{Binding FullHelp}" IsChanged="{Binding IsOverridden}" Note="{Binding ApplyNote}" Classes.inactive="{Binding IsInactive}">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                     <Button Classes="iconbtn" Command="{Binding ResetCommand}" IsVisible="{Binding IsOverridden}" ToolTip.Tip="Back to the default">
-                        <Path Classes="icon muted" Width="13" Height="13" Data="{StaticResource IconReset}" />
+                        <Path Classes="icon muted" Width="13" MaxHeight="13" Data="{StaticResource IconReset}" />
                     </Button>
                     <ComboBox Classes="setting" ItemsSource="{Binding Choices}" SelectedItem="{Binding SelectedChoice}" VerticalAlignment="Center">
                         <ComboBox.Styles>
@@ -95,10 +98,10 @@
         </DataTemplate>
 
         <DataTemplate DataType="vm:NumberRow">
-            <views:SettingCard Header="{Binding Label}" Description="{Binding Help}" IsChanged="{Binding IsOverridden}" Note="{Binding ApplyNote}" Classes.inactive="{Binding IsInactive}">
+            <views:SettingCard Header="{Binding Label}" Description="{Binding Help}" ToolTip.Tip="{Binding FullHelp}" IsChanged="{Binding IsOverridden}" Note="{Binding ApplyNote}" Classes.inactive="{Binding IsInactive}">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                     <Button Classes="iconbtn" Command="{Binding ResetCommand}" IsVisible="{Binding IsOverridden}" ToolTip.Tip="Back to the default">
-                        <Path Classes="icon muted" Width="13" Height="13" Data="{StaticResource IconReset}" />
+                        <Path Classes="icon muted" Width="13" MaxHeight="13" Data="{StaticResource IconReset}" />
                     </Button>
                     <NumericUpDown Classes="setting" Value="{Binding NumberValue}" Minimum="{Binding Minimum}" Maximum="{Binding Maximum}"
                                    Increment="{Binding Increment}" FormatString="{Binding FormatString}" VerticalAlignment="Center" />
@@ -107,15 +110,15 @@
         </DataTemplate>
 
         <DataTemplate DataType="vm:TextRow">
-            <views:SettingCard Header="{Binding Label}" Description="{Binding Help}" IsChanged="{Binding IsOverridden}" Note="{Binding ApplyNote}" Classes.inactive="{Binding IsInactive}">
+            <views:SettingCard Header="{Binding Label}" Description="{Binding Help}" ToolTip.Tip="{Binding FullHelp}" IsChanged="{Binding IsOverridden}" Note="{Binding ApplyNote}" Classes.inactive="{Binding IsInactive}">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                     <Button Classes="iconbtn" Command="{Binding ResetCommand}" IsVisible="{Binding IsOverridden}" ToolTip.Tip="Back to the default">
-                        <Path Classes="icon muted" Width="13" Height="13" Data="{StaticResource IconReset}" />
+                        <Path Classes="icon muted" Width="13" MaxHeight="13" Data="{StaticResource IconReset}" />
                     </Button>
                     <TextBox Classes="setting" Text="{Binding TextValue}" PlaceholderText="Default" VerticalAlignment="Center">
                         <TextBox.InnerRightContent>
                             <Button Classes="iconbtn inner" Command="{Binding BrowseCommand}" IsVisible="{Binding IsPath}" ToolTip.Tip="Browse">
-                                <Path Classes="icon muted" Width="15" Height="15" Data="{StaticResource IconFolder}" />
+                                <Path Classes="icon muted" Width="15" MaxHeight="15" Data="{StaticResource IconFolder}" />
                             </Button>
                         </TextBox.InnerRightContent>
                     </TextBox>
@@ -124,10 +127,10 @@
         </DataTemplate>
 
         <DataTemplate DataType="vm:ListRow">
-            <views:SettingCard Header="{Binding Label}" Description="{Binding Help}" IsChanged="{Binding IsOverridden}" Note="{Binding ApplyNote}" Classes.inactive="{Binding IsInactive}">
+            <views:SettingCard Header="{Binding Label}" Description="{Binding Help}" ToolTip.Tip="{Binding FullHelp}" IsChanged="{Binding IsOverridden}" Note="{Binding ApplyNote}" Classes.inactive="{Binding IsInactive}">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                     <Button Classes="iconbtn" Command="{Binding ResetCommand}" IsVisible="{Binding IsOverridden}" ToolTip.Tip="Back to the default">
-                        <Path Classes="icon muted" Width="13" Height="13" Data="{StaticResource IconReset}" />
+                        <Path Classes="icon muted" Width="13" MaxHeight="13" Data="{StaticResource IconReset}" />
                     </Button>
                     <TextBox Classes="list" Text="{Binding TextValue}" PlaceholderText="{Binding Placeholder}" VerticalAlignment="Center" />
                 </StackPanel>
@@ -136,150 +139,94 @@
     </Window.DataTemplates>
 
     <Grid ColumnDefinitions="Auto,*">
-        <Border Grid.ColumnSpan="2" Background="{DynamicResource WelcomeTint}" IsHitTestVisible="False" IsVisible="{Binding IsOnboarding}" />
-        <Border Grid.Column="1" Height="360" VerticalAlignment="Top" Background="{DynamicResource PageGlow}"
-                IsHitTestVisible="False" IsVisible="{Binding !IsOnboarding}" />
-        <Border Grid.ColumnSpan="2" Height="480" VerticalAlignment="Top" Background="{DynamicResource WelcomeGlow}"
-                IsHitTestVisible="False" IsVisible="{Binding IsOnboarding}" />
-
-        <Border Grid.Column="0" x:Name="Sidebar" Width="256" IsVisible="{Binding !IsOnboarding}" Background="{DynamicResource BgSidebar}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="0,0,1,0">
-            <Grid RowDefinitions="40,Auto,*,Auto">
-
-                <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="9" Margin="16,0" VerticalAlignment="Center" IsHitTestVisible="False">
-                    <Image Source="/Assets/brovan.ico" Width="20" Height="20" RenderOptions.BitmapInterpolationMode="HighQuality" />
-                    <TextBlock Text="Brovan" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+        <Border Grid.Column="0" x:Name="Sidebar" Width="212" IsVisible="{Binding !IsOnboarding}" Background="{DynamicResource BgSidebar}">
+            <DockPanel Margin="10,0,10,10">
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Spacing="8" Margin="5,0" Height="52" Background="Transparent" WindowDecorationProperties.ElementRole="TitleBar">
+                    <views:HeadView Dot="1.5" VerticalAlignment="Center" />
+                    <Path Data="{StaticResource Wordmark}" Fill="{DynamicResource TextPrimary}" Stretch="Uniform" Height="14" VerticalAlignment="Center" AutomationProperties.Name="Brovan" />
                 </StackPanel>
 
-                <StackPanel Grid.Row="1" Spacing="8" Margin="0,14,0,4">
-                    <Grid ColumnDefinitions="*,Auto,Auto" Margin="18,0,10,0">
-                        <TextBlock Classes="group" Text="LIBRARY" Margin="0" VerticalAlignment="Center" />
-                        <Button Grid.Column="1" Classes="iconbtn" ToolTip.Tip="{Binding SortTip}" IsVisible="{Binding HasProfiles}">
-                            <Button.Flyout>
-                                <MenuFlyout Placement="BottomEdgeAlignedRight">
-                                    <MenuItem Header="Sort by name" Command="{Binding SortByNameCommand}" />
-                                    <MenuItem Header="Sort by last launched" Command="{Binding SortByRecentCommand}" />
-                                </MenuFlyout>
-                            </Button.Flyout>
-                            <Path Classes="icon muted" Width="15" Height="15" Data="{StaticResource IconSort}" />
-                        </Button>
-                        <Button Grid.Column="2" Classes="iconbtn" Command="{Binding AddProfileCommand}" ToolTip.Tip="Add a program (Ctrl+N)">
-                            <Path Classes="icon" Data="{StaticResource IconPlus}" />
-                        </Button>
-                    </Grid>
-                    <TextBox x:Name="FilterBox" Classes="filter" Text="{Binding FilterText}" PlaceholderText="Filter (Ctrl+F)" Margin="12,0"
-                             IsVisible="{Binding ShowFilter}" KeyDown="FilterKeyDown">
-                        <TextBox.InnerLeftContent>
-                            <Path Classes="icon muted" Width="13" Height="13" Data="{StaticResource IconSearch}" Margin="10,0,0,0" />
-                        </TextBox.InnerLeftContent>
-                        <TextBox.InnerRightContent>
-                            <Button Classes="iconbtn inner" Command="{Binding ClearFilterCommand}" IsVisible="{Binding HasFilter}" ToolTip.Tip="Clear the filter (Esc)">
-                                <Path Classes="icon muted" Width="11" Height="11" Data="{StaticResource IconClose}" />
-                            </Button>
-                        </TextBox.InnerRightContent>
-                    </TextBox>
-                </StackPanel>
+                <Button DockPanel.Dock="Top" AutomationProperties.Name="Library" Classes="nav" Classes.active="{Binding IsLibraryPage}" Command="{Binding ShowLibraryCommand}">
+                    <StackPanel>
+                        <Path Classes="icon" Data="{StaticResource IconLibrary}" />
+                        <TextBlock Text="Library" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
 
-                <StackPanel Grid.Row="2" Spacing="6" Margin="18,10,0,0" IsVisible="{Binding !HasVisibleProfiles}">
-                    <TextBlock Text="{Binding EmptyLibraryText}" FontSize="13" Foreground="{DynamicResource TextTertiary}" />
-                    <Button Classes="link" Command="{Binding ClearFilterCommand}" IsVisible="{Binding HasFilter}" HorizontalAlignment="Left">
-                        <TextBlock Text="Clear filter" FontSize="13" Foreground="{DynamicResource AccentText}" />
-                    </Button>
-                </StackPanel>
-
-                <ListBox Grid.Row="2" x:Name="ProfileList" ItemsSource="{Binding VisibleProfiles}" SelectedItem="{Binding ListSelection}"
-                         Background="Transparent" Margin="8,0">
-                    <ListBox.Resources>
-                        <SolidColorBrush x:Key="SystemControlHighlightListAccentLowBrush" Color="#00000000" />
-                        <SolidColorBrush x:Key="SystemControlHighlightListAccentMediumBrush" Color="#00000000" />
-                        <SolidColorBrush x:Key="SystemControlHighlightListAccentHighBrush" Color="#00000000" />
-                    </ListBox.Resources>
-                    <ListBox.Styles>
-                        <Style Selector="ListBoxItem">
-                            <Setter Property="Padding" Value="10,7" />
-                            <Setter Property="CornerRadius" Value="6" />
-                            <Setter Property="Margin" Value="0,1" />
-                        </Style>
-                        <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
-                            <Setter Property="Background" Value="{DynamicResource BgHover}" />
-                        </Style>
-                        <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
-                            <Setter Property="Background" Value="{DynamicResource BgSelected}" />
-                        </Style>
-                        <Style Selector="ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
-                            <Setter Property="Background" Value="{DynamicResource BgSelected}" />
-                        </Style>
-                        <Style Selector="Border.tile">
-                            <Setter Property="Background" Value="{DynamicResource BgTile}" />
-                        </Style>
-                        <Style Selector="Border.tile.letter">
-                            <Setter Property="Background" Value="{DynamicResource TileLetter}" />
-                        </Style>
-                    </ListBox.Styles>
-                    <ListBox.ItemTemplate>
-                        <DataTemplate DataType="vm:ProfileViewModel">
-                            <Grid ColumnDefinitions="Auto,*,Auto">
-                                <Border Classes="navbar" Margin="-10,0,0,0" HorizontalAlignment="Left"
-                                        IsVisible="{Binding $parent[ListBoxItem].IsSelected}" />
-                                <Border Classes="tile" Classes.letter="{Binding !HasIcon}" Width="28" Height="28" CornerRadius="7" ClipToBounds="True">
-                                    <Panel>
-                                        <TextBlock Text="{Binding Initial}" FontWeight="SemiBold" Foreground="{DynamicResource AccentText}"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="{Binding !HasIcon}" />
-                                        <Image Source="{Binding Icon}" Width="22" Height="22" IsVisible="{Binding HasIcon}" RenderOptions.BitmapInterpolationMode="HighQuality" />
-                                    </Panel>
-                                </Border>
-                                <TextBlock Grid.Column="1" Text="{Binding Name}" Margin="10,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
-                                           ToolTip.Tip="{Binding Name}" />
-                                <Panel Grid.Column="2" Width="20" Margin="6,0,0,0" VerticalAlignment="Center" Background="Transparent" ToolTip.Tip="{Binding SidebarTip}">
-                                    <Ellipse Classes="dot" Fill="{DynamicResource Brand}" IsVisible="{Binding IsRunning}" HorizontalAlignment="Center" />
-                                    <Ellipse Classes="dot" Fill="{DynamicResource Fail}" IsVisible="{Binding LastRunFailed}" HorizontalAlignment="Center" />
-                                    <Path Classes="icon warn" Width="14" Height="14" Data="{StaticResource IconWarning}" IsVisible="{Binding CanLocate}"
-                                          HorizontalAlignment="Center" />
-                                </Panel>
-                            </Grid>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
-
-                <StackPanel Grid.Row="3" Margin="8,4,8,10" Spacing="2">
-                    <Button Classes="nav" Classes.active="{Binding IsSetupPage}" Command="{Binding ShowSetupCommand}">
-                        <Panel>
-                        <Border Classes="navbar" Margin="-12,0,0,0" HorizontalAlignment="Left" IsVisible="{Binding IsSetupPage}" />
-                        <StackPanel Orientation="Horizontal" Spacing="10">
+                <StackPanel DockPanel.Dock="Bottom" Spacing="2">
+                    <ScrollViewer MaxHeight="190" Margin="0,0,0,6">
+                        <ItemsControl ItemsSource="{Binding RunningProfiles}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate DataType="vm:ProfileViewModel">
+                                    <views:StepBorder Fill="{DynamicResource BgCard}" Padding="10,9" Margin="0,0,0,6">
+                                        <Grid ColumnDefinitions="Auto,*,Auto">
+                                            <views:CoverView Cover="{Binding Cover}" Icon="{Binding Icon}" Tint="{Binding Tint}" Initial="{Binding Initial}" Ratio="1" Steps="1" Width="32" />
+                                            <StackPanel Grid.Column="1" Margin="10,0,6,0" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" />
+                                                <TextBlock Classes="accenttext" Text="{Binding RunningText}" FontSize="13" />
+                                            </StackPanel>
+                                            <Button Grid.Column="2" Classes="stop" Command="{Binding StopCommand}" ToolTip.Tip="Stop" AutomationProperties.Name="Stop">
+                                                <views:DotIcon Classes="stop" />
+                                            </Button>
+                                        </Grid>
+                                    </views:StepBorder>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+                    <Button AutomationProperties.Name="Setup" Classes="nav" Classes.active="{Binding IsSetupPage}" Command="{Binding ShowSetupCommand}">
+                        <StackPanel>
                             <Path Classes="icon" Data="{StaticResource IconWrench}" />
                             <TextBlock Text="Setup" VerticalAlignment="Center" />
                         </StackPanel>
-                        </Panel>
                     </Button>
-                    <Button Classes="nav" Classes.active="{Binding IsSettingsPage}" Command="{Binding ShowSettingsCommand}">
-                        <Panel>
-                        <Border Classes="navbar" Margin="-12,0,0,0" HorizontalAlignment="Left" IsVisible="{Binding IsSettingsPage}" />
-                        <StackPanel Orientation="Horizontal" Spacing="10">
+                    <Button AutomationProperties.Name="Settings" Classes="nav" Classes.active="{Binding IsSettingsPage}" Command="{Binding ShowSettingsCommand}">
+                        <StackPanel>
                             <Path Classes="icon" Data="{StaticResource IconGear}" />
                             <TextBlock Text="Settings" VerticalAlignment="Center" />
                         </StackPanel>
-                        </Panel>
                     </Button>
-                    <Button Classes="nav" Command="{Binding OpenManualCommand}">
-                        <StackPanel Orientation="Horizontal" Spacing="10">
+                    <Button AutomationProperties.Name="Manual" Classes="nav" Command="{Binding OpenManualCommand}">
+                        <StackPanel>
                             <Path Classes="icon" Data="{StaticResource IconBook}" />
                             <TextBlock Text="Manual" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
                 </StackPanel>
-            </Grid>
+
+                <DockPanel IsVisible="{Binding Home.HasRecent}">
+                    <TextBlock DockPanel.Dock="Top" Text="Recent" FontSize="13" Foreground="{DynamicResource TextSecondary}" Margin="7,16,0,6" />
+                    <ScrollViewer>
+                        <ItemsControl x:Name="RecentList" ItemsSource="{Binding Home.Recent}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate DataType="vm:ProfileViewModel">
+                                    <Button Classes="nav recent" Classes.active="{Binding IsCurrent}" Command="{Binding OpenCommand}" AutomationProperties.Name="{Binding Name}">
+                                        <Grid ColumnDefinitions="Auto,*,Auto">
+                                            <views:CoverView Cover="{Binding Cover}" Icon="{Binding Icon}" Tint="{Binding Tint}" Initial="{Binding Initial}" Ratio="1" Steps="1" Width="28" />
+                                            <TextBlock Grid.Column="1" Text="{Binding Name}" Margin="10,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                                       ToolTip.Tip="{Binding Name}" />
+                                            <Panel Grid.Column="2" Margin="8,0,2,0" VerticalAlignment="Center" Background="Transparent" ToolTip.Tip="{Binding SidebarTip}" IsVisible="{Binding HasMark}">
+                                                <Rectangle Classes="dot" Fill="{DynamicResource Accent}" IsVisible="{Binding IsRunning}" HorizontalAlignment="Center" />
+                                                <Rectangle Classes="dot" Fill="{DynamicResource Bad}" IsVisible="{Binding EndedBadly}" HorizontalAlignment="Center" />
+                                                <Path Classes="icon warn" Width="14" MaxHeight="14" Data="{StaticResource IconWarning}" IsVisible="{Binding CanLocate}"
+                                                      HorizontalAlignment="Center" />
+                                            </Panel>
+                                        </Grid>
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+                </DockPanel>
+            </DockPanel>
         </Border>
 
         <Grid Grid.Column="1" RowDefinitions="*,Auto" x:Name="ContentHost">
-            <TransitioningContentControl Grid.Row="0" Content="{Binding CurrentPage}">
-                <TransitioningContentControl.PageTransition>
-                    <CrossFade Duration="0:0:0.12" />
-                </TransitioningContentControl.PageTransition>
-            </TransitioningContentControl>
+            <ContentControl Grid.Row="0" x:Name="PageHost" Content="{Binding CurrentPage}" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
 
             <Panel Grid.Row="0" x:Name="CardHost" HorizontalAlignment="Right" VerticalAlignment="Bottom" />
 
-            <Border Grid.Row="1" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="0,1,0,0" Background="{DynamicResource BgSidebar}" IsVisible="{Binding ShowOutputBar}"
-                    BoxShadow="0 -6 18 0 #33000000">
+            <Border Grid.Row="1" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="0,1,0,0" Background="{DynamicResource BgSidebar}" IsVisible="{Binding ShowOutputBar}">
                 <Grid RowDefinitions="Auto,Auto">
                     <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto" Margin="12,0,10,0" Height="38">
                         <Button Classes="iconbtn" Command="{Binding Output.ToggleCommand}" ToolTip.Tip="Show or hide the output (Ctrl+`)">
@@ -289,26 +236,26 @@
                             </Panel>
                         </Button>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" Margin="4,0,0,0">
-                            <Path Classes="icon muted" Data="{StaticResource IconTerminal}" Width="14" Height="14" />
-                            <TextBlock Text="Output" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            <Path Classes="icon muted" Data="{StaticResource IconTerminal}" Width="14" MaxHeight="14" />
+                            <TextBlock Text="Output" FontWeight="SemiBold" VerticalAlignment="Center" />
                         </StackPanel>
-                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="7" Margin="12,0,0,0" VerticalAlignment="Center">
-                            <Ellipse Classes="dot" Width="7" Height="7" Fill="{DynamicResource Fail}" IsVisible="{Binding Output.StatusIsProblem}" />
-                            <TextBlock Classes="muted" Classes.failtext="{Binding Output.StatusIsProblem}" Text="{Binding Output.Status}" VerticalAlignment="Center"
+                        <Grid Grid.Column="2" ColumnDefinitions="Auto,*" Margin="12,0,12,0" VerticalAlignment="Center">
+                            <Rectangle Classes="dot" Width="7" Height="7" Margin="0,0,7,0" Fill="{DynamicResource Bad}" IsVisible="{Binding Output.StatusIsProblem}" />
+                            <TextBlock Grid.Column="1" Classes="muted" Classes.failtext="{Binding Output.StatusIsProblem}" Text="{Binding Output.Status}" VerticalAlignment="Center"
                                        TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
-                        </StackPanel>
+                        </Grid>
                         <Button Grid.Column="3" Classes="iconbtn" Click="CopyOutputClick" IsEnabled="{Binding Output.HasLines}" ToolTip.Tip="Copy the output (or the selected lines)">
-                            <Path Classes="icon muted" Data="{StaticResource IconCopy}" Width="14" Height="14" />
+                            <Path Classes="icon muted" Data="{StaticResource IconCopy}" Width="14" MaxHeight="14" />
                         </Button>
                         <Button Grid.Column="4" Classes="iconbtn" Command="{Binding Output.ClearCommand}" IsEnabled="{Binding Output.HasLines}" ToolTip.Tip="Clear the output">
-                            <Path Classes="icon muted" Data="{StaticResource IconClear}" Width="14" Height="14" />
+                            <Path Classes="icon muted" Data="{StaticResource IconClear}" Width="14" MaxHeight="14" />
                         </Button>
                     </Grid>
                     <Grid Grid.Row="1" x:Name="OutputPane" RowDefinitions="*,Auto,Auto" ColumnDefinitions="*,Auto" Height="{Binding Output.Height}" IsVisible="{Binding Output.IsOpen}" Background="{DynamicResource BgOutput}">
                         <views:LogView x:Name="Log" Lines="{Binding Output.Lines}" Margin="4,2,0,0" KeyDown="LogKeyDown"
                                        FontFamily="Cascadia Mono, Consolas, DejaVu Sans Mono, Menlo, monospace" FontSize="12"
                                        Foreground="{DynamicResource TextPrimary}" GoodBrush="{DynamicResource Good}" WarnBrush="{DynamicResource Warn}"
-                                       BadBrush="{DynamicResource FailText}" AccentBrush="{DynamicResource TextSecondary}" SelectionBrush="{DynamicResource BgSelected}" />
+                                       BadBrush="{DynamicResource Bad}" AccentBrush="{DynamicResource TextSecondary}" SelectionBrush="{DynamicResource BgSelected}" />
                         <ScrollBar Grid.Column="1" Orientation="Vertical" Visibility="Auto" Minimum="0" Maximum="{Binding #Log.ScrollMaximum}"
                                    ViewportSize="{Binding #Log.ViewportLines}" Value="{Binding #Log.LineOffset, Mode=TwoWay}"
                                    SmallChange="1" LargeChange="{Binding #Log.ViewportLines}" />
@@ -318,7 +265,7 @@
                         <TextBox Grid.Row="2" Grid.ColumnSpan="2" Classes="output" Text="{Binding Output.Input}" KeyDown="InputKeyDown" Margin="12,4,12,10"
                                  PlaceholderText="{Binding InputPlaceholder}" IsEnabled="{Binding CanSendInput}">
                             <TextBox.InnerLeftContent>
-                                <TextBlock Classes="mono" Text="&gt;" Foreground="{DynamicResource Accent}" Margin="10,0,0,0" VerticalAlignment="Center" />
+                                <TextBlock Classes="mono accenttext" Text="{Binding InputPrompt}" FontSize="12" Margin="10,0,0,0" MaxWidth="240" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                             </TextBox.InnerLeftContent>
                         </TextBox>
                     </Grid>
@@ -332,31 +279,29 @@
 
         <Border Grid.ColumnSpan="2" x:Name="CloseOverlay" Background="#99000000" IsVisible="False"
                 KeyboardNavigation.TabNavigation="Cycle" KeyDown="CloseOverlayKeyDown">
-            <Border Width="400" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24,20" CornerRadius="8"
-                    Background="{DynamicResource BgCard}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1">
+            <views:StepBorder Classes="card" Width="400" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24,20">
                 <StackPanel Spacing="10">
-                    <TextBlock Text="Stop and close?" FontSize="16" FontWeight="SemiBold" />
-                    <TextBlock x:Name="CloseMessage" Classes="muted" FontSize="13" />
+                    <TextBlock Classes="title" Text="Stop and close?" FontSize="16" />
+                    <TextBlock x:Name="CloseMessage" Classes="muted" />
                     <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,10,0,0">
-                        <Button x:Name="CancelCloseButton" Classes="secondary" Content="Keep running" Click="CancelCloseClick" />
-                        <Button Classes="danger secondary" Content="Stop and close" Click="ConfirmCloseClick" />
+                        <Button x:Name="CancelCloseButton" Theme="{StaticResource KeyButton}" Classes="grey small" Content="Keep running" Click="CancelCloseClick" />
+                        <Button Theme="{StaticResource KeyButton}" Classes="danger small" Content="Stop and close" Click="ConfirmCloseClick" />
                     </StackPanel>
                 </StackPanel>
-            </Border>
+            </views:StepBorder>
         </Border>
 
         <Border Grid.ColumnSpan="2" Background="#99000000" IsVisible="{Binding PackagePromptVisible}" KeyboardNavigation.TabNavigation="Cycle">
-            <Border Width="400" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24,20" CornerRadius="8"
-                    Background="{DynamicResource BgCard}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1">
+            <views:StepBorder Classes="card" Width="400" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24,20">
                 <StackPanel Spacing="10">
-                    <TextBlock Text="{Binding PackagePromptTitle}" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap" />
-                    <TextBlock Text="{Binding PackagePromptMessage}" Classes="muted" FontSize="13" TextWrapping="Wrap" />
+                    <TextBlock Classes="title" Text="{Binding PackagePromptTitle}" FontSize="16" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding PackagePromptMessage}" Classes="muted" TextWrapping="Wrap" />
                     <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,10,0,0">
-                        <Button Classes="secondary" Content="Cancel" Command="{Binding CancelPackageCommand}" IsCancel="True" />
-                        <Button Classes="accent primary" Content="Install" Command="{Binding InstallPackageCommand}" IsDefault="True" />
+                        <Button Theme="{StaticResource KeyButton}" x:Name="CancelPackageButton" Classes="grey small" Content="Cancel" Command="{Binding CancelPackageCommand}" IsCancel="True" />
+                        <Button Theme="{StaticResource KeyButton}" Classes="small" Content="Install" Command="{Binding InstallPackageCommand}" IsDefault="True" />
                     </StackPanel>
                 </StackPanel>
-            </Border>
+            </views:StepBorder>
         </Border>
     </Grid>
 </Window>

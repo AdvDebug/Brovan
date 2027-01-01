@@ -358,7 +358,7 @@ namespace BrovanGUI.Models
                 {
                     Debug.WriteLine(Error.Message);
                 }
-                throw new InvalidOperationException("Brovan did not answer " + Option + " within 20 seconds. Update Brovan.");
+                throw new InvalidOperationException("Brovan did not answer " + Option + " within 20 seconds.");
             }
 
             if (Child.ExitCode != 0)

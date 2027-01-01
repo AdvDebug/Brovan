@@ -5,47 +5,48 @@
              x:Class="BrovanGUI.Views.WelcomePage"
              x:DataType="vm:WelcomeViewModel">
 
-    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="20" Width="520" Margin="32">
-        <Image Source="/Assets/brovan.ico" Width="56" Height="56" HorizontalAlignment="Center" RenderOptions.BitmapInterpolationMode="HighQuality"
-               IsVisible="{Binding !$parent[Window].((vm:MainViewModel)DataContext).Companion}" />
-        <StackPanel Spacing="8">
-            <TextBlock Classes="h1" Text="Your library is empty" HorizontalAlignment="Center" />
-            <TextBlock Text="Add a Windows or Linux program. Each one gets a profile with its own settings, and Brovan launches it from here."
-                       FontSize="14" LineHeight="21" Foreground="{DynamicResource TextSecondary}" TextAlignment="Center" TextWrapping="Wrap" />
-        </StackPanel>
-        <views:DropZone Classes="dropzone" Command="{Binding AddProgramCommand}" IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).Companion}">
-            <Panel>
-                <Rectangle Classes="dash" StrokeThickness="1.5" StrokeDashArray="4,3" RadiusX="10" RadiusY="10" />
-                <StackPanel HorizontalAlignment="Center" Margin="0,18,0,16">
-                    <StackPanel HorizontalAlignment="Center">
-                        <ContentControl ContentTemplate="{StaticResource SpeechBubble}" Content="{Binding #Robot.Line}" HorizontalAlignment="Left" Margin="42,0,0,0" />
-                        <views:CompanionView x:Name="Robot" Scene="Waiting" Offered="{Binding $parent[Window].((vm:MainViewModel)DataContext).FileOffered}" Margin="0,2,0,12" />
-                    </StackPanel>
-                    <TextBlock Text="Drop a program here" FontSize="14" HorizontalAlignment="Center" />
-                    <TextBlock Text="A Windows .exe or a Linux program" FontSize="12" Foreground="{DynamicResource TextTertiary}" HorizontalAlignment="Center" Margin="0,4,0,0" />
+    <DockPanel>
+        <Border DockPanel.Dock="Top" Height="52" Background="Transparent" WindowDecorationProperties.ElementRole="TitleBar" />
+        <ScrollViewer>
+            <StackPanel VerticalAlignment="Center" Spacing="20" MaxWidth="520" Margin="32,0,32,52">
+                <views:HeadView Dot="2.4" HorizontalAlignment="Center"
+                       IsVisible="{Binding !$parent[Window].((vm:MainViewModel)DataContext).Companion}" />
+                <StackPanel Spacing="8">
+                    <TextBlock Classes="h1" Text="Your library is empty" HorizontalAlignment="Center" />
+                    <TextBlock Text="Each program you add gets its own settings."
+                               FontSize="14" LineHeight="21" Foreground="{DynamicResource TextSecondary}" TextAlignment="Center" TextWrapping="Wrap" />
                 </StackPanel>
-            </Panel>
-        </views:DropZone>
-        <views:DropZone Classes="dropzone" Height="150" Command="{Binding AddProgramCommand}" IsVisible="{Binding !$parent[Window].((vm:MainViewModel)DataContext).Companion}">
-            <Panel>
-                <Rectangle Classes="dash" StrokeThickness="1.5" StrokeDashArray="4,3" RadiusX="10" RadiusY="10" />
-                <StackPanel Spacing="6" HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <Path Classes="icon muted" Width="24" Height="24" Data="{StaticResource IconDownload}" HorizontalAlignment="Center" />
-                    <TextBlock Text="Drop a program here" FontSize="14" HorizontalAlignment="Center" />
-                    <TextBlock Text="A Windows .exe or a Linux program" FontSize="12" Foreground="{DynamicResource TextTertiary}" HorizontalAlignment="Center" />
+                <Button Classes="dropzone" Classes.over="{Binding $parent[Window].((vm:MainViewModel)DataContext).FileOffered}" Command="{Binding AddProgramCommand}" IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).Companion}">
+                    <Panel>
+                        <views:DotFrame />
+                        <StackPanel HorizontalAlignment="Center" Margin="0,18,0,16">
+                            <StackPanel HorizontalAlignment="Center">
+                                <ContentControl ContentTemplate="{StaticResource SpeechBubble}" Content="{Binding #Robot.Line}" HorizontalAlignment="Left" Margin="42,0,0,0" />
+                                <views:CompanionView x:Name="Robot" Scene="Waiting" Offered="{Binding $parent[Window].((vm:MainViewModel)DataContext).FileOffered}" Margin="0,2,0,12" />
+                            </StackPanel>
+                            <TextBlock Text="Drop a Windows .exe or a Linux program here" FontSize="14" HorizontalAlignment="Center" />
+                        </StackPanel>
+                    </Panel>
+                </Button>
+                <Button Classes="dropzone" Classes.over="{Binding $parent[Window].((vm:MainViewModel)DataContext).FileOffered}" Height="150" Command="{Binding AddProgramCommand}" IsVisible="{Binding !$parent[Window].((vm:MainViewModel)DataContext).Companion}">
+                    <Panel>
+                        <views:DotFrame />
+                        <StackPanel Spacing="6" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Path Classes="icon muted" Width="24" MaxHeight="24" Data="{StaticResource IconDownload}" HorizontalAlignment="Center" />
+                            <TextBlock Text="Drop a Windows .exe or a Linux program here" FontSize="14" HorizontalAlignment="Center" />
+                        </StackPanel>
+                    </Panel>
+                </Button>
+                <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center">
+                    <Button Theme="{StaticResource KeyButton}" Classes="launch" Command="{Binding AddProgramCommand}">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Path Classes="icon onaccent" Width="13" MaxHeight="13" Data="{StaticResource IconPlus}" />
+                            <TextBlock Text="Add a program" Foreground="{DynamicResource OnAccent}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button Theme="{StaticResource KeyButton}" Classes="grey" Command="{Binding OpenSetupCommand}" Content="Open Setup" />
                 </StackPanel>
-            </Panel>
-        </views:DropZone>
-        <StackPanel Orientation="Horizontal" Spacing="20" HorizontalAlignment="Center">
-            <Button Classes="accent launch" Command="{Binding AddProgramCommand}">
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                    <Path Classes="icon onaccent" Width="13" Height="13" Data="{StaticResource IconPlus}" />
-                    <TextBlock Text="Add a program" Foreground="White" VerticalAlignment="Center" />
-                </StackPanel>
-            </Button>
-            <Button Classes="link" Command="{Binding OpenSetupCommand}" VerticalAlignment="Center">
-                <TextBlock Text="Open Setup &#8594;" FontSize="13" Foreground="{DynamicResource AccentText}" />
-            </Button>
-        </StackPanel>
-    </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
 </UserControl>

@@ -9,8 +9,10 @@
     <Application.Styles>
         <FluentTheme>
             <FluentTheme.Palettes>
-                <ColorPaletteResources x:Key="Light" Accent="#3B82F6" RegionColor="#F3F3F3" />
-                <ColorPaletteResources x:Key="Dark" Accent="#3B82F6" RegionColor="#141414" />
+                <ColorPaletteResources x:Key="Light" Accent="#0B7F8A" RegionColor="#F7F7F8" ChromeLow="#F1F1F3" ChromeMedium="#ECECEE" ChromeMediumLow="#FFFFFF"
+                                       ChromeHigh="#C6C6CC" ChromeDisabledHigh="#E4E4E7" ListLow="#E4E4E7" ListMedium="#DADADE" />
+                <ColorPaletteResources x:Key="Dark" Accent="#3AD6E0" RegionColor="#0E0E10" ChromeLow="#141416" ChromeMedium="#17171A" ChromeMediumLow="#1C1C20"
+                                       ChromeHigh="#4A4A52" ChromeDisabledHigh="#232327" ListLow="#26262B" ListMedium="#2E2E34" />
             </FluentTheme.Palettes>
         </FluentTheme>
         <StyleInclude Source="avares://BrovanGUI/Styles/Brovan.axaml" />
@@ -32,127 +34,129 @@
                 </StackPanel>
             </DataTemplate>
             <DataTemplate x:Key="WorkCard" x:DataType="vm:WorkProgress">
-                <Border Classes="groupcard" Padding="24,8,24,22">
+                <views:StepBorder Classes="card" Padding="24,8,24,22">
                     <StackPanel Spacing="4">
                         <views:CompanionView Scene="Playing" HorizontalAlignment="Center" IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).Companion}" Margin="0,0,0,10" />
-                        <TextBlock Text="{Binding Title}" FontSize="18" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap" />
-                        <TextBlock Classes="muted" FontSize="13" Text="{Binding Detail}" TextAlignment="Center" />
-                        <ProgressBar Value="{Binding Part}" Maximum="1" IsIndeterminate="{Binding PartUnknown}" Width="290" Margin="0,12,0,0" HorizontalAlignment="Center" />
+                        <TextBlock Text="{Binding Title}" FontSize="16" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap" />
+                        <TextBlock Classes="muted" Text="{Binding Detail}" TextAlignment="Center" />
+                        <ProgressBar Value="{Binding Part}" Maximum="1" IsIndeterminate="{Binding PartUnknown}" Width="290" Margin="0,12,0,0" CornerRadius="0" HorizontalAlignment="Center" />
                     </StackPanel>
-                </Border>
+                </views:StepBorder>
             </DataTemplate>
+            <CornerRadius x:Key="ControlCornerRadius">3</CornerRadius>
+            <CornerRadius x:Key="OverlayCornerRadius">4</CornerRadius>
+            <FontFamily x:Key="TextFont">Segoe UI Variable Text, Segoe UI, Noto Sans, Ubuntu, Cantarell, fonts:Inter#Inter</FontFamily>
+            <FontFamily x:Key="TitleFont">Segoe UI Variable Display, Segoe UI, Noto Sans, Ubuntu, Cantarell, fonts:Inter#Inter</FontFamily>
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="BgWindow" Color="#141414" />
-                    <SolidColorBrush x:Key="BgSidebar" Color="#191919" />
-                    <SolidColorBrush x:Key="BgCard" Color="#1F1F1F" />
-                    <SolidColorBrush x:Key="BgHover" Color="#262626" />
-                    <SolidColorBrush x:Key="BgSelected" Color="#2D2D2D" />
-                    <SolidColorBrush x:Key="BgTile" Color="#2A2A2A" />
-                    <SolidColorBrush x:Key="BgOutput" Color="#0E0E0E" />
-                    <SolidColorBrush x:Key="BorderSubtle" Color="#2B2B2B" />
-                    <SolidColorBrush x:Key="TextPrimary" Color="#F2F2F2" />
-                    <SolidColorBrush x:Key="TextSecondary" Color="#9B9B9B" />
-                    <SolidColorBrush x:Key="Accent" Color="#3B82F6" />
-                    <SolidColorBrush x:Key="Good" Color="#4ADE80" />
-                    <SolidColorBrush x:Key="Warn" Color="#FBBF24" />
-                    <SolidColorBrush x:Key="Bad" Color="#F87171" />
-                    <SolidColorBrush x:Key="WarnBanner" Color="#14FBBF24" />
-                    <SolidColorBrush x:Key="AccentSoft" Color="#333B82F6" />
-                    <SolidColorBrush x:Key="AccentText" Color="#BFDBFE" />
-                    <SolidColorBrush x:Key="AccentBorder" Color="#993B82F6" />
-                    <SolidColorBrush x:Key="BgCardActive" Color="#212631" />
-                    <SolidColorBrush x:Key="BorderStrong" Color="#333333" />
-                    <SolidColorBrush x:Key="BgButton" Color="#262626" />
-                    <SolidColorBrush x:Key="GoodSoft" Color="#1F4ADE80" />
-                    <SolidColorBrush x:Key="WarnSoft" Color="#33FBBF24" />
-                    <SolidColorBrush x:Key="WarnBorder" Color="#59FBBF24" />
-                    <SolidColorBrush x:Key="WelcomeTint" Color="Transparent" />
-                    <SolidColorBrush x:Key="TileLetter" Color="#333B82F6" />
-                    <SolidColorBrush x:Key="Brand" Color="#3DD5DE" />
-                    <SolidColorBrush x:Key="Fail" Color="#FB923C" />
-                    <SolidColorBrush x:Key="FailText" Color="#FB923C" />
-                    <SolidColorBrush x:Key="BrandText" Color="#3DD5DE" />
-                    <SolidColorBrush x:Key="WarnText" Color="#FBBF24" />
-                    <SolidColorBrush x:Key="FailSoft" Color="#29FB923C" />
-                    <SolidColorBrush x:Key="BrandSoft" Color="#243DD5DE" />
-                    <SolidColorBrush x:Key="SystemControlFocusVisualPrimaryBrush" Color="#93C5FD" />
+                    <SolidColorBrush x:Key="OnAccent" Color="#031A1C" />
+                    <BoxShadows x:Key="FocusRing">inset 0 0 0 2 #A5F0F5</BoxShadows>
+                    <BoxShadows x:Key="ChosenBar">inset 3 0 0 0 #3AD6E0</BoxShadows>
+                    <SolidColorBrush x:Key="CardLine" Color="#26262B" />
+                    <SolidColorBrush x:Key="PictureLine" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="BgWindow" Color="#0E0E10" />
+                    <SolidColorBrush x:Key="AccentEdge" Color="#1C929B" />
+                    <SolidColorBrush x:Key="AccentLight" Color="#6BE3EA" />
+                    <SolidColorBrush x:Key="BgQuiet" Color="#2C2C32" />
+                    <SolidColorBrush x:Key="KeyGrey" Color="#3B3B42" />
+                    <SolidColorBrush x:Key="KeyGreyEdge" Color="#28282D" />
+                    <SolidColorBrush x:Key="KeyGreyLight" Color="#48484F" />
+                    <SolidColorBrush x:Key="SwitchOff" Color="#66666E" />
+                    <SolidColorBrush x:Key="SwitchKnob" Color="#031A1C" />
+                    <SolidColorBrush x:Key="BgSidebar" Color="#0A0A0B" />
+                    <SolidColorBrush x:Key="BgCard" Color="#17171A" />
+                    <SolidColorBrush x:Key="BgHover" Color="#1F1F23" />
+                    <SolidColorBrush x:Key="BgSelected" Color="#26262B" />
+                    <SolidColorBrush x:Key="BgOutput" Color="#0A0A0B" />
+                    <SolidColorBrush x:Key="BorderSubtle" Color="#232327" />
+                    <SolidColorBrush x:Key="TextPrimary" Color="#EDEDEF" />
+                    <SolidColorBrush x:Key="TextSecondary" Color="#A3A3AB" />
+                    <SolidColorBrush x:Key="Accent" Color="#3AD6E0" />
+                    <SolidColorBrush x:Key="Good" Color="#5BD68A" />
+                    <SolidColorBrush x:Key="Warn" Color="#E8C36B" />
+                    <SolidColorBrush x:Key="Bad" Color="#F2707A" />
+                    <SolidColorBrush x:Key="WarnBanner" Color="#24E8C36B" />
+                    <SolidColorBrush x:Key="AccentSoft" Color="#243AD6E0" />
+                    <SolidColorBrush x:Key="AccentText" Color="#3AD6E0" />
+                    <SolidColorBrush x:Key="BorderStrong" Color="#313137" />
+                    <SolidColorBrush x:Key="GoodSoft" Color="#1F5BD68A" />
+                    <SolidColorBrush x:Key="WarnSoft" Color="#33E8C36B" />
+                    <SolidColorBrush x:Key="WarnText" Color="#E8C36B" />
+                    <SolidColorBrush x:Key="SystemControlFocusVisualPrimaryBrush" Color="#A5F0F5" />
                     <SolidColorBrush x:Key="SystemControlFocusVisualSecondaryBrush" Color="Transparent" />
-                    <SolidColorBrush x:Key="TextTertiary" Color="#7C7C7C" />
-                    <SolidColorBrush x:Key="BadSoft" Color="#33F87171" />
-                    <SolidColorBrush x:Key="TextControlBorderBrush" Color="#3A3A3A" />
-                    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#4C4C4C" />
-                    <SolidColorBrush x:Key="ComboBoxBorderBrush" Color="#3A3A3A" />
-                    <SolidColorBrush x:Key="ComboBoxBorderBrushPointerOver" Color="#4C4C4C" />
+                    <SolidColorBrush x:Key="TextTertiary" Color="#85858E" />
+                    <SolidColorBrush x:Key="BadSoft" Color="#33F2707A" />
+                    <SolidColorBrush x:Key="TextControlBorderBrush" Color="#66666E" />
+                    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#85858E" />
+                    <SolidColorBrush x:Key="ComboBoxBorderBrush" Color="#66666E" />
+                    <SolidColorBrush x:Key="ComboBoxBorderBrushPointerOver" Color="#85858E" />
                     <SolidColorBrush x:Key="RepeatButtonBackgroundDisabled" Color="Transparent" />
-                    <SolidColorBrush x:Key="ToggleSwitchStrokeOff" Color="#6E6E6E" />
-                    <SolidColorBrush x:Key="ToggleSwitchStrokeOffPointerOver" Color="#8C8C8C" />
-                    <SolidColorBrush x:Key="ToggleSwitchKnobFillOff" Color="#A0A0A0" />
-                    <SolidColorBrush x:Key="ToggleSwitchKnobFillOffPointerOver" Color="#C2C2C2" />
-                    <RadialGradientBrush x:Key="PageGlow" Center="35%,0%" GradientOrigin="35%,0%" RadiusX="55%" RadiusY="100%">
-                        <GradientStop Color="#1F6D4AF0" Offset="0" />
-                        <GradientStop Color="#0A3DD5DE" Offset="0.55" />
-                        <GradientStop Color="#003DD5DE" Offset="1" />
-                    </RadialGradientBrush>
-                    <RadialGradientBrush x:Key="WelcomeGlow" Center="27%,18%" GradientOrigin="27%,18%" RadiusX="34%" RadiusY="80%">
-                        <GradientStop Color="#383DD5DE" Offset="0" />
-                        <GradientStop Color="#296D4AF0" Offset="0.5" />
-                        <GradientStop Color="#006D4AF0" Offset="1" />
-                    </RadialGradientBrush>
+                    <SolidColorBrush x:Key="AccentButtonForeground" Color="#031A1C" />
+                    <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#031A1C" />
+                    <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#031A1C" />
+                    <SolidColorBrush x:Key="TextControlSelectionHighlightColor" Color="#1C6B72" />
+                    <SolidColorBrush x:Key="CheckBoxCheckGlyphForegroundChecked" Color="#031A1C" />
+                    <SolidColorBrush x:Key="CheckBoxCheckGlyphForegroundCheckedPointerOver" Color="#031A1C" />
+                    <SolidColorBrush x:Key="CheckBoxCheckGlyphForegroundCheckedPressed" Color="#031A1C" />
+                    <SolidColorBrush x:Key="ComboBoxItemBackgroundSelected" Color="#26262B" />
+                    <SolidColorBrush x:Key="ComboBoxItemBackgroundSelectedPointerOver" Color="#26262B" />
+                    <SolidColorBrush x:Key="ComboBoxItemBackgroundSelectedPressed" Color="#26262B" />
+                    <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="#141416" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="BgWindow" Color="#F3F3F3" />
-                    <SolidColorBrush x:Key="BgSidebar" Color="#E6E8EC" />
+                    <SolidColorBrush x:Key="OnAccent" Color="#FFFFFF" />
+                    <BoxShadows x:Key="FocusRing">inset 0 0 0 2 #0A6F79</BoxShadows>
+                    <BoxShadows x:Key="ChosenBar">inset 3 0 0 0 #0B7F8A</BoxShadows>
+                    <SolidColorBrush x:Key="CardLine" Color="#E8E8EB" />
+                    <SolidColorBrush x:Key="PictureLine" Color="#1A000000" />
+                    <SolidColorBrush x:Key="BgWindow" Color="#F7F7F8" />
+                    <SolidColorBrush x:Key="AccentEdge" Color="#075660" />
+                    <SolidColorBrush x:Key="AccentLight" Color="#0D929F" />
+                    <SolidColorBrush x:Key="BgQuiet" Color="#E4E4E7" />
+                    <SolidColorBrush x:Key="KeyGrey" Color="#E1E1E5" />
+                    <SolidColorBrush x:Key="KeyGreyEdge" Color="#BDBDC4" />
+                    <SolidColorBrush x:Key="KeyGreyLight" Color="#ECECEE" />
+                    <SolidColorBrush x:Key="SwitchOff" Color="#85858E" />
+                    <SolidColorBrush x:Key="SwitchKnob" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="BgSidebar" Color="#ECECEE" />
                     <SolidColorBrush x:Key="BgCard" Color="#FFFFFF" />
-                    <SolidColorBrush x:Key="BgHover" Color="#DCDFE5" />
-                    <SolidColorBrush x:Key="BgSelected" Color="#D8E3F8" />
-                    <SolidColorBrush x:Key="BgTile" Color="#E4E4E4" />
-                    <SolidColorBrush x:Key="BgOutput" Color="#FAFAFA" />
-                    <SolidColorBrush x:Key="BorderSubtle" Color="#DCDCDC" />
-                    <SolidColorBrush x:Key="TextPrimary" Color="#1B1B1B" />
-                    <SolidColorBrush x:Key="TextSecondary" Color="#666666" />
-                    <SolidColorBrush x:Key="Accent" Color="#2563EB" />
-                    <SolidColorBrush x:Key="Good" Color="#16A34A" />
-                    <SolidColorBrush x:Key="Warn" Color="#D97706" />
-                    <SolidColorBrush x:Key="Bad" Color="#DC2626" />
-                    <SolidColorBrush x:Key="WarnBanner" Color="#14D97706" />
-                    <SolidColorBrush x:Key="AccentSoft" Color="#1F2563EB" />
-                    <SolidColorBrush x:Key="AccentText" Color="#1D4ED8" />
-                    <SolidColorBrush x:Key="AccentBorder" Color="#992563EB" />
-                    <SolidColorBrush x:Key="BgCardActive" Color="#F2F6FE" />
-                    <SolidColorBrush x:Key="BorderStrong" Color="#CDD3DB" />
-                    <SolidColorBrush x:Key="BgButton" Color="#FFFFFF" />
-                    <SolidColorBrush x:Key="GoodSoft" Color="#2416A34A" />
-                    <SolidColorBrush x:Key="WarnSoft" Color="#33D97706" />
-                    <SolidColorBrush x:Key="WarnBorder" Color="#66D97706" />
-                    <SolidColorBrush x:Key="WelcomeTint" Color="#086D4AF0" />
-                    <SolidColorBrush x:Key="TileLetter" Color="#402563EB" />
-                    <SolidColorBrush x:Key="Brand" Color="#0E9AA7" />
-                    <SolidColorBrush x:Key="Fail" Color="#EA580C" />
-                    <SolidColorBrush x:Key="FailText" Color="#C2410C" />
-                    <SolidColorBrush x:Key="BrandText" Color="#0E7490" />
-                    <SolidColorBrush x:Key="WarnText" Color="#B45309" />
-                    <SolidColorBrush x:Key="FailSoft" Color="#1FEA580C" />
-                    <SolidColorBrush x:Key="BrandSoft" Color="#1F0E9AA7" />
-                    <SolidColorBrush x:Key="SystemControlFocusVisualPrimaryBrush" Color="#3B82F6" />
+                    <SolidColorBrush x:Key="BgHover" Color="#E4E4E7" />
+                    <SolidColorBrush x:Key="BgSelected" Color="#DADADE" />
+                    <SolidColorBrush x:Key="BgOutput" Color="#FCFCFD" />
+                    <SolidColorBrush x:Key="BorderSubtle" Color="#E4E4E7" />
+                    <SolidColorBrush x:Key="TextPrimary" Color="#1A1A1C" />
+                    <SolidColorBrush x:Key="TextSecondary" Color="#56565E" />
+                    <SolidColorBrush x:Key="Accent" Color="#0B7F8A" />
+                    <SolidColorBrush x:Key="Good" Color="#2E8B57" />
+                    <SolidColorBrush x:Key="Warn" Color="#A87A12" />
+                    <SolidColorBrush x:Key="Bad" Color="#B8323F" />
+                    <SolidColorBrush x:Key="WarnBanner" Color="#2EC79320" />
+                    <SolidColorBrush x:Key="AccentSoft" Color="#1F0B7F8A" />
+                    <SolidColorBrush x:Key="AccentText" Color="#0A6F79" />
+                    <SolidColorBrush x:Key="BorderStrong" Color="#CFCFD4" />
+                    <SolidColorBrush x:Key="GoodSoft" Color="#242E8B57" />
+                    <SolidColorBrush x:Key="WarnSoft" Color="#33C79320" />
+                    <SolidColorBrush x:Key="WarnText" Color="#7F5E0E" />
+                    <SolidColorBrush x:Key="SystemControlFocusVisualPrimaryBrush" Color="#0A6F79" />
                     <SolidColorBrush x:Key="SystemControlFocusVisualSecondaryBrush" Color="Transparent" />
-                    <SolidColorBrush x:Key="TextTertiary" Color="#6B7280" />
-                    <SolidColorBrush x:Key="BadSoft" Color="#26DC2626" />
-                    <SolidColorBrush x:Key="TextControlBorderBrush" Color="#C9CED6" />
-                    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#AEB4BE" />
-                    <SolidColorBrush x:Key="ComboBoxBorderBrush" Color="#C9CED6" />
-                    <SolidColorBrush x:Key="ComboBoxBorderBrushPointerOver" Color="#AEB4BE" />
+                    <SolidColorBrush x:Key="TextTertiary" Color="#64646D" />
+                    <SolidColorBrush x:Key="BadSoft" Color="#26B8323F" />
+                    <SolidColorBrush x:Key="TextControlBorderBrush" Color="#91919A" />
+                    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#6C6C75" />
+                    <SolidColorBrush x:Key="ComboBoxBorderBrush" Color="#91919A" />
+                    <SolidColorBrush x:Key="ComboBoxBorderBrushPointerOver" Color="#6C6C75" />
                     <SolidColorBrush x:Key="RepeatButtonBackgroundDisabled" Color="Transparent" />
-                    <RadialGradientBrush x:Key="PageGlow" Center="35%,0%" GradientOrigin="35%,0%" RadiusX="55%" RadiusY="100%">
-                        <GradientStop Color="#0D2563EB" Offset="0" />
-                        <GradientStop Color="#0A3DD5DE" Offset="0.55" />
-                        <GradientStop Color="#003DD5DE" Offset="1" />
-                    </RadialGradientBrush>
-                    <RadialGradientBrush x:Key="WelcomeGlow" Center="30%,0%" GradientOrigin="30%,0%" RadiusX="70%" RadiusY="100%">
-                        <GradientStop Color="#306D4AF0" Offset="0" />
-                        <GradientStop Color="#143DD5DE" Offset="0.55" />
-                        <GradientStop Color="#003DD5DE" Offset="1" />
-                    </RadialGradientBrush>
+                    <SolidColorBrush x:Key="AccentButtonForeground" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="TextControlSelectionHighlightColor" Color="#A6E3E8" />
+                    <SolidColorBrush x:Key="CheckBoxCheckGlyphForegroundChecked" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="CheckBoxCheckGlyphForegroundCheckedPointerOver" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="CheckBoxCheckGlyphForegroundCheckedPressed" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="ComboBoxItemBackgroundSelected" Color="#DADADE" />
+                    <SolidColorBrush x:Key="ComboBoxItemBackgroundSelectedPointerOver" Color="#DADADE" />
+                    <SolidColorBrush x:Key="ComboBoxItemBackgroundSelectedPressed" Color="#DADADE" />
+                    <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="#EFEFF1" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
 
@@ -160,7 +164,7 @@
                 <Setter Property="Background" Value="{DynamicResource BgCard}" />
                 <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}" />
                 <Setter Property="BorderThickness" Value="1" />
-                <Setter Property="CornerRadius" Value="10" />
+                <Setter Property="CornerRadius" Value="3" />
                 <Setter Property="Padding" Value="18,12" />
                 <Setter Property="MinHeight" Value="62" />
                 <Setter Property="HorizontalAlignment" Value="Stretch" />
@@ -174,23 +178,23 @@
                                         Background="{DynamicResource Accent}" IsVisible="False" />
                                 <Grid ColumnDefinitions="Auto,*,Auto">
                                     <Panel Name="PART_Status" Width="28" Height="28" Margin="0,0,14,0" VerticalAlignment="Center" IsVisible="False">
-                                        <Ellipse Name="PART_StatusFill" />
+                                        <views:StepBorder Name="PART_StatusFill" />
                                         <Path Name="PART_StatusCheck" Data="{DynamicResource IconCheck}" Width="12" Height="8.3" Stretch="Uniform"
-                                              Stroke="{DynamicResource Good}" StrokeThickness="2.5" StrokeLineCap="Round" StrokeJoin="Round"
+                                              Stroke="{DynamicResource Good}" StrokeThickness="2.5" StrokeLineCap="Flat" StrokeJoin="Miter"
                                               HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="False" />
-                                        <TextBlock Name="PART_StatusAlert" Text="!" FontSize="15" FontWeight="Bold"
+                                        <TextBlock Name="PART_StatusAlert" Text="!" FontSize="16" FontWeight="Bold"
                                                    HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="False" />
                                     </Panel>
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,24,0" Spacing="3">
-                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <WrapPanel ItemSpacing="8" LineSpacing="3">
                                             <TextBlock Name="PART_Title" Text="{TemplateBinding Header}" FontSize="14" FontWeight="Medium" Foreground="{DynamicResource TextPrimary}" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                            <Border CornerRadius="9" Padding="7,0" VerticalAlignment="Center" BorderThickness="1" BorderBrush="{DynamicResource BorderStrong}"
+                                            <Border CornerRadius="2" Padding="6,0" VerticalAlignment="Center" BorderThickness="1" BorderBrush="{DynamicResource BorderStrong}"
                                                     Background="Transparent" ToolTip.Tip="Has no effect with the current choice above. It still saves, and applies once that changes."
                                                     IsVisible="{Binding Note, RelativeSource={RelativeSource TemplatedParent}, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                                                <TextBlock Text="{TemplateBinding Note}" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
+                                                <TextBlock Text="{TemplateBinding Note}" FontSize="13" Foreground="{DynamicResource TextSecondary}" />
                                             </Border>
-                                        </StackPanel>
-                                        <TextBlock Name="PART_Description" Text="{TemplateBinding Description}" FontSize="12" LineHeight="17" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
+                                        </WrapPanel>
+                                        <TextBlock Name="PART_Description" Text="{TemplateBinding Description}" FontSize="13" LineHeight="18" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
                                                    IsVisible="{Binding Description, RelativeSource={RelativeSource TemplatedParent}, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                                     </StackPanel>
                                     <ContentPresenter Name="PART_Content" Grid.Column="2" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" VerticalAlignment="Center" />
@@ -205,7 +209,7 @@
                 <Style Selector="^:good /template/ Panel#PART_Status">
                     <Setter Property="IsVisible" Value="True" />
                 </Style>
-                <Style Selector="^:good /template/ Ellipse#PART_StatusFill">
+                <Style Selector="^:good /template/ views|StepBorder#PART_StatusFill">
                     <Setter Property="Fill" Value="{DynamicResource GoodSoft}" />
                 </Style>
                 <Style Selector="^:good /template/ Path#PART_StatusCheck">
@@ -214,7 +218,7 @@
                 <Style Selector="^:warn /template/ Panel#PART_Status">
                     <Setter Property="IsVisible" Value="True" />
                 </Style>
-                <Style Selector="^:warn /template/ Ellipse#PART_StatusFill">
+                <Style Selector="^:warn /template/ views|StepBorder#PART_StatusFill">
                     <Setter Property="Fill" Value="{DynamicResource WarnSoft}" />
                 </Style>
                 <Style Selector="^:warn /template/ TextBlock#PART_StatusAlert">
@@ -224,7 +228,7 @@
                 <Style Selector="^:bad /template/ Panel#PART_Status">
                     <Setter Property="IsVisible" Value="True" />
                 </Style>
-                <Style Selector="^:bad /template/ Ellipse#PART_StatusFill">
+                <Style Selector="^:bad /template/ views|StepBorder#PART_StatusFill">
                     <Setter Property="Fill" Value="{DynamicResource BadSoft}" />
                 </Style>
                 <Style Selector="^:bad /template/ TextBlock#PART_StatusAlert">
@@ -234,53 +238,42 @@
             </ControlTheme>
 
             <ControlTheme x:Key="{x:Type views:StepCard}" TargetType="views:StepCard">
-                <Setter Property="Background" Value="{DynamicResource BgCard}" />
-                <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}" />
-                <Setter Property="BorderThickness" Value="1" />
-                <Setter Property="CornerRadius" Value="10" />
+                <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtle}" />
+                <Setter Property="BorderThickness" Value="0,1,0,0" />
                 <Setter Property="Padding" Value="18,16" />
                 <Setter Property="HorizontalAlignment" Value="Stretch" />
                 <Setter Property="Template">
                     <ControlTemplate>
-                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="{TemplateBinding CornerRadius}"
-                                Padding="{TemplateBinding Padding}">
+                        <Border BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}">
                             <Grid ColumnDefinitions="Auto,*,Auto">
-                                <Panel Name="PART_BadgePanel" Width="30" Height="30" Margin="0,-5,16,0" VerticalAlignment="Top">
-                                    <Ellipse Name="PART_Badge" Fill="{DynamicResource AccentSoft}" />
-                                    <TextBlock Name="PART_Number" Text="{TemplateBinding Number}" FontSize="13" FontWeight="SemiBold"
-                                               Foreground="{DynamicResource AccentText}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    <Path Name="PART_Icon" Data="{TemplateBinding Icon}" Width="14" Height="14" Stretch="Uniform"
-                                          Stroke="{DynamicResource TextSecondary}" StrokeThickness="1.75" StrokeLineCap="Round" StrokeJoin="Round"
+                                <Panel Name="PART_BadgePanel" Width="30" Height="30" Margin="0,0,16,0" VerticalAlignment="Center">
+                                    <views:StepBorder Name="PART_Badge" Fill="{DynamicResource BgHover}" />
+                                    <TextBlock Name="PART_Number" Text="{TemplateBinding Number}" FontSize="14" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Path Name="PART_Icon" Data="{TemplateBinding Icon}" Width="14" MaxHeight="14" Stretch="Uniform"
+                                          Stroke="{DynamicResource TextSecondary}" StrokeThickness="1.75" StrokeLineCap="Flat" StrokeJoin="Miter"
                                           HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     <Path Name="PART_Check" Data="{DynamicResource IconCheck}" Width="13" Height="9" Stretch="Uniform"
-                                          Stroke="{DynamicResource Good}" StrokeThickness="2.5" StrokeLineCap="Round" StrokeJoin="Round"
-                                          HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="False" Opacity="0" RenderTransform="scale(0.6)">
-                                        <Path.Transitions>
-                                            <Transitions>
-                                                <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.16" Easing="CubicEaseOut" />
-                                                <DoubleTransition Property="Opacity" Duration="0:0:0.16" />
-                                            </Transitions>
-                                        </Path.Transitions>
-                                    </Path>
+                                          Stroke="{DynamicResource Good}" StrokeThickness="2.5" StrokeLineCap="Flat" StrokeJoin="Miter"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="False" />
                                     <TextBlock Name="PART_Alert" Text="!" FontSize="16" FontWeight="Bold" Foreground="{DynamicResource Warn}"
                                                HorizontalAlignment="Center" VerticalAlignment="Center" IsVisible="False" />
                                 </Panel>
                                 <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center" Margin="0,0,20,0">
                                     <DockPanel>
-                                        <TextBlock Name="PART_Header" DockPanel.Dock="Left" Text="{TemplateBinding Header}" FontSize="15" FontWeight="SemiBold"
+                                        <TextBlock Name="PART_Header" DockPanel.Dock="Left" Text="{TemplateBinding Header}" FontSize="14" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center" />
-                                        <Border DockPanel.Dock="Left" CornerRadius="9" Padding="7,0" Margin="8,0,0,0" VerticalAlignment="Center" BorderThickness="1"
+                                        <Border DockPanel.Dock="Left" CornerRadius="2" Padding="6,0" Margin="8,0,0,0" VerticalAlignment="Center" BorderThickness="1"
                                                 BorderBrush="{DynamicResource BorderStrong}"
                                                 IsVisible="{Binding Note, RelativeSource={RelativeSource TemplatedParent}, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                                            <TextBlock Text="{TemplateBinding Note}" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
+                                            <TextBlock Text="{TemplateBinding Note}" FontSize="13" Foreground="{DynamicResource TextSecondary}" />
                                         </Border>
                                         <TextBlock Name="PART_Dot" DockPanel.Dock="Left" Text="&#183;" FontSize="13" Margin="8,0" Foreground="{DynamicResource TextTertiary}"
                                                    VerticalAlignment="Center" IsVisible="False" />
                                         <TextBlock Name="PART_Inline" Text="{TemplateBinding Description}" FontSize="13"
                                                    Foreground="{DynamicResource TextTertiary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" IsVisible="False" />
                                     </DockPanel>
-                                    <TextBlock Name="PART_Description" Text="{TemplateBinding Description}" FontSize="13" LineHeight="19" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                                    <TextBlock Name="PART_Description" Text="{TemplateBinding Description}" FontSize="13" LineHeight="18" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
                                     <ContentPresenter Content="{TemplateBinding Detail}" Margin="0,6,-20,0"
                                                       IsVisible="{Binding Detail, RelativeSource={RelativeSource TemplatedParent}, Converter={x:Static ObjectConverters.IsNotNull}}" />
                                 </StackPanel>
@@ -289,26 +282,18 @@
                         </Border>
                     </ControlTemplate>
                 </Setter>
-                <Style Selector="^:current">
-                    <Setter Property="BorderBrush" Value="{DynamicResource AccentBorder}" />
-                    <Setter Property="BorderThickness" Value="1.5" />
-                    <Setter Property="Background" Value="{DynamicResource BgCardActive}" />
-                </Style>
-                <Style Selector="^:current /template/ Ellipse#PART_Badge">
+                <Style Selector="^:current /template/ views|StepBorder#PART_Badge">
                     <Setter Property="Fill" Value="{DynamicResource Accent}" />
                 </Style>
                 <Style Selector="^:current /template/ TextBlock#PART_Number">
-                    <Setter Property="Foreground" Value="White" />
-                </Style>
-                <Style Selector="^:icon /template/ Path#PART_Icon">
-                    <Setter Property="Stroke" Value="{DynamicResource AccentText}" />
+                    <Setter Property="Foreground" Value="{DynamicResource OnAccent}" />
                 </Style>
                 <Style Selector="^:done">
                     <Setter Property="Padding" Value="18,10" />
                 </Style>
-                <Style Selector="^:done /template/ Panel#PART_BadgePanel">
-                    <Setter Property="Margin" Value="0,0,16,0" />
-                    <Setter Property="VerticalAlignment" Value="Center" />
+                <Style Selector="^:detail:not(:done) /template/ Panel#PART_BadgePanel">
+                    <Setter Property="Margin" Value="0,-5,16,0" />
+                    <Setter Property="VerticalAlignment" Value="Top" />
                 </Style>
                 <Style Selector="^:done /template/ TextBlock#PART_Description">
                     <Setter Property="IsVisible" Value="False" />
@@ -322,18 +307,14 @@
                 <Style Selector="^:done /template/ ContentPresenter">
                     <Setter Property="IsVisible" Value="False" />
                 </Style>
-                <Style Selector="^:problem">
-                    <Setter Property="BorderBrush" Value="{DynamicResource WarnBorder}" />
-                </Style>
-                <Style Selector="^:done /template/ Ellipse#PART_Badge">
+                <Style Selector="^:done /template/ views|StepBorder#PART_Badge">
                     <Setter Property="Fill" Value="{DynamicResource GoodSoft}" />
                 </Style>
                 <Style Selector="^:done /template/ TextBlock#PART_Header">
                     <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
                     <Setter Property="FontWeight" Value="Medium" />
-                    <Setter Property="FontSize" Value="14" />
                 </Style>
-                <Style Selector="^:problem /template/ Ellipse#PART_Badge">
+                <Style Selector="^:problem /template/ views|StepBorder#PART_Badge">
                     <Setter Property="Fill" Value="{DynamicResource WarnSoft}" />
                 </Style>
                 <Style Selector="^:done /template/ TextBlock#PART_Number">
@@ -350,11 +331,113 @@
                 </Style>
                 <Style Selector="^:done /template/ Path#PART_Check">
                     <Setter Property="IsVisible" Value="True" />
-                    <Setter Property="Opacity" Value="1" />
-                    <Setter Property="RenderTransform" Value="scale(1)" />
                 </Style>
                 <Style Selector="^:problem /template/ TextBlock#PART_Alert">
                     <Setter Property="IsVisible" Value="True" />
+                </Style>
+            </ControlTheme>
+
+            <ControlTheme x:Key="{x:Type views:Section}" TargetType="views:Section">
+                <Setter Property="Template">
+                    <ControlTemplate>
+                        <StackPanel Spacing="9">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock Classes="title" Text="{TemplateBinding Header}" FontSize="16" VerticalAlignment="Center" />
+                                <ContentPresenter Grid.Column="1" Content="{TemplateBinding Actions}" VerticalAlignment="Center" />
+                            </Grid>
+                            <views:StepBorder Classes="card">
+                                <ContentPresenter Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" />
+                            </views:StepBorder>
+                        </StackPanel>
+                    </ControlTemplate>
+                </Setter>
+            </ControlTheme>
+
+            <ControlTheme x:Key="KeyButton" TargetType="Button">
+                <Setter Property="Foreground" Value="{DynamicResource OnAccent}" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="FontSize" Value="16" />
+                <Setter Property="Padding" Value="22,0,22,3" />
+                <Setter Property="MinWidth" Value="128" />
+                <Setter Property="Height" Value="43" />
+                <Setter Property="Template">
+                    <ControlTemplate>
+                        <views:StepBorder Name="PART_Key" Fill="{DynamicResource Accent}" LowerEdge="{DynamicResource AccentEdge}">
+                            <ContentPresenter Name="PART_ContentPresenter" Background="Transparent" Margin="{TemplateBinding Padding}" Content="{TemplateBinding Content}"
+                                              ContentTemplate="{TemplateBinding ContentTemplate}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </views:StepBorder>
+                    </ControlTemplate>
+                </Setter>
+                <Style Selector="^:pointerover /template/ views|StepBorder#PART_Key">
+                    <Setter Property="Fill" Value="{DynamicResource AccentLight}" />
+                </Style>
+                <Style Selector="^:pressed /template/ views|StepBorder#PART_Key">
+                    <Setter Property="Fill" Value="{DynamicResource AccentEdge}" />
+                </Style>
+                <Style Selector="^:pressed /template/ ContentPresenter#PART_ContentPresenter">
+                    <Setter Property="RenderTransform" Value="translateY(3px)" />
+                </Style>
+                <Style Selector="^.grey">
+                    <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+                </Style>
+                <Style Selector="^.grey /template/ views|StepBorder#PART_Key">
+                    <Setter Property="Fill" Value="{DynamicResource KeyGrey}" />
+                    <Setter Property="LowerEdge" Value="{DynamicResource KeyGreyEdge}" />
+                </Style>
+                <Style Selector="^.grey:pointerover /template/ views|StepBorder#PART_Key">
+                    <Setter Property="Fill" Value="{DynamicResource KeyGreyLight}" />
+                </Style>
+                <Style Selector="^.grey:pressed /template/ views|StepBorder#PART_Key">
+                    <Setter Property="Fill" Value="{DynamicResource KeyGreyEdge}" />
+                </Style>
+                <Style Selector="^.danger">
+                    <Setter Property="Foreground" Value="White" />
+                </Style>
+                <Style Selector="^.danger /template/ views|StepBorder#PART_Key">
+                    <Setter Property="Fill" Value="#B8323F" />
+                    <Setter Property="LowerEdge" Value="#7E1F2A" />
+                </Style>
+                <Style Selector="^.danger:pointerover /template/ views|StepBorder#PART_Key">
+                    <Setter Property="Fill" Value="#CC4351" />
+                </Style>
+                <Style Selector="^.danger:pressed /template/ views|StepBorder#PART_Key">
+                    <Setter Property="Fill" Value="#7E1F2A" />
+                </Style>
+                <Style Selector="^:focus-visible /template/ views|StepBorder#PART_Key">
+                    <Setter Property="Ring" Value="{DynamicResource TextPrimary}" />
+                </Style>
+                <Style Selector="^:disabled">
+                    <Setter Property="Opacity" Value="0.45" />
+                </Style>
+            </ControlTheme>
+
+            <ControlTheme x:Key="{x:Type ToggleSwitch}" TargetType="ToggleSwitch">
+                <Setter Property="Template">
+                    <ControlTemplate>
+                        <Panel Background="Transparent">
+                            <views:StepBorder Name="Track" Width="40" Height="20" Fill="{DynamicResource SwitchOff}" />
+                            <Canvas Name="PART_SwitchKnob" Width="20" Height="20" HorizontalAlignment="Left">
+                                <Panel Name="PART_MovingKnobs" Width="20" Height="20">
+                                    <Rectangle Name="Knob" Width="12" Height="12" Fill="{DynamicResource SwitchKnob}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Panel>
+                            </Canvas>
+                        </Panel>
+                    </ControlTemplate>
+                </Setter>
+                <Style Selector="^:pointerover /template/ views|StepBorder#Track">
+                    <Setter Property="Fill" Value="{DynamicResource TextTertiary}" />
+                </Style>
+                <Style Selector="^:checked /template/ views|StepBorder#Track">
+                    <Setter Property="Fill" Value="{DynamicResource Accent}" />
+                </Style>
+                <Style Selector="^:checked:pointerover /template/ views|StepBorder#Track">
+                    <Setter Property="Fill" Value="{DynamicResource AccentLight}" />
+                </Style>
+                <Style Selector="^:focus-visible /template/ views|StepBorder#Track">
+                    <Setter Property="Ring" Value="{DynamicResource TextPrimary}" />
+                </Style>
+                <Style Selector="^:disabled">
+                    <Setter Property="Opacity" Value="0.45" />
                 </Style>
             </ControlTheme>
 
@@ -367,41 +450,40 @@
                 </Style>
             </ControlTheme>
 
-            <StreamGeometry x:Key="IconPlus">M12 5v14M5 12h14</StreamGeometry>
+            <StreamGeometry x:Key="Wordmark">M110.06 252V233.37H126.5V147.43H110.06V128.8H173.02Q184.16 128.8 192.51 132.6Q200.85 136.4 205.52 143.35Q210.18 150.3 210.18 159.89V161.59Q210.18 170.07 206.98 175.48Q203.78 180.9 199.39 183.85Q195 186.8 191.01 188.06V191.04Q195 192.1 199.63 195.06Q204.25 198.03 207.5 203.52Q210.76 209 210.76 217.77V219.53Q210.76 229.71 205.99 237Q201.23 244.29 192.87 248.14Q184.51 252 173.51 252H110.06ZM147.64 232.79H171Q179.56 232.79 184.59 228.66Q189.62 224.54 189.62 217.06V215.36Q189.62 207.88 184.66 203.75Q179.7 199.62 171 199.62H147.64V232.79ZM147.64 180.41H170.83Q178.91 180.41 183.98 176.3Q189.04 172.19 189.04 165.09V163.33Q189.04 156.09 184.05 152.05Q179.06 148.01 170.83 148.01H147.64V180.41ZM231.47 252V165.01H251.26V175.02H254.24Q256.27 169.65 260.82 167.15Q265.37 164.66 271.81 164.66H282.28V182.65H271.31Q262.64 182.65 257.13 187.3Q251.61 191.96 251.61 201.69V252H231.47ZM338.22 254.46Q325.2 254.46 314.92 249.14Q304.64 243.81 298.77 233.8Q292.89 223.78 292.89 209.85V207.16Q292.89 193.23 298.77 183.22Q304.64 173.2 314.92 167.87Q325.2 162.55 338.22 162.55Q351.24 162.55 361.52 167.87Q371.8 173.2 377.67 183.22Q383.55 193.23 383.55 207.16V209.85Q383.55 223.78 377.67 233.8Q371.8 243.81 361.52 249.14Q351.24 254.46 338.22 254.46ZM338.22 236.54Q349.29 236.54 356.35 229.41Q363.4 222.29 363.4 209.36V207.66Q363.4 194.72 356.42 187.6Q349.43 180.47 338.22 180.47Q327.18 180.47 320.11 187.6Q313.03 194.72 313.03 207.66V209.36Q313.03 222.29 320.11 229.41Q327.18 236.54 338.22 236.54ZM421.35 252 392.81 165.01H414.23L435.86 237.22H438.84L460.47 165.01H481.9L453.35 252H421.35ZM522.94 254.46Q513.68 254.46 506.3 251.24Q498.92 248.01 494.63 241.81Q490.33 235.61 490.33 226.73Q490.33 217.81 494.63 211.82Q498.92 205.82 506.5 202.79Q514.08 199.75 523.75 199.75H548.98V194.49Q548.98 187.59 544.74 183.31Q540.5 179.02 531.53 179.02Q522.73 179.02 518.24 183.11Q513.74 187.21 512.33 193.77L493.7 187.59Q495.81 180.75 500.46 175.11Q505.11 169.47 512.89 166.01Q520.68 162.55 531.82 162.55Q548.88 162.55 558.71 171.14Q568.55 179.73 568.55 195.89V230.02Q568.55 235.3 573.47 235.3H580.73V252H566.56Q560.23 252 556.2 248.82Q552.16 245.63 552.16 240.29V239.93H549.09Q548.11 242.35 545.44 245.83Q542.78 249.31 537.41 251.89Q532.03 254.46 522.94 254.46ZM526.26 237.99Q536.33 237.99 542.66 232.27Q548.98 226.56 548.98 216.83V215H525.09Q518.41 215 514.44 217.88Q510.47 220.75 510.47 226.11Q510.47 231.48 514.62 234.74Q518.76 237.99 526.26 237.99ZM597.55 252V165.01H617.34V177.22H620.32Q622.62 172.25 628.67 167.89Q634.73 163.54 646.86 163.54Q656.91 163.54 664.58 168.07Q672.25 172.59 676.56 180.72Q680.86 188.84 680.86 199.9V252H660.71V201.48Q660.71 190.88 655.49 185.74Q650.26 180.6 640.79 180.6Q630.06 180.6 623.88 187.71Q617.69 194.83 617.69 207.93V252H597.55Z</StreamGeometry>
+            <StreamGeometry x:Key="IconLibrary">M3 4h4v16H3zM9 4h4v16H9zM15.2 5.6l3.7-1.2 3.9 14.4-3.7 1.2z</StreamGeometry>
+            <StreamGeometry x:Key="IconBack">M15 4l-8 8 8 8</StreamGeometry>
+            <StreamGeometry x:Key="IconPicture">M3 4h18v16H3zM3 17l5-5 4 4 3-3 6 6M15 8.5h2</StreamGeometry>
+            <StreamGeometry x:Key="IconPlus">M12 4v16M4 12h16</StreamGeometry>
             <StreamGeometry x:Key="IconTrash">M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6</StreamGeometry>
-            <StreamGeometry x:Key="IconPlay">M6 4l14 8-14 8z</StreamGeometry>
-            <StreamGeometry x:Key="IconStop">M6 6h12v12H6z</StreamGeometry>
-            <StreamGeometry x:Key="IconWrench">M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z</StreamGeometry>
-            <StreamGeometry x:Key="IconGear">M12.22 2h-.44a2 2 0 00-2 2v.18a2 2 0 01-1 1.73l-.43.25a2 2 0 01-2 0l-.15-.08a2 2 0 00-2.73.73l-.22.38a2 2 0 00.73 2.73l.15.1a2 2 0 011 1.72v.51a2 2 0 01-1 1.74l-.15.09a2 2 0 00-.73 2.73l.22.38a2 2 0 002.73.73l.15-.08a2 2 0 012 0l.43.25a2 2 0 011 1.73V20a2 2 0 002 2h.44a2 2 0 002-2v-.18a2 2 0 011-1.73l.43-.25a2 2 0 012 0l.15.08a2 2 0 002.73-.73l.22-.39a2 2 0 00-.73-2.73l-.15-.08a2 2 0 01-1-1.74v-.5a2 2 0 011-1.74l.15-.09a2 2 0 00.73-2.73l-.22-.38a2 2 0 00-2.73-.73l-.15.08a2 2 0 01-2 0l-.43-.25a2 2 0 01-1-1.73V4a2 2 0 00-2-2zM12 15a3 3 0 100-6 3 3 0 000 6z</StreamGeometry>
-            <StreamGeometry x:Key="IconBook">M4 19.5A2.5 2.5 0 016.5 17H20M4 19.5A2.5 2.5 0 006.5 22H20V2H6.5A2.5 2.5 0 004 4.5v15z</StreamGeometry>
-            <StreamGeometry x:Key="IconFolder">M4 20h16a2 2 0 002-2V8a2 2 0 00-2-2h-7.9a2 2 0 01-1.69-.9L9.6 3.9A2 2 0 007.93 3H4a2 2 0 00-2 2v13c0 1.1.9 2 2 2z</StreamGeometry>
-            <StreamGeometry x:Key="IconChevronDown">M6 9l6 6 6-6</StreamGeometry>
-            <StreamGeometry x:Key="IconChevronUp">M18 15l-6-6-6 6</StreamGeometry>
-            <StreamGeometry x:Key="IconReset">M3 12a9 9 0 109-9 9.75 9.75 0 00-6.74 2.74L3 8M3 3v5h5</StreamGeometry>
-            <StreamGeometry x:Key="IconWarning">M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0zM12 9v4M12 17h.01</StreamGeometry>
-            <StreamGeometry x:Key="IconDownload">M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3</StreamGeometry>
-            <StreamGeometry x:Key="IconTerminal">M4 17l6-6-6-6M12 19h8</StreamGeometry>
-            <StreamGeometry x:Key="IconExternal">M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6M15 3h6v6M10 14L21 3</StreamGeometry>
-            <StreamGeometry x:Key="IconRefresh">M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15</StreamGeometry>
-            <StreamGeometry x:Key="IconClear">M12 22a10 10 0 100-20 10 10 0 000 20zM4.93 4.93l14.14 14.14</StreamGeometry>
-            <StreamGeometry x:Key="IconSort">M7 4v16M3 8l4-4 4 4M17 20V4M13 16l4 4 4-4</StreamGeometry>
-            <StreamGeometry x:Key="IconClose">M18 6L6 18M6 6l12 12</StreamGeometry>
-            <StreamGeometry x:Key="IconSearch">M11 19a8 8 0 100-16 8 8 0 000 16zM21 21l-4.35-4.35</StreamGeometry>
-            <StreamGeometry x:Key="IconMore">M2 2a2 2 0 1 0 0.01 0zM12 2a2 2 0 1 0 0.01 0zM22 2a2 2 0 1 0 0.01 0z</StreamGeometry>
-            <StreamGeometry x:Key="IconCheck">M20 6L9 17l-5-5</StreamGeometry>
-            <StreamGeometry x:Key="IconShield">M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z</StreamGeometry>
-            <StreamGeometry x:Key="IconBolt">M13 2L3 14h9l-1 8 10-12h-9l1-8z</StreamGeometry>
-            <StreamGeometry x:Key="IconGamepad">M6 11h4M8 9v4M15 12h.01M18 10h.01M17.32 5H6.68a4 4 0 00-3.978 3.59l-.9 7.2A3 3 0 004.78 19c1.1 0 2.04-.62 2.5-1.6L8 16h8l.72 1.4c.46.98 1.4 1.6 2.5 1.6a3 3 0 002.98-3.21l-.9-7.2A4 4 0 0017.32 5z</StreamGeometry>
-            <StreamGeometry x:Key="IconPackage">M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16zM3.27 6.96L12 12.01l8.73-5.05M12 22.08V12</StreamGeometry>
-            <StreamGeometry x:Key="IconCopy">M20 9h-9a2 2 0 00-2 2v9a2 2 0 002 2h9a2 2 0 002-2v-9a2 2 0 00-2-2zM5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1</StreamGeometry>
+            <StreamGeometry x:Key="IconWrench">M5 4h14v17H5zM9 6V3h6v3zM8.5 13.5l2.5 2.5 4.5-5</StreamGeometry>
+            <StreamGeometry x:Key="IconGear">M3 7h9M18 7h3M12 4h6v6h-6zM3 17h3M12 17h9M6 14h6v6H6z</StreamGeometry>
+            <StreamGeometry x:Key="IconBook">M3 4h7l2 2 2-2h7v15h-7l-2 2-2-2H3zM12 6v15</StreamGeometry>
+            <StreamGeometry x:Key="IconFolder">M3 5h6l3 3h9v11H3z</StreamGeometry>
+            <StreamGeometry x:Key="IconChevronDown">M5 9l7 7 7-7</StreamGeometry>
+            <StreamGeometry x:Key="IconChevronUp">M5 15l7-7 7 7</StreamGeometry>
+            <StreamGeometry x:Key="IconReset">M4 4v6h6M4.5 9.5L8 5h8l4 4v6l-4 4H8l-3-3</StreamGeometry>
+            <StreamGeometry x:Key="IconWarning">M12 3l10 18H2zM12 10v5M12 17v1.5</StreamGeometry>
+            <StreamGeometry x:Key="IconDownload">M12 3v13M6 10.5l6 6 6-6M4 17v4h16v-4</StreamGeometry>
+            <StreamGeometry x:Key="IconTerminal">M4 5l7 7-7 7M13 19h8</StreamGeometry>
+            <StreamGeometry x:Key="IconRefresh">M20 3v6h-6M20 9l-4-4H8L4 9v2M4 21v-6h6M4 15l4 4h8l4-4v-2</StreamGeometry>
+            <StreamGeometry x:Key="IconClear">M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7</StreamGeometry>
+            <StreamGeometry x:Key="IconClose">M5 5l14 14M19 5L5 19</StreamGeometry>
+            <StreamGeometry x:Key="IconSearch">M8 3h6l4 4v6l-4 4H8l-4-4V7zM16 15l5 6</StreamGeometry>
+            <StreamGeometry x:Key="IconCheck">M3 12.5l6 6L21 6</StreamGeometry>
+            <StreamGeometry x:Key="IconShield">M12 3l8 3v7l-3 5-5 3-5-3-3-5V6z</StreamGeometry>
+            <StreamGeometry x:Key="IconBolt">M13 2L4 14h7l-1 8 10-12h-7z</StreamGeometry>
+            <StreamGeometry x:Key="IconGamepad">M6 6h12l4 5v8h-4l-3-3H9l-3 3H2v-8zM8 9v4M6 11h4M14.5 11h1.5M17.5 9H19</StreamGeometry>
+            <StreamGeometry x:Key="IconPackage">M4 7l8-4 8 4v10l-8 4-8-4zM4 7l8 4 8-4M12 11v10</StreamGeometry>
+            <StreamGeometry x:Key="IconCopy">M9 9h12v12H9zM5 15H3V3h12v2</StreamGeometry>
 
             <DataTemplate x:Key="WarningBanner" DataType="sys:String">
-                <Border Classes="banner">
+                <views:StepBorder Fill="{DynamicResource WarnBanner}" Padding="16,12">
                     <Grid ColumnDefinitions="Auto,*">
                         <Path Classes="icon warn" Data="{StaticResource IconWarning}" Margin="0,0,10,0" />
                         <TextBlock Grid.Column="1" Text="{Binding}" VerticalAlignment="Center" TextWrapping="Wrap" />
                     </Grid>
-                </Border>
+                </views:StepBorder>
             </DataTemplate>
         </ResourceDictionary>
     </Application.Resources>

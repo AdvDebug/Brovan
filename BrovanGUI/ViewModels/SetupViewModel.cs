@@ -152,7 +152,7 @@ namespace BrovanGUI.ViewModels
             private set => Set(ref WorkValue, value);
         }
 
-        public bool CanRunTool => BrovanFound && !Busy;
+        public bool CanRunTool => BrovanFound && !Busy && !Owner.ToolRunning;
         public bool CanInstallWindows => CanRunTool && LicenseAccepted;
 
         private void Reprobe()
@@ -163,6 +163,7 @@ namespace BrovanGUI.ViewModels
             Raise(nameof(HypervisorStatus));
             Raise(nameof(HypervisorDescription));
             Raise(nameof(HypervisorProblem));
+            _ = Owner.FindBrovan();
             Refresh();
 
             // A choice row keeps the availability it was built with.
@@ -197,7 +198,7 @@ namespace BrovanGUI.ViewModels
             RefreshCommands();
         }
 
-        private void RefreshCommands()
+        public void RefreshCommands()
         {
             Raise(nameof(CanRunTool));
             Raise(nameof(CanInstallWindows));
@@ -384,7 +385,7 @@ namespace BrovanGUI.ViewModels
         public OnboardingViewModel(MainViewModel Owner)
         {
             Setup = Owner.Setup;
-            FinishCommand = new RelayCommand(() => Owner.CurrentPageKind = Owner.BrovanExecutable == null ? PageKind.Setup : PageKind.Profile);
+            FinishCommand = new RelayCommand(() => Owner.CurrentPageKind = Owner.BrovanExecutable == null ? PageKind.Setup : PageKind.Library);
             AddProgramCommand = new RelayCommand(() =>
             {
                 FinishCommand.Execute(null);
@@ -401,10 +402,9 @@ namespace BrovanGUI.ViewModels
         public RelayCommand FinishCommand { get; }
         public RelayCommand AddProgramCommand { get; }
 
-        private bool FilesReady => Setup.HostIsWindows ? Setup.RegistryReady : Setup.SystemFilesReady;
+        public bool FilesReady => Setup.HostIsWindows ? Setup.RegistryReady : Setup.SystemFilesReady;
 
         public int RequiredDone => (Setup.BrovanFound ? 1 : 0) + (FilesReady ? 1 : 0);
-        public int RequiredCount => RequiredSteps;
         public bool EmulatorCurrent => !Setup.BrovanFound;
         public bool FilesCurrent => Setup.BrovanFound && !FilesReady;
         public bool DxvkActionable => Setup.BrovanFound && Setup.DxvkVersion == null && !Setup.InstallingDxvk;
@@ -444,7 +444,7 @@ namespace BrovanGUI.ViewModels
                 if (!FilesReady)
                     return Setup.HostIsWindows ? "Next: copy the Windows registry." : "Next: install the Windows system files.";
 
-                return ExtrasDone ? string.Empty : "The recommended extras are optional.";
+                return ExtrasDone ? string.Empty : "What is left below is optional.";
             }
         }
 

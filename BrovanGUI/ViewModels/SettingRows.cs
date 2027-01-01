@@ -61,7 +61,8 @@ namespace BrovanGUI.ViewModels
             this.Entry = Entry;
             this.Scope = Scope;
             Label = SettingLabels.Label(Entry.Key);
-            Help = Entry.Help;
+            Help = SettingLabels.ShortHelp(Entry.Key) ?? Entry.Help;
+            FullHelp = Help == Entry.Help ? null : Entry.Help;
             ResetCommand = new RelayCommand(() =>
             {
                 Scope.Set(Key, null);
@@ -74,6 +75,7 @@ namespace BrovanGUI.ViewModels
         public string Key => Entry.Key;
         public string Label { get; }
         public string Help { get; protected set; }
+        public string? FullHelp { get; }
         public RelayCommand ResetCommand { get; }
         protected bool Loading { get; private set; }
 
@@ -128,10 +130,12 @@ namespace BrovanGUI.ViewModels
             Choice[] Items = new Choice[Processors + 1];
             Items[0] = new Choice("0", "Automatic");
             for (int i = 1; i <= Processors; i++)
-                Items[i] = new Choice(i.ToString(CultureInfo.InvariantCulture), i == 1 ? "1 core" : i + " cores");
+                Items[i] = new Choice(i.ToString(CultureInfo.InvariantCulture), CoreText(i.ToString(CultureInfo.InvariantCulture)));
 
             return Items;
         }
+
+        protected static string CoreText(string Count) => Count == "1" ? "1 core" : Count + " cores";
 
         public static SettingRow Create(SettingEntry Entry, SettingsScope Scope, MainViewModel Owner)
         {
@@ -198,7 +202,7 @@ namespace BrovanGUI.ViewModels
             Choices = Items;
         }
 
-        public Choice[] Choices { get; }
+        public Choice[] Choices { get; private set; }
 
         public Choice? SelectedChoice
         {
@@ -221,7 +225,18 @@ namespace BrovanGUI.ViewModels
                 }
             }
 
-            SelectedChoice = Choices.Length != 0 ? Choices[0] : null;
+            if (Text.Trim().Length == 0)
+            {
+                SelectedChoice = Choices.Length != 0 ? Choices[0] : null;
+                return;
+            }
+
+            // A program still gets the stored value, for example more cores than this computer has.
+            string Label = Key == SettingLabels.CoresKey ? CoreText(Text.Trim()) : SettingLabels.ChoiceLabel(Key, Text.Trim());
+            Choice Stored = new Choice(Text.Trim(), Label + " (unavailable)", false);
+            Choices = Choices.Append(Stored).ToArray();
+            Raise(nameof(Choices));
+            SelectedChoice = Stored;
         }
     }
 
@@ -368,7 +383,6 @@ namespace BrovanGUI.ViewModels
         }
 
         public string Title { get; }
-        public string Heading => Title.ToUpperInvariant();
         public List<SettingRow> Rows { get; }
         public RelayCommand ResetAllCommand { get; }
         public RelayCommand ToggleCommand { get; }
@@ -429,12 +443,16 @@ namespace BrovanGUI.ViewModels
     {
         public const string CoresKey = "backend.cores";
 
+        private static bool OnArm => RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+
         private static readonly string[] CategoryOrder = { "backend", "graphics", "platform", "network", "input", "diagnostics" };
 
         // Keys with no meaning for a user to change.
         private static readonly string[] Hidden = { "backend.quick" };
 
-        private static readonly string[] Advanced = { "backend.guest-kernel", "backend.hooks", "jit.cache", "jit.cache-dir", "jit.stats", "log.silent" };
+        private static readonly string[] Advanced = OnArm
+            ? new[] { "backend.guest-kernel", "backend.hooks", "jit.cache", "jit.cache-dir", "jit.stats", "log.silent" }
+            : new[] { "backend.guest-kernel", "backend.hooks", "backend.contain", "backend.x87", "jit.cache", "jit.cache-dir", "jit.stats", "log.silent" };
 
         public static string? BackendNote(string Key, string Backend)
         {
@@ -464,6 +482,7 @@ namespace BrovanGUI.ViewModels
                 case "jit.stats": return "Print code cache statistics";
                 case "graphics.relax-vulkan": return "Relaxed Vulkan features";
                 case "graphics.render-scale": return "Render scale";
+                case "graphics.show-fps": return "Show FPS";
                 case "graphics.d3d": return "Direct3D";
                 case "platform.low-memory": return "Low memory mode";
                 case "net.mode": return "Network access";
@@ -476,6 +495,16 @@ namespace BrovanGUI.ViewModels
             return Tail.Length == 0 ? Key : char.ToUpperInvariant(Tail[0]) + Tail.Substring(1);
         }
 
+        public static string? ShortHelp(string Key) => Key switch
+        {
+            "backend.cores" => "How many threads of the program run at once.",
+            "backend.smp" => "Run several threads of the program at the same time.",
+            "backend.x87" => "How FEX computes old x87 floating point. Reduced is much faster, full keeps all 80 bits.",
+            "graphics.relax-vulkan" => "Some games need it to start, but may draw wrongly.",
+            "graphics.d3d" => "Who draws Direct3D 8 to 11. Auto picks for each program.",
+            _ => null,
+        };
+
         public static string ChoiceLabel(string Key, string Value)
         {
             switch (Key, Value)
@@ -483,6 +512,7 @@ namespace BrovanGUI.ViewModels
                 case ("backend.kind", "unicorn"): return "Unicorn (software)";
                 case ("backend.kind", "whp"): return "Windows Hypervisor";
                 case ("backend.kind", "kvm"): return "KVM hypervisor";
+                case ("backend.kind", "fex"): return "FEX";
                 case ("graphics.d3d", "dxvk"): return "DXVK";
                 case ("net.mode", "none"): return "Blocked";
                 case ("net.mode", "loopback"): return "This computer only";
@@ -501,7 +531,7 @@ namespace BrovanGUI.ViewModels
             {
                 "whp" => OperatingSystem.IsWindows() && HypervisorAvailable,
                 "kvm" => OperatingSystem.IsLinux() && HypervisorAvailable,
-                "fex" => OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64,
+                "fex" => OperatingSystem.IsLinux() && OnArm,
                 _ => true,
             };
         }

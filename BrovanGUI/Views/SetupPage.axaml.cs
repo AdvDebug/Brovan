@@ -7,6 +7,8 @@ namespace BrovanGUI.Views
         public SetupPage()
         {
             InitializeComponent();
+            ScrollRoom.Keep((Control)Scroller.Content!, 0);
+            ScrollRoom.Underline(Scroller, Bar);
         }
     }
 }

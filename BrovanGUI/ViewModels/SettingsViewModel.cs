@@ -50,9 +50,9 @@ namespace BrovanGUI.ViewModels
 
         public string ResetPrompt => Owner.Library.Defaults.Count switch
         {
-            0 => "Nothing on this page is changed from Brovan's defaults.",
-            1 => "Reset 1 changed setting to its default? Profile settings stay.",
-            int Count => "Reset " + Count + " changed settings to their defaults? Profile settings stay.",
+            0 => "No program default is changed.",
+            1 => "Reset 1 changed default? The settings of single programs stay.",
+            int Count => "Reset " + Count + " changed defaults? The settings of single programs stay.",
         };
 
         public string BackendWarning

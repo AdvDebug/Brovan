@@ -19,6 +19,7 @@ namespace BrovanGUI.Views
         Waiting,
         Repairing,
         Greeting,
+        Thinking,
     }
 
     public sealed class CompanionView : Control
@@ -76,6 +77,12 @@ namespace BrovanGUI.Views
                     Act.Run(6, 0, 150, 140, 90, 80, 480, 80, 480, 700),
                     Act.Run(4, 12, 80, 76, 80, 500, 105, 700),
                 },
+            },
+            new SceneData("BB thinks about it", 32, 36, 12,
+                Act.Run(6, 8, 480, 80, 480, 1400, 110))
+            {
+                Intro = Act.Run(6, 0, 150, 140, 90, 80),
+                Rest = Act.Blink(6, 11, 12),
             },
         };
 

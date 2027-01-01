@@ -92,6 +92,7 @@ namespace BrovanGUI.Views
             IsProblemProperty.Changed.AddClassHandler<StepCard>((Card, _) => Card.PseudoClasses.Set(":problem", Card.IsProblem));
             IsCurrentProperty.Changed.AddClassHandler<StepCard>((Card, _) => Card.PseudoClasses.Set(":current", Card.IsCurrent));
             IconProperty.Changed.AddClassHandler<StepCard>((Card, _) => Card.PseudoClasses.Set(":icon", Card.Icon != null));
+            DetailProperty.Changed.AddClassHandler<StepCard>((Card, _) => Card.PseudoClasses.Set(":detail", Card.Detail != null));
         }
 
         public string? Number

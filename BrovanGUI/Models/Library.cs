@@ -21,6 +21,7 @@ namespace BrovanGUI.Models
         public string WorkingDirectory { get; set; } = string.Empty;
         public Dictionary<string, string> Settings { get; set; } = new();
         public DateTime? LastLaunched { get; set; }
+        public string? Cover { get; set; }
         public List<RunRecord> Runs { get; set; } = new();
         public ProfileSource Source { get; set; }
         public string? InstalledBase { get; set; }
