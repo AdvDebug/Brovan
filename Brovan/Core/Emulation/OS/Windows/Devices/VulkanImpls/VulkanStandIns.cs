@@ -40,10 +40,12 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal const int TexelAlignmentBit = 1 << 24;
         private const int RobustImageBit = 1 << 25;
         internal const int RestrictedIndirectBit = 1 << 26;
+        private const int MinLodBit = 1 << 27;
+        private const int StorageImagesBit = 1 << 28;
         internal const int ShaderDataBits = InstanceBaseBit | TexelAlignmentBit;
 
         private const int RelocationBits = MultiViewportBit | ClipDistanceBit | CullDistanceBit;
-        private const int PipelineBits = RelocationBits | FillModeNonSolidBit | Maintenance5Bit | DepthClipEnableBit | ZeroDivisorBit;
+        private const int PipelineBits = RelocationBits | FillModeNonSolidBit | Maintenance5Bit | DepthClipEnableBit | ZeroDivisorBit | MinLodBit;
 
         private const string FeaturePrefix = "VkPhysicalDeviceFeatures.";
 
@@ -74,6 +76,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const string LoadStoreOpNoneKhr = "VK_KHR_load_store_op_none";
         private const string LoadStoreOpNoneExt = "VK_EXT_load_store_op_none";
         private const string RobustBufferAccess2Name = "robustBufferAccess2";
+        private const string StageStorageImagesName = "maxPerStageDescriptorStorageImages";
+
+        // The UAV slots of Direct3D 11.1 and 12.
+        private const uint StandInStageStorageImages = 64;
+        private const uint ForcedStageStorageImages = 8;
 
         private const int PipelineBindPointCompute = 1;
         private const uint QueryControlPrecise = 1;
@@ -191,6 +198,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly int LimitsColorAttachments = BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxColorAttachments"];
         private static readonly int LimitsUniformBuffersDynamic = BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxDescriptorSetUniformBuffersDynamic"];
         private static readonly int LimitsStorageBuffersDynamic = BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxDescriptorSetStorageBuffersDynamic"];
+        private static readonly int LimitsStageStorageImages = BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxPerStageDescriptorStorageImages"];
+        private static readonly int LimitsSetStorageImages = BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxDescriptorSetStorageImages"];
         private static readonly int LimitsPushConstantsSize = BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxPushConstantsSize"];
         private static readonly int LimitsBoundDescriptorSets = BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxBoundDescriptorSets"];
         private static readonly int LimitsViewports = BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxViewports"];
@@ -254,6 +263,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             *(int*)feedback = BrovVulkConstants.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT;
             BrovVulkApi.vkGetPhysicalDeviceProperties2(physicalDevice, (IntPtr)properties);
             gaps.ShaderDataRoom &= ShaderData.HasCapacity((IntPtr)indexing, gaps.MaxBoundDescriptorSets, true);
+            uint afterBind = *(uint*)(indexing + BrovVulkLayout.MemberOffset["VkPhysicalDeviceDescriptorIndexingProperties.maxPerStageDescriptorUpdateAfterBindStorageImages"]);
+            if (gaps.MaxStageStorageImages < StandInStageStorageImages && afterBind >= StandInStageStorageImages)
+                gaps.ImplementedBits |= StorageImagesBit;
             gaps.MaxPushDescriptors = *(uint*)(push + BrovVulkLayout.MemberOffset["VkPhysicalDevicePushDescriptorProperties.maxPushDescriptors"]);
             gaps.MaxInlineUniformBlockSize = *(uint*)(inlineBlocks + BrovVulkLayout.MemberOffset["VkPhysicalDeviceInlineUniformBlockProperties.maxInlineUniformBlockSize"]);
             gaps.MaxTransformFeedbackBuffers = *(uint*)(feedback + BrovVulkLayout.MemberOffset["VkPhysicalDeviceTransformFeedbackPropertiesEXT.maxTransformFeedbackBuffers"]);
@@ -297,6 +309,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             (OcclusionQueryPreciseBit, "occlusionQueryPrecise"),
             (MultiDrawIndirectBit, "multiDrawIndirect"),
             (SamplerAnisotropyBit, "samplerAnisotropy"),
+            (MinLodBit, "shaderResourceMinLod"),
         };
 
         private static readonly (int Bit, string Name)[] HostAbilities =
@@ -365,6 +378,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public uint MaxColorAttachments;
             public uint MaxUniformBuffersDynamic;
             public uint MaxStorageBuffersDynamic;
+            public uint MaxStageStorageImages;
             public uint MaxPushConstantsSize;
             public uint MaxPushDescriptors;
             public uint MaxInlineUniformBlockSize;
@@ -586,6 +600,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             gaps.MaxColorAttachments = *(uint*)(limits + LimitsColorAttachments);
             gaps.MaxUniformBuffersDynamic = *(uint*)(limits + LimitsUniformBuffersDynamic);
             gaps.MaxStorageBuffersDynamic = *(uint*)(limits + LimitsStorageBuffersDynamic);
+            gaps.MaxStageStorageImages = *(uint*)(limits + LimitsStageStorageImages);
+            if (Array.IndexOf(Forced, StageStorageImagesName) >= 0)
+                gaps.MaxStageStorageImages = Math.Min(gaps.MaxStageStorageImages, ForcedStageStorageImages);
             gaps.MaxPushConstantsSize = *(uint*)(limits + LimitsPushConstantsSize);
             gaps.MaxBoundDescriptorSets = *(uint*)(limits + LimitsBoundDescriptorSets);
             gaps.ShaderDataRoom = ShaderData.HasCapacity((IntPtr)limits, gaps.MaxBoundDescriptorSets, false);
@@ -744,6 +761,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 *(uint*)(properties + PropertiesLimits + BrovVulkLayout.MemberOffset["VkPhysicalDeviceLimits.maxTexelBufferElements"]) = gaps.MaxTexels;
             if ((gaps.ImplementedBits & SamplerAnisotropyBit) != 0)
                 *(float*)(properties + PropertiesLimits + LimitsSamplerAnisotropy) = 16f;
+            if ((gaps.ImplementedBits & StorageImagesBit) != 0)
+            {
+                *(uint*)(properties + PropertiesLimits + LimitsStageStorageImages) = StandInStageStorageImages;
+                uint* perSet = (uint*)(properties + PropertiesLimits + LimitsSetStorageImages);
+                *perSet = Math.Max(*perSet, StandInStageStorageImages);
+            }
         }
 
         internal static void Properties2(GenState st, IntPtr physicalDevice, IntPtr properties2)
@@ -1120,6 +1143,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                 implemented += (implemented.Length != 0 ? ", " : string.Empty) + VertexAttributeDivisor.ExtName;
             if ((gaps.ImplementedBits & TexelAlignmentBit) != 0)
                 implemented += (implemented.Length != 0 ? ", " : string.Empty) + "storageTexelBufferOffsetSingleTexelAlignment";
+            if ((gaps.ImplementedBits & StorageImagesBit) != 0)
+                implemented += (implemented.Length != 0 ? ", " : string.Empty) + StageStorageImagesName;
 
             if (implemented.Length != 0)
                 Utils.LogError("[VulkanImpls] standing in for: " + implemented + ".");
@@ -1474,6 +1499,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static void PatchShaderModule(GenState st, IntPtr device, IntPtr createInfo)
         {
             int bits = st.DeviceStandIns(device);
+            if ((bits & MinLodBit) != 0)
+                ShaderPatches.RemoveMinLod(st, createInfo);
             if ((bits & RelocationBits) != 0)
                 ShaderPatches.Relocate(st, device, createInfo, out _);
             if ((bits & ShaderDataBits) != 0 && *(ulong*)(createInfo + VkOffsets.ShaderModuleCodeSize) >
@@ -1549,6 +1576,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                         Maintenance5.FoldCreateFlags(info, VkOffsets.PipelineFlags);
                     Maintenance5.MaterializeModules(st, device, *(IntPtr*)(info + VkOffsets.PipelineStages), *(uint*)(info + VkOffsets.PipelineStageCount));
                 }
+                else if ((bits & MinLodBit) != 0)
+                    ShaderPatches.RemoveInlineMinLod(st, *(IntPtr*)(info + VkOffsets.PipelineStages), *(uint*)(info + VkOffsets.PipelineStageCount));
 
                 if ((bits & HostCpuDeviceBit) != 0)
                 {
@@ -1734,7 +1763,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static void PrepareComputePipelines(GenState st, IntPtr device, IntPtr createInfos, uint count, int stride)
         {
             int bits = st.DeviceStandIns(device);
-            if ((bits & (Maintenance5Bit | HostCpuDeviceBit | ShaderDataBits)) == 0 || createInfos == IntPtr.Zero || stride <= 0)
+            if ((bits & (Maintenance5Bit | MinLodBit | HostCpuDeviceBit | ShaderDataBits)) == 0 || createInfos == IntPtr.Zero || stride <= 0)
                 return;
             if ((bits & (HostCpuDeviceBit | ShaderDataBits)) != 0)
                 st.BeginPipelines(count);
@@ -1750,6 +1779,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                             Maintenance5.FoldCreateFlags(info, VkOffsets.ComputePipelineFlags);
                         Maintenance5.MaterializeModules(st, device, info + VkOffsets.ComputePipelineStage, 1);
                     }
+                    else if ((bits & MinLodBit) != 0)
+                        ShaderPatches.RemoveInlineMinLod(st, info + VkOffsets.ComputePipelineStage, 1);
                     if ((bits & TexelAlignmentBit) != 0)
                         ShaderPatches.PrepareData(st, device, bits, (int)i, *(IntPtr*)(info + VkOffsets.ComputePipelineLayout),
                             info + VkOffsets.ComputePipelineStage, 1, null);
@@ -1853,14 +1884,22 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void PrepareStagePipelines(GenState st, IntPtr device, IntPtr createInfos, uint count, int stride, int flagsOffset, int stagesOffset, int stageCountOffset)
         {
-            if ((st.DeviceStandIns(device) & Maintenance5Bit) == 0 || createInfos == IntPtr.Zero || stride <= 0)
+            int bits = st.DeviceStandIns(device);
+            if ((bits & (Maintenance5Bit | MinLodBit)) == 0 || createInfos == IntPtr.Zero || stride <= 0)
                 return;
 
             for (uint i = 0; i < count; i++)
             {
                 IntPtr info = createInfos + (int)(i * (uint)stride);
+                IntPtr stages = *(IntPtr*)(info + stagesOffset);
+                uint stageCount = *(uint*)(info + stageCountOffset);
+                if ((bits & Maintenance5Bit) == 0)
+                {
+                    ShaderPatches.RemoveInlineMinLod(st, stages, stageCount);
+                    continue;
+                }
                 Maintenance5.FoldCreateFlags(info, flagsOffset);
-                Maintenance5.MaterializeModules(st, device, *(IntPtr*)(info + stagesOffset), *(uint*)(info + stageCountOffset));
+                Maintenance5.MaterializeModules(st, device, stages, stageCount);
             }
         }
 

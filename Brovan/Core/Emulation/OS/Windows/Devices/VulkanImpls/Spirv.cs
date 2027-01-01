@@ -1,9 +1,30 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using Brovan.Core.Settings;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
+    internal abstract class SpirvRewriter
+    {
+        protected const uint MostIds = 0x3FFFFF;
+
+        protected readonly List<uint> _annotations = new(), _globals = new(), _body = new();
+        protected uint _next;
+
+        protected bool HasRoom(uint ids) => _body.Count <= MemoryBudget.VulkanRetainedBytes / 8 && _next <= MostIds - ids;
+
+        protected uint[] Finish(List<uint> head, ReadOnlySpan<uint> declarations)
+        {
+            head[3] = _next;
+            head.AddRange(_annotations);
+            head.AddRange(declarations);
+            head.AddRange(_globals);
+            head.AddRange(_body);
+            return head.ToArray();
+        }
+    }
+
     internal enum SpirvTypeKind
     {
         Float,
@@ -114,17 +135,32 @@ namespace Brovan.Core.Emulation.OS.Windows
         public const int OpCompositeInsert = 82;
         public const int OpCopyObject = 83;
         public const int OpSampledImage = 86;
+        public const int OpImageSampleImplicitLod = 87;
+        public const int OpImageSampleExplicitLod = 88;
+        public const int OpImageSampleDrefImplicitLod = 89;
+        public const int OpImageSampleDrefExplicitLod = 90;
+        public const int OpImageSampleProjImplicitLod = 91;
+        public const int OpImageSampleProjDrefImplicitLod = 93;
+        public const int OpImageSampleProjDrefExplicitLod = 94;
         public const int OpImageFetch = 95;
         public const int OpImageRead = 98;
         public const int OpImageWrite = 99;
         public const int OpImage = 100;
+        public const int OpImageQuerySizeLod = 103;
         public const int OpImageQuerySize = 104;
+        public const int OpImageQueryLod = 105;
+        public const int OpConvertUToF = 112;
         public const int OpConvertPtrToU = 117;
         public const int OpConvertUToPtr = 120;
         public const int OpBitcast = 124;
         public const int OpIAdd = 128;
+        public const int OpFAdd = 129;
         public const int OpISub = 130;
+        public const int OpFSub = 131;
         public const int OpIMul = 132;
+        public const int OpFMul = 133;
+        public const int OpFDiv = 136;
+        public const int OpVectorTimesScalar = 142;
         public const int OpLogicalOr = 166;
         public const int OpLogicalAnd = 167;
         public const int OpSelect = 169;
@@ -132,8 +168,11 @@ namespace Brovan.Core.Emulation.OS.Windows
         public const int OpULessThan = 176;
         public const int OpULessThanEqual = 178;
         public const int OpFOrdLessThan = 184;
+        public const int OpFOrdGreaterThanEqual = 190;
         public const int OpShiftRightLogical = 194;
         public const int OpBitwiseAnd = 199;
+        public const int OpDPdx = 207;
+        public const int OpDPdy = 208;
         public const int OpEmitVertex = 218;
         public const int OpEndPrimitive = 219;
         public const int OpAtomicStore = 228;
@@ -146,6 +185,10 @@ namespace Brovan.Core.Emulation.OS.Windows
         public const int OpKill = 252;
         public const int OpReturn = 253;
         public const int OpReturnValue = 254;
+        public const int OpImageSparseSampleImplicitLod = 305;
+        public const int OpImageSparseSampleExplicitLod = 306;
+        public const int OpImageSparseSampleDrefImplicitLod = 307;
+        public const int OpImageSparseSampleDrefExplicitLod = 308;
         public const int OpImageSparseFetch = 313;
         public const int OpNoLine = 317;
         public const int OpAtomicFlagTestAndSet = 318;
@@ -243,12 +286,15 @@ namespace Brovan.Core.Emulation.OS.Windows
         public const uint CapabilityGeometryPointSize = 24;
         public const uint CapabilityClipDistance = 32;
         public const uint CapabilityCullDistance = 33;
+        public const uint CapabilityMinLod = 42;
+        public const uint CapabilityImageQuery = 50;
         public const uint CapabilityMultiViewport = 57;
         public const uint CapabilityShaderViewportIndex = 70;
         public const uint CapabilityUntypedPointersKHR = 4473;
         public const uint CapabilityShaderViewportIndexLayerEXT = 5254;
         public const uint CapabilityPhysicalStorageBufferAddresses = 5347;
 
+        public const uint DimCube = 3;
         public const uint DimBuffer = 5;
         public const uint DimSubpassData = 6;
 

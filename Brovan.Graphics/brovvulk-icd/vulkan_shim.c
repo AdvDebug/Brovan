@@ -1225,6 +1225,40 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorSetLayout(VkDevice device, VkDescr
     ReleaseSRWLockExclusive(&bvk_desc_lock);
 }
 
+// Vulkan lets a set allocation try more than its pool names. A driver can count a mutable descriptor once for each type that the pool leaves open.
+static VkResult bvk_create_pool_of_one_type(VkDevice device, const VkDescriptorPoolCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDescriptorPool *pDescriptorPool)
+{
+    static const VkDescriptorType named = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    int open = 0;
+    if (!(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT) || !pCreateInfo->pPoolSizes)
+        return VK_ERROR_FRAGMENTATION;
+    for (const VkBaseInStructure* s = (const VkBaseInStructure*)pCreateInfo->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT)
+            return VK_ERROR_FRAGMENTATION;
+
+    VkMutableDescriptorTypeListEXT* lists = (VkMutableDescriptorTypeListEXT*)calloc(pCreateInfo->poolSizeCount ? pCreateInfo->poolSizeCount : 1, sizeof(*lists));
+    if (!lists)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < pCreateInfo->poolSizeCount; i++)
+        if (pCreateInfo->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+        {
+            lists[i].descriptorTypeCount = 1;
+            lists[i].pDescriptorTypes = &named;
+            open = 1;
+        }
+
+    VkResult r = VK_ERROR_FRAGMENTATION;
+    if (open)
+    {
+        VkMutableDescriptorTypeCreateInfoEXT types = { VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT, pCreateInfo->pNext, pCreateInfo->poolSizeCount, lists };
+        VkDescriptorPoolCreateInfo info = *pCreateInfo;
+        info.pNext = &types;
+        r = bvk_gen_vkCreateDescriptorPool(device, &info, pAllocator, pDescriptorPool);
+    }
+    free(lists);
+    return r;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkDescriptorPool *pDescriptorPool)
 {
     bvk_pool_rec* pool = pCreateInfo && pDescriptorPool ? (bvk_pool_rec*)calloc(1, sizeof(bvk_pool_rec)) : NULL;
@@ -1277,6 +1311,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(VkDevice device, const VkD
     }
     if (!pool->extra)
         r = bvk_gen_vkCreateDescriptorPool(device, pCreateInfo, pAllocator, pDescriptorPool);
+    if (r == VK_ERROR_FRAGMENTATION)
+        r = bvk_create_pool_of_one_type(device, pCreateInfo, pAllocator, pDescriptorPool);
 
     AcquireSRWLockExclusive(&bvk_desc_lock);
     if (slot && r >= 0 && bvk_map_put_reserved(&bvk_pools, (uint32_t)(uintptr_t)*pDescriptorPool, pool))

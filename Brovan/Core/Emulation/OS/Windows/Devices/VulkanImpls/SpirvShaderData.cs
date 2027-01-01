@@ -1,23 +1,21 @@
 using System;
 using System.Collections.Generic;
-using Brovan.Core.Settings;
 using static Brovan.Core.Emulation.OS.Windows.Spirv;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
-    internal sealed class SpirvShaderData
+    internal sealed class SpirvShaderData : SpirvRewriter
     {
         private readonly record struct Source(uint Variable, uint Index);
         private readonly Dictionary<uint, uint> _sets = new(), _bindings = new(), _types = new(), _constants = new(), _tables = new();
         private readonly Dictionary<uint, Source> _sources = new();
         private readonly HashSet<uint> _texelValues = new();
         private readonly HashSet<uint> _builtIns = new(), _texels = new(), _ints = new();
-        private readonly List<uint> _annotations = new(), _globals = new(), _body = new();
-        private uint _next, _uint, _bool, _element, _pointer, _slot, _storage;
+        private uint _uint, _bool, _element, _pointer, _slot, _storage;
 
         internal static uint[]? Rewrite(uint[] code, GenState st, IntPtr layout, uint slot, bool vertex, bool texels, ref uint tables, ref bool usesBase)
         {
-            if (code.Length < 5 || code[0] != Magic || code[3] == 0 || code[3] > 0x3FFFFF)
+            if (code.Length < 5 || code[0] != Magic || code[3] == 0 || code[3] > MostIds)
                 throw new InvalidOperationException("BrovVulk: invalid shader header.");
             bool relevant = false;
             for (int i = 5; i < code.Length;)
@@ -91,7 +89,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 int op = (int)(code[i] & 65535);
                 ReadOnlySpan<uint> row = code.AsSpan(i, (int)(code[i] >> 16));
-                if (_body.Count > MemoryBudget.VulkanRetainedBytes / 8 || _next > 0x3FFFFF - 32)
+                if (!HasRoom(32))
                     throw new InvalidOperationException("BrovVulk: shader translation limit.");
                 if (op == OpLoad && row.Length >= 4 && _builtIns.Contains(row[3]))
                 {
@@ -158,7 +156,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return null;
             List<uint> result = new();
             result.AddRange(code.AsSpan(0, 5));
-            result[3] = _next;
             for (int i = 5; i < declarations; i += (int)(code[i] >> 16))
             {
                 int size = (int)(code[i] >> 16);
@@ -172,11 +169,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                     result.AddRange(_tables.Values);
                 }
             }
-            result.AddRange(_annotations);
-            result.AddRange(code.AsSpan(declarations, functions - declarations));
-            result.AddRange(_globals);
-            result.AddRange(_body);
-            return result.ToArray();
+            return Finish(result, code.AsSpan(declarations, functions - declarations));
         }
 
         private void CopyResult(ReadOnlySpan<uint> row, uint result)

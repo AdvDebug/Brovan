@@ -24,6 +24,45 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static bool ReportedLeft;
         private static bool ReportedPrologue;
         private static bool ReportedAttached;
+        private static bool ReportedMinLod;
+
+        internal static void RemoveMinLod(GenState st, IntPtr createInfo)
+        {
+            ulong size = *(ulong*)(createInfo + VkOffsets.ShaderModuleCodeSize);
+            uint* words = *(uint**)(createInfo + VkOffsets.ShaderModuleCode);
+            if (words == null || size < 20 || (size & 3) != 0 || size > int.MaxValue)
+                return;
+
+            ReadOnlySpan<uint> code = new ReadOnlySpan<uint>(words, (int)(size / 4));
+            if (!SpirvMinLod.Uses(code))
+                return;
+
+            uint[]? without = SpirvMinLod.Rewrite(code);
+            if (without == null)
+            {
+                if (!ReportedMinLod)
+                {
+                    ReportedMinLod = true;
+                    Utils.LogError("[VulkanImpls] shaderResourceMinLod: a shader clamps the level in a way that has no translation, it is left as it is.");
+                }
+                return;
+            }
+
+            IntPtr copy = st.Alloc(BrovVulkGenStruct.CheckedBytes((uint)without.Length, sizeof(uint)));
+            without.AsSpan().CopyTo(new Span<uint>((void*)copy, without.Length));
+            *(IntPtr*)(createInfo + VkOffsets.ShaderModuleCode) = copy;
+            *(ulong*)(createInfo + VkOffsets.ShaderModuleCodeSize) = (ulong)without.Length * 4;
+        }
+
+        internal static void RemoveInlineMinLod(GenState st, IntPtr stages, uint count)
+        {
+            for (uint i = 0; stages != IntPtr.Zero && i < count; i++)
+            {
+                IntPtr inline = InlineModule(stages + (int)(i * (uint)VkOffsets.StageSize));
+                if (inline != IntPtr.Zero)
+                    RemoveMinLod(st, inline);
+            }
+        }
 
         internal static void Relocate(GenState st, IntPtr device, IntPtr createInfo, out SpirvModuleInfo info)
         {
