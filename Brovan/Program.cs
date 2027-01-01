@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Net;
 using Brovan.Core.Emulation;
+using Brovan.Core.Emulation.OS.Windows;
 using Brovan.Core.Helpers;
 using Brovan.Core.Helpers.WindowsImage;
 using Brovan.Core.Settings;
@@ -87,6 +88,7 @@ namespace Brovan
             Console.WriteLine("  -h, --help        Show this help");
             Console.WriteLine("  --list-installed <base>         Print the Windows guest's installed-program catalog as JSON.");
             Console.WriteLine("  --installed-fingerprint <base>  Print the catalog fingerprint as JSON.");
+            Console.WriteLine("  --direct3d-state  Print what Direct3D 12 programs get on this computer's graphics card as JSON.");
             Console.WriteLine("  -s, --silent      Run the emulator in silent mode, which only shows std output coming from the emulated program.");
             Console.WriteLine("  -c, --command     Execute commands directly, seperated by ';'.");
             Console.WriteLine("  --net=<mode>      Set host networking policy: none, loopback (default), full");
@@ -121,6 +123,9 @@ namespace Brovan
             Console.WriteLine("  --set graphics.d3d=<auto|dxvk|windows>");
             Console.WriteLine("                    Where Direct3D 8 to 11 comes from when DXVK is installed. Auto picks per program:");
             Console.WriteLine("                    Windows for programs that use Direct2D or DirectComposition, DXVK otherwise.");
+            Console.WriteLine("  --set graphics.d3d12=<auto|on|off>");
+            Console.WriteLine("                    Whether the program gets Direct3D 12 when VKD3D is installed. Auto turns it on");
+            Console.WriteLine("                    for a program that asked for it twice and ended without showing anything.");
             Console.WriteLine("  --install-windows Extract the system libraries, registry hives and the other C:\\Windows files");
             Console.WriteLine("                    Brovan needs from the Windows installation media given by --windows-iso, then");
             Console.WriteLine("                    the Visual C++ runtimes, then exit.");
@@ -340,6 +345,14 @@ namespace Brovan
             if (args[0] == "--version")
             {
                 Console.Out.WriteLine(DiagnosticLog.BuildDisplay);
+                return;
+            }
+
+            if (args[0] == "--direct3d-state")
+            {
+                DiagnosticLog.BeginTool(args[0]);
+                NativeLibraryResolver.Register();
+                Console.Out.Write(Direct3D12Support.StateJson());
                 return;
             }
 

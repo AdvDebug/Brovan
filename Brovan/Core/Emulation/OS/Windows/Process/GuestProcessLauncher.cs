@@ -1637,6 +1637,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (Direct3DRuntimeChoice.Requested != Direct3DRuntime.Auto)
                 Arguments.Add($"--set=graphics.d3d={Direct3DRuntimeChoice.Requested.ToString().ToLowerInvariant()}");
 
+            if (Direct3DRuntimeChoice.Requested12 != Direct3D12Use.Auto)
+                Arguments.Add($"--set=graphics.d3d12={Direct3DRuntimeChoice.Requested12.ToString().ToLowerInvariant()}");
+
             if (!Instance.Settings.PipelineCache)
                 Arguments.Add("--no-pipeline-cache");
 

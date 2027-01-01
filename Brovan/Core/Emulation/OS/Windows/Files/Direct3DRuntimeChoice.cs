@@ -20,6 +20,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         private const int ConfirmingLaunches = 2;
         private const long RecordJobBytes = 4096;
 
+        private const uint UmdVersionDirect3D12 = 3;
+
+        // d3d12.dll loads it for the first device, so a program that only imports Direct3D 12 does not map it.
+        private const string Direct3D12Core = "d3d12core.dll";
+
+        private const string RunFact = "direct3d12";
+        private const string UsedFact = "on";
+
         private enum Source
         {
             None,
@@ -54,6 +62,13 @@ namespace Brovan.Core.Emulation.OS.Windows
             Windows,
         }
 
+        private enum Direct3D12Need : byte
+        {
+            Unknown,
+            Needed,
+            Useless,
+        }
+
         private struct PickRecord
         {
             public string Path;
@@ -68,6 +83,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             public Conflict Pending;
             public int Owner;
             public long OwnerStart;
+            public Direct3D12Need Direct3D12;
+            public int Direct3D12Count;
 
             public readonly bool Mixed => DxvkWrong && WindowsWrong;
         }
@@ -91,11 +108,20 @@ namespace Brovan.Core.Emulation.OS.Windows
             internal uint ExitStatus;
             internal int Ended;
             internal bool HadCandidate;
+            internal readonly FrameStats Frames;
+            internal GeneralHelper.IO.SystemCopyChoice Dxvk;
+            internal GeneralHelper.IO.SystemCopyChoice Vkd3d;
+            internal int Asked12;
+            internal int Used12;
+            internal int EndedItself;
+            internal bool Counts12;
+            internal string Lacks12;
 
-            internal Launch(PickRecord Program, bool Recordable)
+            internal Launch(PickRecord Program, bool Recordable, FrameStats Frames)
             {
                 this.Program = Program;
                 this.Recordable = Recordable;
+                this.Frames = Frames;
                 using Process Self = Process.GetCurrentProcess();
                 OwnerId = Self.Id;
                 OwnerStart = StartTicks(Self);
@@ -111,6 +137,12 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
 
             internal bool Owns(PickRecord Record) => Record.Owner == OwnerId && Record.OwnerStart == OwnerStart;
+
+            internal bool Drew => Frames.MillisecondsSinceFrame != long.MaxValue;
+
+            internal bool Has12 => Vkd3d?.UsesSystemCopies == false;
+
+            internal bool FailedWithout12 => !Has12 && Volatile.Read(ref Asked12) != 0 && Volatile.Read(ref EndedItself) != 0 && !Drew;
         }
 
         private static readonly ProgramRecordStore<PickRecord> Records = new ProgramRecordStore<PickRecord>(
@@ -119,19 +151,16 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static Direct3DRuntime Requested;
 
+        internal static Direct3D12Use Requested12;
+
         private static Launch Current;
 
         internal static void Begin(BinaryEmulator Instance, bool Packaged)
         {
             Volatile.Write(ref Current, null);
 
-            HashSet<string> Names = RuntimeSetImporter.ReadInstalledNames(AppContext.BaseDirectory, RuntimeSet.Dxvk);
-            if (Names == null)
-            {
-                if (RuntimeSetImporter.HasVersion(AppContext.BaseDirectory, RuntimeSet.Dxvk))
-                    Utils.LogError("[-] DXVK is installed without dxvk.files, so its DLLs in VirtualFS System32 load in every process. Run --install-dxvk to write the list.");
-                return;
-            }
+            HashSet<string> Names = ReadNames(RuntimeSet.Dxvk);
+            HashSet<string> Names12 = ReadNames(RuntimeSet.Vkd3d);
 
             PickRecord Program = new PickRecord
             {
@@ -140,21 +169,82 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Stamp = Instance._binary.PE.FileHeader.TimeDateStamp,
                 ImageSize = (uint)Instance._binary.PE.SizeOfImage,
             };
-            Launch Run = new Launch(Program, !IsSystemImage(Instance.GuestImagePath));
+            Launch Run = new Launch(Program, !IsSystemImage(Instance.GuestImagePath), Instance.Frames);
             Volatile.Write(ref Current, Run);
 
+            string Missing = Names != null ? FindMissingFile(RuntimeSet.Dxvk, Names, Instance.IsX86Guest) : null;
+            bool OwnLoader = Names != null && HasOwnVulkanLoader(Instance.GuestImagePath);
+            string Problem = Names == null ? "DXVK is not installed" : Missing != null ? $"DXVK incomplete: {Missing} missing"
+                : Requested == Direct3DRuntime.Windows ? "graphics.d3d is windows" : Requested == Direct3DRuntime.Auto && OwnLoader ? "the program has a vulkan-1.dll of its own" : null;
+            bool TurnedOn12 = false;
+            if (Names12 != null)
+                TurnedOn12 = MakeDirect3D12Choice(Run, Names12, Problem, Instance.IsX86Guest);
+            else if (Requested12 == Direct3D12Use.On)
+                Report12(false, "VKD3D is not installed");
+            if (Names != null)
+                MakeDxvkChoice(Instance, Run, Names, Missing, Packaged, OwnLoader, TurnedOn12);
+            if ((Names == null || Names12 == null && Problem == null) && Requested != Direct3DRuntime.Windows && Requested12 != Direct3D12Use.Off)
+                Run.Lacks12 = "missing";
+
+            WindowsFileStream.InvalidateGuestPathCache();
+            GeneralHelper.IO.SystemCopies = Array.FindAll(new[] { Run.Dxvk, Run.Vkd3d }, Choice => Choice != null);
+        }
+
+        private static HashSet<string> ReadNames(RuntimeSet Set)
+        {
+            HashSet<string> Names = RuntimeSetImporter.ReadInstalledNames(AppContext.BaseDirectory, Set);
+            if (Names == null && RuntimeSetImporter.HasVersion(AppContext.BaseDirectory, Set))
+                Utils.LogError($"[-] {Set.Title} is installed without {Set.NamesFile}, so its DLLs in VirtualFS System32 load in every process. Run --install-graphics={Set.Key} to write the list.");
+            return Names;
+        }
+
+        private static bool MakeDirect3D12Choice(Launch Run, HashSet<string> Names, string Problem, bool X86)
+        {
+            Run.Vkd3d = new GeneralHelper.IO.SystemCopyChoice(Names, () => Run.Dxvk.Freeze(), UseSystem => Report12(!UseSystem, UseSystem ? "Direct3D comes from Windows" : "learned"));
+            if (Problem == null && FindMissingFile(RuntimeSet.Vkd3d, Names, X86) is string Missing)
+                Problem = $"VKD3D incomplete: {Missing} missing";
+
+            Run.Lacks12 = Problem == null ? "needed" : null;
+            Run.Counts12 = Problem == null && Requested12 == Direct3D12Use.Auto && Run.Recordable;
+            string Off = Problem ?? (Requested12 == Direct3D12Use.Off ? "graphics.d3d12" : null);
+            if (Off == null && Requested12 == Direct3D12Use.Auto)
+            {
+                Direct3D12Need Need = Run.Recordable && Records.TryGet(Run.Program, out PickRecord Stored) && SameImage(Run, Stored) ? Stored.Direct3D12 : Direct3D12Need.Unknown;
+                if (Need != Direct3D12Need.Needed)
+                    Off = Need == Direct3D12Need.Useless ? "this program failed with it too" : "this program did not need it so far";
+            }
+
+            if (Off != null)
+            {
+                Run.Vkd3d.TryDecide(true);
+                Report12(false, Off);
+                return false;
+            }
+
+            if (Requested12 != Direct3D12Use.On)
+                return false;
+
+            Run.Vkd3d.TryDecide(false);
+            Report12(true, "graphics.d3d12");
+            return true;
+        }
+
+        private static void MakeDxvkChoice(BinaryEmulator Instance, Launch Run, HashSet<string> Names, string Missing, bool Packaged, bool OwnLoader, bool TurnedOn12)
+        {
             GeneralHelper.IO.SystemCopyChoice Choice = new GeneralHelper.IO.SystemCopyChoice(Names, () => DecideAtFirstLoad(Run), UseSystem =>
                 Report(UseSystem, Run.MarkerName != null ? $"first load, {Run.MarkerName} mapped" : "first load"));
 
-            string Missing = FindMissingDxvkName(Names, Instance.IsX86Guest);
+            Run.Dxvk = Choice;
             if (Missing != null && Requested == Direct3DRuntime.Dxvk)
                 Utils.PrintHighlight($"[*] Direct3D: DXVK incomplete: {Missing} missing; DXVK as graphics.d3d asks.");
 
             if (Requested != Direct3DRuntime.Auto)
                 Decide(Run, Choice, Requested == Direct3DRuntime.Windows, Source.Setting, "graphics.d3d");
+            else if (TurnedOn12)
+                Decide(Run, Choice, false, Source.Setting, "graphics.d3d12 needs it");
             else if (Missing != null)
                 Decide(Run, Choice, true, Source.Incomplete, $"DXVK incomplete: {Missing} missing");
-            else if (HasOwnVulkanLoader(Instance.GuestImagePath))
+            else if (OwnLoader)
                 Decide(Run, Choice, true, Source.OwnVulkanLoader, "vulkan-1.dll next to the image");
             else if (TryFindImportedMarker(Instance._binary.Location, Instance.GuestImagePath, out string Marker) && Marker == Composition)
                 Decide(Run, Choice, true, Source.ImportsComposition, $"imports {Marker}");
@@ -164,19 +254,19 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Decide(Run, Choice, true, Source.Packaged, "packaged");
             else if (Marker != null)
                 Decide(Run, Choice, true, Source.Imports, $"imports {Marker}");
-
-            WindowsFileStream.InvalidateGuestPathCache();
-            GeneralHelper.IO.SystemCopies = Choice;
         }
 
         internal static void NoteImageMapped(WinSysHelper WinHelper, string GuestPath)
         {
             Launch Run = Volatile.Read(ref Current);
-            GeneralHelper.IO.SystemCopyChoice Choice = GeneralHelper.IO.SystemCopies;
-            if (Run == null || Choice == null || string.IsNullOrEmpty(GuestPath))
+            GeneralHelper.IO.SystemCopyChoice Choice = Run?.Dxvk;
+            if (Choice == null || string.IsNullOrEmpty(GuestPath))
                 return;
 
             string Name = GeneralHelper.IO.GetWindowsFileName(GuestPath);
+            if (Run.Has12 && string.Equals(Name, Direct3D12Core, StringComparison.OrdinalIgnoreCase) && Interlocked.Exchange(ref Run.Used12, 1) == 0)
+                WinHelper.HostJobs.TryStart(new UsedJob(), RecordJobBytes);
+
             foreach (string Marker in Markers)
             {
                 if (!string.Equals(Name, Marker, StringComparison.OrdinalIgnoreCase))
@@ -192,14 +282,23 @@ namespace Brovan.Core.Emulation.OS.Windows
         }
 
         // A launch on the wrong runtime is often killed, so the first hardware ask is stored at once as pending.
-        internal static void NoteHardwareAsked(WinSysHelper WinHelper)
+        internal static void NoteHardwareAsked(WinSysHelper WinHelper, uint UmdVersion)
         {
             Launch Run = Volatile.Read(ref Current);
-            if (Run == null || Volatile.Read(ref Run.MarkerMapped) != 0)
+            if (Run == null)
+                return;
+
+            if (UmdVersion == UmdVersionDirect3D12)
+            {
+                Volatile.Write(ref Run.Asked12, 1);
+                return;
+            }
+
+            if (Volatile.Read(ref Run.MarkerMapped) != 0)
                 return;
 
             Volatile.Write(ref Run.HardwareAsked, 1);
-            if (GeneralHelper.IO.SystemCopies?.UsesSystemCopies != true || !Run.Counted || Volatile.Read(ref Run.WarpDevice) != 0 ||
+            if (Run.Dxvk?.UsesSystemCopies != true || !Run.Counted || Volatile.Read(ref Run.WarpDevice) != 0 ||
                 Interlocked.CompareExchange(ref Run.PendingWritten, 1, 0) != 0)
                 return;
 
@@ -212,7 +311,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static void NoteAccessViolation(WinSysHelper WinHelper, ulong Address)
         {
             Launch Run = Volatile.Read(ref Current);
-            if (Run == null || Volatile.Read(ref Run.MarkerMapped) == 0 || GeneralHelper.IO.SystemCopies?.UsesSystemCopies != false || !Run.Counted)
+            if (Run == null || Volatile.Read(ref Run.MarkerMapped) == 0 || Run.Dxvk?.UsesSystemCopies != false || !Run.Counted)
                 return;
 
             WinModule Module = BinaryEmulator.FindModuleContaining(WinHelper, Address);
@@ -248,12 +347,23 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Volatile.Write(ref Run.ExitStatus, Status);
         }
 
+        // Not for a program that another process or the user ends.
+        internal static void NoteOwnExit()
+        {
+            if (Volatile.Read(ref Current) is Launch Run)
+                Volatile.Write(ref Run.EndedItself, 1);
+        }
+
         // With no lock held, after the guest ended.
         internal static void OnGuestEnded()
         {
             Launch Run = Volatile.Read(ref Current);
-            GeneralHelper.IO.SystemCopyChoice Choice = GeneralHelper.IO.SystemCopies;
-            if (Run == null || Choice?.UsesSystemCopies is not bool UsesSystem)
+            if (Run == null)
+                return;
+
+            LearnDirect3D12(Run);
+            DiagnosticLog.Note(RunFact, Volatile.Read(ref Run.Used12) != 0 ? UsedFact : Run.FailedWithout12 ? Run.Lacks12 : null);
+            if (Run.Dxvk?.UsesSystemCopies is not bool UsesSystem)
                 return;
 
             Volatile.Write(ref Run.Ended, 1);
@@ -284,6 +394,36 @@ namespace Brovan.Core.Emulation.OS.Windows
             }
         }
 
+        // A program that can do without Direct3D 12 asks for it too, but then it shows something.
+        private static void LearnDirect3D12(Launch Run)
+        {
+            if (!Run.Counts12 || Volatile.Read(ref Run.EndedItself) == 0 || Run.Dxvk.UsesSystemCopies != false)
+                return;
+
+            if (!Run.Has12 && Volatile.Read(ref Run.Asked12) == 0)
+                return;
+
+            Direct3D12Need Says = Run.FailedWithout12 ? Direct3D12Need.Needed
+                : Run.Has12 && !Run.Drew && Volatile.Read(ref Run.ExitStatus) != 0 ? Direct3D12Need.Useless : Direct3D12Need.Unknown;
+            Records.Change(Run.Program, Stored =>
+            {
+                bool Known = Stored is PickRecord Found && SameImage(Run, Found);
+                PickRecord Record = Known ? Stored.Value : Run.Program;
+                if (Record.Direct3D12 == Direct3D12Need.Useless || Says == Direct3D12Need.Unknown && Record.Direct3D12Count == 0)
+                    return null;
+
+                Record.Direct3D12Count = Says == Direct3D12Need.Unknown ? 0 : Record.Direct3D12Count + 1;
+                if (Record.Direct3D12Count >= ConfirmingLaunches)
+                {
+                    Record.Direct3D12 = Says;
+                    Record.Direct3D12Count = 0;
+                    Utils.PrintHighlight(Says == Direct3D12Need.Needed ? "[*] Direct3D 12: this program needs it, so the next launch has it."
+                        : "[*] Direct3D 12: this program fails with it too, so the next launch goes without.");
+                }
+                return Record;
+            });
+        }
+
         private static void Raise(Launch Run, WinSysHelper WinHelper, Conflict Kind, string Why)
         {
             if (!Run.Counted)
@@ -306,6 +446,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             Volatile.Write(ref Run.RaisedWritten, 1);
             if (!WinHelper.HostJobs.TryStart(new RecordJob(Run, Kind), RecordJobBytes))
                 Volatile.Write(ref Run.RaisedWritten, 0);
+        }
+
+        // A fault in the host's graphics driver ends Brovan without an end of the guest.
+        private sealed class UsedJob : HostJob
+        {
+            internal override Task RunAsync(CancellationToken Token)
+            {
+                DiagnosticLog.Note(RunFact, UsedFact);
+                return Task.CompletedTask;
+            }
         }
 
         private sealed class RecordJob : HostJob
@@ -535,6 +685,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Owner = (int)Owner,
                 OwnerStart = OwnerStart,
             };
+
+            // A file of an older build has no such fields.
+            if (TryGetNumber(Item, "direct3D12", out uint Need) && Need <= (uint)Direct3D12Need.Useless && TryGetNumber(Item, "direct3D12Count", out uint Launches) && Launches < ConfirmingLaunches)
+                (Record.Direct3D12, Record.Direct3D12Count) = ((Direct3D12Need)Need, (int)Launches);
             return true;
         }
 
@@ -568,6 +722,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             Writer.WriteNumber("pending", (byte)Item.Pending);
             Writer.WriteNumber("owner", Item.Owner);
             Writer.WriteNumber("ownerStart", Item.OwnerStart);
+            Writer.WriteNumber("direct3D12", (byte)Item.Direct3D12);
+            Writer.WriteNumber("direct3D12Count", Item.Direct3D12Count);
         }
 
         private static bool DecideAtFirstLoad(Launch Run)
@@ -586,9 +742,14 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static void Report(bool UseSystem, string Reason) =>
             Utils.PrintHighlight($"[*] Direct3D: {(UseSystem ? "Windows" : "DXVK")} ({Reason})");
 
-        // A name with a Windows copy and no DXVK copy would mix the two runtimes in one process.
-        private static string FindMissingDxvkName(HashSet<string> Names, bool Wow64)
+        private static void Report12(bool On, string Reason) => Utils.PrintHighlight($"[*] Direct3D 12: {(On ? "VKD3D" : "off")} ({Reason})");
+
+        // A name with a Windows copy and no copy of the set would mix the two runtimes in one process.
+        private static string FindMissingFile(RuntimeSet Set, HashSet<string> Names, bool Wow64)
         {
+            if (!RuntimeSetImporter.HasVersion(AppContext.BaseDirectory, Set))
+                return Set.VersionFile;
+
             string Folder = Wow64 ? @"C:\Windows\SysWOW64\" : @"C:\Windows\System32\";
             foreach (string Name in Names)
             {

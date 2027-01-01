@@ -56,6 +56,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if ((Instance.Settings.Flags & LogFlags.Important) != 0)
                 Instance.TriggerEventMessage($"[{(ExitCode == 0 ? '+' : '!')}] Process asked to be terminated with exit code 0x{ExitCode:X}", LogFlags.Important);
 
+            Direct3DRuntimeChoice.NoteOwnExit();
             Instance.WinHelper.OwnProcess.Exiting = true;
             NtTerminateJobObject.CloseJobsOfExitingProcess(Instance);
             Utils.SetGuestExitCode(Guests.WindowsGuest.PublishExit(Instance, ExitCode));

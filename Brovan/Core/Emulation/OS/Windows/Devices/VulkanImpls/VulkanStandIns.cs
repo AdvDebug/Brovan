@@ -836,7 +836,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             return holder == physicalDevice;
         }
 
-        internal static IntPtr PickDisplayDevice(IntPtr instance)
+        internal static IntPtr PickDisplayDevice(IntPtr instance) => PickDevice(instance, Win32k.Win32kDxgk.Display.Identity?.DeviceUuid);
+
+        internal static IntPtr PickDevice(IntPtr instance, byte[]? published)
         {
             uint count = MaxPhysicalDevices;
             IntPtr* devices = stackalloc IntPtr[MaxPhysicalDevices];
@@ -844,7 +846,6 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return IntPtr.Zero;
 
             count = Math.Min(count, MaxPhysicalDevices);
-            byte[]? published = Win32k.Win32kDxgk.Display.Identity?.DeviceUuid;
             Span<int> types = stackalloc int[(int)count];
             Span<uint> versions = stackalloc uint[(int)count];
             for (int i = 0; i < count; i++)

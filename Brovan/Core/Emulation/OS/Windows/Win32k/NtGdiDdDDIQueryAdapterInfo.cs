@@ -95,9 +95,6 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             if (Type == QueryRegistry)
                 return QueryDriverRegistry(Instance, Adapter, DataPtr, Size);
 
-            if (Type == UmDriverName && Adapter.Kind == DxgkAdapterKind.Display)
-                Direct3DRuntimeChoice.NoteHardwareAsked(Instance.WinHelper);
-
             if (Size == 0 || Size > DriverDescriptionSize)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
 
@@ -108,6 +105,9 @@ namespace Brovan.Core.Emulation.OS.Windows.Win32k
             Span<byte> Data = Instance.WinHelper.ReadMemorySpan(DataPtr, Size);
             if (Data.IsEmpty)
                 return NTSTATUS.STATUS_INVALID_PARAMETER;
+
+            if (Type == UmDriverName && Adapter.Kind == DxgkAdapterKind.Display && Data.Length >= sizeof(uint))
+                Direct3DRuntimeChoice.NoteHardwareAsked(Instance.WinHelper, BinaryPrimitives.ReadUInt32LittleEndian(Data));
 
             NTSTATUS Status = Answer(Instance, Adapter, Identity, Type, Data, out int Written);
             if (Status != NTSTATUS.STATUS_SUCCESS)

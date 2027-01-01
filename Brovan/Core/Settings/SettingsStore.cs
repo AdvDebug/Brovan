@@ -120,6 +120,7 @@ namespace Brovan.Core.Settings
             UnicornCodeCache.PrintStats = Settings.JitCacheStats;
             VulkanStandIns.Relax = Settings.RelaxVulkan;
             Direct3DRuntimeChoice.Requested = Settings.Direct3D;
+            Direct3DRuntimeChoice.Requested12 = Settings.Direct3D12;
             GuiThreadManager.ShowFrameBadge = Settings.ShowFps && !AndroidHost.IsActive;
             HostFrameHint.Enabled = Settings.FrameHint;
 

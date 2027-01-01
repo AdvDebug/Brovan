@@ -28,6 +28,7 @@ namespace Brovan.Core.Helpers
         public string Guest { get; set; }
         public string Image { get; set; }
         public bool Running { get; set; }
+        public string Direct3D12 { get; set; }
         public RunOutcomeRecord Outcome { get; set; }
     }
 
@@ -94,6 +95,7 @@ namespace Brovan.Core.Helpers
                     Build = DisplayBuild(Facts.GetValueOrDefault("brovan")),
                     Guest = Facts.GetValueOrDefault("guest"),
                     Image = Facts.GetValueOrDefault("image"),
+                    Direct3D12 = Facts.GetValueOrDefault("direct3d12"),
                     Outcome = Facts.TryGetValue("end", out string Kind) ? new RunOutcomeRecord
                     {
                         Kind = Kind,

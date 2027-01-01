@@ -1638,7 +1638,8 @@ namespace Brovan
                 set => t_wow64FileRedirect = value ? (byte)1 : (byte)2;
             }
 
-            internal static SystemCopyChoice SystemCopies;
+            // A name belongs to one of them.
+            internal static SystemCopyChoice[] SystemCopies;
 
             // Made once per process, at start or at the first guest open of one of its names.
             internal sealed class SystemCopyChoice
@@ -1670,24 +1671,19 @@ namespace Brovan
                 internal bool TryDecide(bool UseSystem) =>
                     Interlocked.CompareExchange(ref State, UseSystem ? SystemFiles : VirtualCopies, Undecided) == Undecided;
 
-                internal bool ReadsSystemCopy(ReadOnlySpan<char> Name, bool Freeze)
+                internal bool Covers(ReadOnlySpan<char> Name) => Names.GetAlternateLookup<ReadOnlySpan<char>>().Contains(Name);
+
+                // Answers with the state that won, which another thread can have set.
+                internal bool Freeze()
                 {
-                    if (!Names.GetAlternateLookup<ReadOnlySpan<char>>().Contains(Name))
-                        return false;
-
-                    int Now = Volatile.Read(ref State);
-                    if (Now == Undecided)
+                    if (Volatile.Read(ref State) == Undecided)
                     {
-                        if (!Freeze)
-                            return false;
-
                         bool UseSystem = DecideSystem();
                         if (TryDecide(UseSystem))
                             Decided(UseSystem);
-                        Now = Volatile.Read(ref State);
                     }
 
-                    return Now == SystemFiles;
+                    return Volatile.Read(ref State) == SystemFiles;
                 }
             }
 
@@ -3066,15 +3062,21 @@ namespace Brovan
 
             private static bool ReadsSystemCopy(string WinPath, bool Freeze)
             {
-                SystemCopyChoice Choice = SystemCopies;
-                if (Choice == null)
+                SystemCopyChoice[] Choices = SystemCopies;
+                if (Choices == null)
                     return false;
 
                 int Separator = WinPath.LastIndexOf('\\');
-                if (Separator <= 0)
+                if (Separator <= 0 || !IsSystemDirectory(WinPath.AsSpan(0, Separator)))
                     return false;
 
-                return IsSystemDirectory(WinPath.AsSpan(0, Separator)) && Choice.ReadsSystemCopy(WinPath.AsSpan(Separator + 1), Freeze);
+                foreach (SystemCopyChoice Choice in Choices)
+                {
+                    if (Choice.Covers(WinPath.AsSpan(Separator + 1)))
+                        return Freeze ? Choice.Freeze() : Choice.UsesSystemCopies == true;
+                }
+
+                return false;
             }
 
             internal static bool IsSystemDirectory(ReadOnlySpan<char> Folder) =>

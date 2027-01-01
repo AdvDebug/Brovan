@@ -41,6 +41,13 @@ namespace Brovan.Core.Settings
         Windows,
     }
 
+    public enum Direct3D12Use
+    {
+        Auto,
+        On,
+        Off,
+    }
+
     [AttributeUsage(AttributeTargets.Property)]
     public sealed class SettingAttribute : Attribute
     {
@@ -165,6 +172,10 @@ namespace Brovan.Core.Settings
         [Setting("graphics.d3d", SettingCategory.Graphics,
             Help = "Where Direct3D 8 to 11 comes from when DXVK is installed. Auto picks per program: Windows for programs that use Direct2D or DirectComposition, DXVK otherwise. Windows draws Direct3D in software.")]
         public Direct3DRuntime Direct3D { get; set; }
+
+        [Setting("graphics.d3d12", SettingCategory.Graphics,
+            Help = "Whether the program gets Direct3D 12 when VKD3D is installed. Auto turns it on for a program that asked for it twice and ended without showing anything.")]
+        public Direct3D12Use Direct3D12 { get; set; }
 
         [Setting("graphics.render-scale", SettingCategory.Graphics, Cli = "--render-scale", Min = 0.25, Max = 1.0,
             Platforms = SettingPlatforms.Android,
