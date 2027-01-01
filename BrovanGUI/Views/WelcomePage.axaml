@@ -17,8 +17,10 @@
             <Panel>
                 <Rectangle Classes="dash" StrokeThickness="1.5" StrokeDashArray="4,3" RadiusX="10" RadiusY="10" />
                 <StackPanel HorizontalAlignment="Center" Margin="0,18,0,16">
-                    <ContentControl ContentTemplate="{StaticResource SpeechBubble}" Content="Got a game for me?" HorizontalAlignment="Center" />
-                    <views:CompanionView Scene="Waiting" HorizontalAlignment="Center" Margin="0,2,0,12" />
+                    <StackPanel HorizontalAlignment="Center">
+                        <ContentControl ContentTemplate="{StaticResource SpeechBubble}" Content="{Binding #Robot.Line}" HorizontalAlignment="Left" Margin="42,0,0,0" />
+                        <views:CompanionView x:Name="Robot" Scene="Waiting" Offered="{Binding $parent[Window].((vm:MainViewModel)DataContext).FileOffered}" Margin="0,2,0,12" />
+                    </StackPanel>
                     <TextBlock Text="Drop a program here" FontSize="14" HorizontalAlignment="Center" />
                     <TextBlock Text="A Windows .exe or a Linux program" FontSize="12" Foreground="{DynamicResource TextTertiary}" HorizontalAlignment="Center" Margin="0,4,0,0" />
                 </StackPanel>

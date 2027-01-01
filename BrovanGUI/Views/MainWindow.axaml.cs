@@ -43,7 +43,9 @@ namespace BrovanGUI.Views
             DataContext = ViewModel;
             ViewModel.Output.PropertyChanged += OutputPropertyChanged;
 
+            AddHandler(DragDrop.DragEnterEvent, DragOver);
             AddHandler(DragDrop.DragOverEvent, DragOver);
+            AddHandler(DragDrop.DragLeaveEvent, (_, _) => ViewModel.FileOffered = false);
             AddHandler(DragDrop.DropEvent, Drop);
             ProfileList.DoubleTapped += ProfileDoubleTapped;
             AddHandler(KeyDownEvent, ShortcutKeyDown, RoutingStrategies.Tunnel);
@@ -280,13 +282,15 @@ namespace BrovanGUI.Views
             ViewModel.Output.SaveLayout();
         }
 
-        private static void DragOver(object? Sender, DragEventArgs Event)
+        private void DragOver(object? Sender, DragEventArgs Event)
         {
-            Event.DragEffects = Event.DataTransfer.Contains(DataFormat.File) ? DragDropEffects.Copy : DragDropEffects.None;
+            ViewModel.FileOffered = Event.DataTransfer.Contains(DataFormat.File);
+            Event.DragEffects = ViewModel.FileOffered ? DragDropEffects.Copy : DragDropEffects.None;
         }
 
         private void Drop(object? Sender, DragEventArgs Event)
         {
+            ViewModel.FileOffered = false;
             IStorageItem[]? Items = Event.DataTransfer.TryGetFiles();
             if (Items == null)
                 return;

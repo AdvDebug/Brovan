@@ -210,6 +210,7 @@ namespace BrovanGUI.ViewModels
         private static readonly TimeSpan StarPause = TimeSpan.FromDays(7);
         private const int MaxStarRefusals = 2;
         private bool RanWell;
+        private bool Offered;
 
         public bool Companion
         {
@@ -223,6 +224,12 @@ namespace BrovanGUI.ViewModels
                 Raise();
                 Save();
             }
+        }
+
+        public bool FileOffered
+        {
+            get => Offered;
+            set => Set(ref Offered, value);
         }
 
         public Season? TakeCard()

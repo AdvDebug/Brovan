@@ -75,7 +75,7 @@
                 <Grid ColumnDefinitions="Auto,*">
                     <Panel Margin="0,0,22,0" VerticalAlignment="Center">
                         <Panel IsVisible="{Binding $parent[Window].((vm:MainViewModel)DataContext).Companion}">
-                            <views:CompanionView Scene="Greeting" IsVisible="{Binding Setup.Work, Converter={x:Static ObjectConverters.IsNull}}" />
+                            <views:CompanionView Scene="Greeting" StepsDone="{Binding RequiredDone}" IsVisible="{Binding Setup.Work, Converter={x:Static ObjectConverters.IsNull}}" />
                             <Image Source="/Assets/brovan.ico" Width="56" Height="56" RenderOptions.BitmapInterpolationMode="HighQuality"
                                    IsVisible="{Binding Setup.Work, Converter={x:Static ObjectConverters.IsNotNull}}" />
                         </Panel>
