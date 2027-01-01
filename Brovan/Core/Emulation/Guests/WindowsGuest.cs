@@ -1525,8 +1525,7 @@ namespace Brovan.Core.Emulation.Guests
                             : (int)Registers.UC_X86_REG_RCX);
                         Instance.TriggerEventMessage($"[!] The Emulated Program asked to Fast-Fail at 0x{Instance.ReadRegister(Instance.IPRegister):X} with code {FailCode}.", LogFlags.General);
                     }
-                    Instance.MarkGuestEnded();
-                    Instance.StopEmulation();
+                    NtTerminateProcess.TerminateCurrentProcess(Instance, (uint)NTSTATUS.STATUS_STACK_BUFFER_OVERRUN);
                     return true;
                 case 0x2C:
                     Instance.WriteRegister(Instance.IPRegister, Instance.ReadRegister(Instance.IPRegister) - IntInstructionLength);
