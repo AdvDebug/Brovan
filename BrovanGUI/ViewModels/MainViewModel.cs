@@ -104,7 +104,7 @@ namespace BrovanGUI.ViewModels
                     RefreshLibrary();
             };
             AddProfileCommand = new AsyncCommand(AddProfile, ReportError);
-            Accounts = new StoreAccounts(() => InheritedValue(BrovanHost.LowMemoryKey));
+            Accounts = new StoreAccounts(Array.ConvertAll(StoreKind.All, Kind => Kind.Id), () => InheritedValue(BrovanHost.LowMemoryKey));
             Stores = Array.ConvertAll(StoreKind.All, Kind => new StoreViewModel(this, Accounts, Kind));
             Home = new LibraryViewModel(this);
             ApplyingCatalog = true;

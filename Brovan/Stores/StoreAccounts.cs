@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 
@@ -14,15 +15,56 @@ namespace Brovan.Stores
         // A store's entry is written only under that store's StoreCommands lock; Live reads without it.
         private static readonly ConcurrentDictionary<string, StoreSession> Sessions = new();
 
-        // Ops run synchronously on their caller's thread, so each op sees only its own rotation.
-        [ThreadStatic]
-        private static StoreSession _rotated;
+        private static readonly object RecordGate = new();
+        private static readonly Dictionary<string, string> Unsent = new();
+        private static readonly Dictionary<string, string> Newest = new();
 
-        public static StoreSession TakeRotated()
+        public static string TakeUnsent(string store)
         {
-            StoreSession rotated = _rotated;
-            _rotated = null;
-            return rotated;
+            lock (RecordGate)
+                return Unsent.Remove(store, out string record) ? record : null;
+        }
+
+        public static bool HasUnsent
+        {
+            get
+            {
+                lock (RecordGate)
+                    return Unsent.Count != 0;
+            }
+        }
+
+        public static KeyValuePair<string, string>[] TakeAllUnsent()
+        {
+            lock (RecordGate)
+            {
+                KeyValuePair<string, string>[] records = Unsent.ToArray();
+                Unsent.Clear();
+                return records;
+            }
+        }
+
+        public static string NewestRecord(string store)
+        {
+            lock (RecordGate)
+                return Newest.GetValueOrDefault(store);
+        }
+
+        // The host can hold an older record than the one a refresh here gave.
+        public static void Learn(string store, string record)
+        {
+            lock (RecordGate)
+                Newest.TryAdd(store, record);
+        }
+
+        private static void Renew(string store, StoreSession session)
+        {
+            string record = WriteRecord(session);
+            lock (RecordGate)
+            {
+                Newest[store] = record;
+                Unsent[store] = record;
+            }
         }
 
         public static string AccountOf(string record) => ReadRecord(record)?.AccountId;
@@ -31,7 +73,7 @@ namespace Brovan.Stores
         {
             Replace(client, session);
             StoreDownloads.ForgetPrepared(client.Id);
-            _rotated = session;
+            Renew(client.Id, session);
         }
 
         private static void Replace(IStoreClient client, StoreSession session)
@@ -81,7 +123,7 @@ namespace Brovan.Stores
 
             Replace(client, refreshed);
             if (WriteRecord(refreshed) != record)
-                _rotated = refreshed;
+                Renew(client.Id, refreshed);
             changed = true;
             return refreshed;
         }
@@ -101,6 +143,11 @@ namespace Brovan.Stores
         public static void SignOut(IStoreClient client, string record)
         {
             StoreSession saved = ReadRecord(record);
+            lock (RecordGate)
+            {
+                Newest.Remove(client.Id);
+                Unsent.Remove(client.Id);
+            }
             Sessions.TryRemove(client.Id, out StoreSession live);
             StoreSession current = live != null && (saved == null || live.AccountId == saved.AccountId) ? live : saved;
             if (current != null)

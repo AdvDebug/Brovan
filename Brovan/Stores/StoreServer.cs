@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Brovan.Core.Helpers;
@@ -10,6 +12,7 @@ using Brovan.Core.Helpers;
 namespace Brovan.Stores
 {
     // A request is {"call":7,"request":{...}} on one line, its answer {"call":7,"reply":{...}} on one line, in any order.
+    // Any answer can carry "records":{"epic":"..."}, the sign-ins that a store has renewed since the last answer.
     internal static class StoreServer
     {
         private const int StopMilliseconds = 2000;
@@ -33,14 +36,30 @@ namespace Brovan.Stores
                 }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             }
 
+            StoreQueue.StopCurrent();
             StoreDownloads.Stop(null);
 
             // An open answer can hold a new sign-in whose old one the store has already retired.
             open.Signal();
             open.Wait(AnswerMilliseconds);
+            StoreQueue.JoinCurrent(AnswerMilliseconds);
+            if (StoreAccounts.HasUnsent)
+                Send(output, gate, -1, "{\"ok\":true}");
 
             // The journal of the folder resumes a download that does not stop in time.
-            StoreDownloads.StopAndWait(StopMilliseconds);
+            StoreDownloads.Wait(StopMilliseconds);
+        }
+
+        private static string Records()
+        {
+            KeyValuePair<string, string>[] unsent = StoreAccounts.TakeAllUnsent();
+            if (unsent.Length == 0)
+                return "";
+
+            JsonObject records = new();
+            foreach ((string store, string record) in unsent)
+                records[store] = record;
+            return ",\"records\":" + records.ToJsonString();
         }
 
         private static void Answer(string line, TextWriter output, object gate)
@@ -52,7 +71,7 @@ namespace Brovan.Stores
                 using JsonDocument document = JsonDocument.Parse(line);
                 JsonElement root = document.RootElement;
                 call = root.GetProperty("call").GetInt64();
-                reply = StoreCommands.Execute(root.GetProperty("request").GetRawText());
+                reply = StoreCommands.Execute(root.GetProperty("request").GetRawText(), false);
             }
             catch (Exception failure)
             {
@@ -61,11 +80,17 @@ namespace Brovan.Stores
                 reply = "{\"ok\":false,\"error\":\"failed\",\"message\":\"" + failure.GetType().Name + "\"}";
             }
 
+            Send(output, gate, call, reply);
+        }
+
+        private static void Send(TextWriter output, object gate, long call, string reply)
+        {
             lock (gate)
             {
                 try
                 {
-                    output.Write("{\"call\":" + call.ToString(CultureInfo.InvariantCulture) + ",\"reply\":" + reply + "}\n");
+                    // Taken with the lock held, so an older sign-in cannot follow a newer one.
+                    output.Write("{\"call\":" + call.ToString(CultureInfo.InvariantCulture) + Records() + ",\"reply\":" + reply + "}\n");
                     output.Flush();
                 }
                 catch (IOException)

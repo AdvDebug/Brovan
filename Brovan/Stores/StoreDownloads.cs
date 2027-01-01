@@ -183,13 +183,12 @@ namespace Brovan.Stores
             }
         }
 
-        public static void StopAndWait(int milliseconds)
+        public static bool Wait(int milliseconds)
         {
             Task work;
             lock (Gate)
-                work = _current is { State: DownloadState.Running } job ? job.Work : null;
-            Stop(null);
-            work?.Wait(milliseconds);
+                work = _current?.Work;
+            return work == null || work.Wait(milliseconds);
         }
 
         public static DownloadStatus Status()

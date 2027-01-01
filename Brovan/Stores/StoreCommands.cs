@@ -29,7 +29,10 @@ namespace Brovan.Stores
         // The player waits for it after pressing Play.
         private const int ClientUpdateWaitMs = 5_000;
 
-        public static string Execute(string requestJson)
+        public static string Execute(string requestJson) => Execute(requestJson, true);
+
+        // Without the record in the reply, the caller sends it by TakeAllUnsent.
+        internal static string Execute(string requestJson, bool withRecord)
         {
             JsonDocument document;
             try
@@ -46,6 +49,8 @@ namespace Brovan.Stores
                 if (request.ValueKind != JsonValueKind.Object)
                     return Failure(StoreFailure.Failed, "Expected a request object.");
                 string op = Text(request, "op");
+                if (op != null && op.StartsWith("queue", StringComparison.Ordinal))
+                    return Queue(op, request);
                 if (op == "installStatus")
                     return InstallStatus();
                 if (op == "installStop")
@@ -105,32 +110,72 @@ namespace Brovan.Stores
                     return Failure(failure.Kind, failure.Message);
                 }
                 lock (Gates[store.Id])
-                    return ExecuteLocked(store, op, request);
+                    return ExecuteLocked(store, op, request, withRecord);
             }
         }
 
-        private static string ExecuteLocked(IStoreClient client, string op, JsonElement request)
+        private static string ExecuteLocked(IStoreClient client, string op, JsonElement request, bool withRecord)
         {
-            if (Enum.TryParse(Text(request, "lowMemory"), true, out MemoryProfile profile) && Enum.IsDefined(profile))
-            {
-                lock (ProfileGate)
-                {
-                    if (profile != MemoryBudget.Profile)
-                        MemoryBudget.Profile = profile;
-                }
-            }
-            StoreAccounts.TakeRotated();
+            TakeMemoryProfile(request);
             string reply = Dispatch(client, op, request);
-            StoreSession rotated = StoreAccounts.TakeRotated();
-            return rotated == null ? reply : WithRecord(reply, rotated);
+            return withRecord && StoreAccounts.TakeUnsent(client.Id) is { } record ? WithRecord(reply, record) : reply;
         }
 
         // Return rotated credentials even when the operation fails.
-        private static string WithRecord(string reply, StoreSession session)
+        private static string WithRecord(string reply, string record)
         {
             JsonObject node = JsonNode.Parse(reply).AsObject();
-            node["record"] = StoreAccounts.WriteRecord(session);
+            node["record"] = record;
             return node.ToJsonString();
+        }
+
+        private static void TakeMemoryProfile(JsonElement request)
+        {
+            if (!Enum.TryParse(Text(request, "lowMemory"), true, out MemoryProfile profile) || !Enum.IsDefined(profile))
+                return;
+            lock (ProfileGate)
+            {
+                if (profile != MemoryBudget.Profile)
+                    MemoryBudget.Profile = profile;
+            }
+        }
+
+        private static string Queue(string op, JsonElement request)
+        {
+            TakeMemoryProfile(request);
+            try
+            {
+                if (op == "queueOpen")
+                {
+                    if (request.TryGetProperty("records", out JsonElement records) && records.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (JsonProperty record in records.EnumerateObject())
+                        {
+                            if (Clients.ContainsKey(record.Name) && record.Value.ValueKind == JsonValueKind.String)
+                                StoreAccounts.Learn(record.Name, record.Value.GetString());
+                        }
+                    }
+                    string directory = CacheDirectory(request);
+                    StoreQueue.Open(directory, (store, operation, work) =>
+                    {
+                        work["store"] = store;
+                        work["op"] = operation;
+                        work["dir"] = directory;
+                        work["record"] = store == null ? null : StoreAccounts.NewestRecord(store);
+                        return JsonNode.Parse(Execute(work.ToJsonString(), false)).AsObject();
+                    });
+                    return Reply();
+                }
+                return StoreQueue.Current.Execute(op, request);
+            }
+            catch (StoreException failure)
+            {
+                return Failure(failure.Kind, failure.Message);
+            }
+            catch (Exception failure) when (IsOperationFailure(failure))
+            {
+                return Failure(StoreFailure.Failed, failure.GetType().Name);
+            }
         }
 
         private static IStoreClient Client(JsonElement request) =>

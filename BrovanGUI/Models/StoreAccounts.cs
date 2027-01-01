@@ -18,7 +18,30 @@ namespace BrovanGUI.Models
 
         private readonly Func<string> LowMemory;
 
-        public StoreAccounts(Func<string> LowMemory) => this.LowMemory = LowMemory;
+        private readonly HashSet<string> Unsaved = new HashSet<string>();
+
+        public StoreAccounts(string[] Stores, Func<string> LowMemory)
+        {
+            this.LowMemory = LowMemory;
+            Service.Renewed += (Store, Fresh) =>
+            {
+                if (Keep(Store, Fresh))
+                    Unsaved.Remove(Store);
+                else
+                    Unsaved.Add(Store);
+            };
+            Service.Opening = () =>
+            {
+                JsonObject Kept = new JsonObject();
+                foreach (string Store in Stores)
+                {
+                    if (Record(Store) is string Text)
+                        Kept[Store] = Text;
+                }
+
+                return new JsonObject { ["op"] = "queueOpen", ["dir"] = Directory, ["records"] = Kept, ["lowMemory"] = LowMemory() };
+            };
+        }
 
         public StoreService Service { get; } = new StoreService();
 
@@ -64,7 +87,10 @@ namespace BrovanGUI.Models
         public Task Leave(TimeSpan Limit)
         {
             Leaving = true;
-            return Task.WhenAny(Task.WhenAll(Open), Task.Delay(Limit));
+            List<Task> Left = new List<Task>(Open);
+            if (Service.IsRunning)
+                Left.Add(Service.Call(new JsonObject { ["op"] = "queueClose" }));
+            return Task.WhenAny(Task.WhenAll(Left), Task.Delay(Limit));
         }
 
         public async Task<JsonObject> Call(string Store, string Operation, JsonObject? Request = null)
@@ -102,15 +128,11 @@ namespace BrovanGUI.Models
                     Request["record"] = Used;
 
                 JsonObject Reply = await CallWithoutAccount(Store, Operation, Request);
-                if (Reply.Text("record") is { Length: > 0 } Fresh)
+                if (Reply.Ok() && (Operation == "signIn" || Reply.Text("state") == "done") && Unsaved.Remove(Store))
                 {
-                    Reply.Remove("record");
-                    if (!Keep(Store, Fresh) && (Operation == "signIn" || Reply.Text("state") == "done"))
-                    {
-                        await CallWithoutAccount(Store, "signOut", new JsonObject { ["record"] = Fresh });
-                        Forget(Store);
-                        return StoreReply.Failure("failed", "The sign-in could not be saved.");
-                    }
+                    await CallWithoutAccount(Store, "signOut", new JsonObject { ["record"] = Record(Store) });
+                    Forget(Store);
+                    return StoreReply.Failure("failed", "The sign-in could not be saved.");
                 }
 
                 if (Operation == "signOut" || Used != null && Reply.Text("error") == "signedOut")
