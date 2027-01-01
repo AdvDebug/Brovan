@@ -27,7 +27,7 @@
     </PropertyGroup>
 
     <ItemGroup>
-        <PackageReference Include="Iced" Version="1.22.0" />
+        <PackageReference Include="Iced" Version="1.23.0" />
     </ItemGroup>
 
     <ItemGroup>
