@@ -57,7 +57,7 @@ namespace BrovanGUI.Views
             InstalledPoll.Tick += (_, _) => _ = ViewModel.SampleInstalledCatalog(IsVisible && WindowState != WindowState.Minimized);
             Opened += (_, _) =>
             {
-                BrovanHost.EnterEfficiencyMode();
+                BrovanHost.SetInFront(IsActive);
                 InstalledPoll.Start();
                 _ = ViewModel.SampleInstalledCatalog(true, true);
             };
@@ -72,7 +72,10 @@ namespace BrovanGUI.Views
             PropertyChanged += (_, Event) =>
             {
                 if (Event.Property == IsActiveProperty)
+                {
+                    BrovanHost.SetInFront(IsActive);
                     OfferCard();
+                }
                 else if (Event.Property == ClientSizeProperty)
                     FitWidth();
             };

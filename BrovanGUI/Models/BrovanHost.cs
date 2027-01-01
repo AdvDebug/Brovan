@@ -563,18 +563,28 @@ namespace BrovanGUI.Models
             return Builder.ToString();
         }
 
+        private static bool? InFront;
+
         // EcoQoS and the priority class are both inherited, so the emulator is put back to the defaults
         // after it starts. Linux has no equivalent an unprivileged process can undo for its children.
-        public static void EnterEfficiencyMode()
+        public static void SetInFront(bool Front)
         {
-            if (!OperatingSystem.IsWindows())
+            if (!OperatingSystem.IsWindows() || InFront == Front)
                 return;
+
+            // The clock of the drawn frames is a sleep loop, and without this a sleep ends only every 15.6 ms.
+            if (Front)
+                timeBeginPeriod(1);
+            else if (InFront == true)
+                timeEndPeriod(1);
+            InFront = Front;
 
             try
             {
                 using Process Self = Process.GetCurrentProcess();
-                Self.PriorityClass = ProcessPriorityClass.BelowNormal;
-                SetPowerThrottling(Self.Handle, PowerThrottlingExecutionSpeed, PowerThrottlingExecutionSpeed);
+                Self.PriorityClass = Front ? ProcessPriorityClass.Normal : ProcessPriorityClass.BelowNormal;
+                uint Slow = Front ? 0 : PowerThrottlingExecutionSpeed;
+                SetPowerThrottling(Self.Handle, Slow, Slow);
             }
             catch (Exception)
             {
@@ -595,6 +605,12 @@ namespace BrovanGUI.Models
             {
             }
         }
+
+        [DllImport("winmm.dll")]
+        private static extern uint timeBeginPeriod(uint Milliseconds);
+
+        [DllImport("winmm.dll")]
+        private static extern uint timeEndPeriod(uint Milliseconds);
 
         private const int ProcessPowerThrottling = 4;
         private const uint PowerThrottlingCurrentVersion = 1;
