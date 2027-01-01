@@ -17,7 +17,7 @@
                             <views:Dissolve Side="Left" Width="36" HorizontalAlignment="Left" Fill="{DynamicResource BgCard}" />
                         </Panel>
                         <StackPanel Margin="26,22,20,22" VerticalAlignment="Center">
-                            <TextBlock Classes="title" Text="{Binding Name}" FontSize="28" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Classes="title" Text="{Binding Name}" FontSize="28" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" />
                             <TextBlock Classes="soft" Classes.failtext="{Binding EndedBadly}" Classes.accenttext="{Binding IsRunning}" Text="{Binding LastSentence}" Margin="0,4,0,18" TextWrapping="Wrap" />
                             <StackPanel Orientation="Horizontal" Spacing="10">
                                 <Button Theme="{StaticResource KeyButton}" Classes="launch" AutomationProperties.Name="Launch" Command="{Binding LaunchCommand}" IsVisible="{Binding CanLaunch}">
@@ -39,7 +39,7 @@
                     <Grid ColumnDefinitions="Auto,*,Auto" Margin="24" IsVisible="{Binding !HasHero}">
                         <views:CoverView Cover="{Binding Cover}" Icon="{Binding Icon}" Tint="{Binding Tint}" Initial="{Binding Initial}" Ratio="1" Width="76" />
                         <StackPanel Grid.Column="1" Margin="20,0" VerticalAlignment="Center">
-                            <TextBlock Classes="title" Text="{Binding Name}" FontSize="20" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Classes="title" Text="{Binding Name}" FontSize="20" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" />
                             <TextBlock Classes="soft" Classes.failtext="{Binding EndedBadly}" Classes.accenttext="{Binding IsRunning}" Text="{Binding LastSentence}" Margin="0,3,0,0" TextTrimming="CharacterEllipsis" />
                         </StackPanel>
                         <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">

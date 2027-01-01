@@ -1,3 +1,4 @@
+using System.Globalization;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
@@ -228,8 +229,8 @@ namespace BrovanGUI.ViewModels
 
         internal static string InitialsOf(string Name)
         {
-            string[] Words = Name.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            return Words.Length == 0 ? "?" : string.Concat(Words.Take(2).Select(Word => char.ToUpperInvariant(Word[0])));
+            string[] Words = Name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            return Words.Length == 0 ? "?" : string.Concat(Words.Take(2).Select(Word => StringInfo.GetNextTextElement(Word).ToUpperInvariant()));
         }
 
         public bool ExecutableMissing => FileMissing;
@@ -390,7 +391,7 @@ namespace BrovanGUI.ViewModels
                 if (Running)
                     return "Running since " + Last.ToString("HH:mm");
 
-                string Day = Last.Date >= DateTime.Today.AddDays(-1) ? RunRow.Day(Last).ToLowerInvariant() : "on " + RunRow.Day(Last);
+                string Day = Last.Date == DateTime.Today || Last.Date == DateTime.Today.AddDays(-1) ? RunRow.Day(Last).ToLowerInvariant() : "on " + RunRow.Day(Last);
                 if (EndedBadly)
                     return "The last run failed " + Day;
 
@@ -819,7 +820,7 @@ namespace BrovanGUI.ViewModels
         }
 
         public static string Day(DateTime When) => When.Date == DateTime.Today ? "Today"
-            : When.Date == DateTime.Today.AddDays(-1) ? "Yesterday" : When.ToString("MMM d");
+            : When.Date == DateTime.Today.AddDays(-1) ? "Yesterday" : When.ToString(When.Date > DateTime.Today.AddYears(-1) && When.Date < DateTime.Today.AddYears(1) ? "MMM d" : "MMM d, yyyy");
 
         public static string Rough(TimeSpan Length) => Length.TotalHours >= 1 ? (int)Length.TotalHours + " h " + Length.Minutes + " min"
             : Length.TotalMinutes >= 1 ? (int)Length.TotalMinutes + " min" : Math.Max(0, (int)Length.TotalSeconds) + " s";

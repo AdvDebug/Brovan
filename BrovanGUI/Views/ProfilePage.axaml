@@ -322,7 +322,7 @@
                     <Path Classes="icon" Width="8" MaxHeight="16" Data="{StaticResource IconBack}" Margin="4,0" />
                 </Button>
                 <views:CoverView Grid.Column="1" Cover="{Binding Cover}" Icon="{Binding Icon}" Tint="{Binding Tint}" Initial="{Binding Initial}" Ratio="1" Steps="1" Width="28" />
-                <TextBlock Grid.Column="2" Classes="title" Text="{Binding Name}" FontSize="16" Margin="11,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                <TextBlock Grid.Column="2" Classes="title" Text="{Binding Name}" FontSize="16" Margin="11,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" />
                 <Panel Grid.Column="3" VerticalAlignment="Center">
                     <Button Theme="{StaticResource KeyButton}" Classes="launch" AutomationProperties.Name="Launch" Command="{Binding LaunchCommand}" IsVisible="{Binding CanLaunch}" ToolTip.Tip="Ctrl+Enter or F5">
                         <StackPanel Orientation="Horizontal" Spacing="10">
