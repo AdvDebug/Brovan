@@ -20,6 +20,7 @@ namespace BrovanGUI.Views
             InitializeComponent();
             LinksView.RenderTransform = LinksShift;
             ScrollRoom.Keep(Page, CompactHeight + LinksSpace);
+            ScrollRoom.Glide(Scroller);
             Links.Follow(Scroller, Body, CompactHeight);
             Scroller.ScrollChanged += (_, _) => Follow();
             SizeChanged += (_, _) => Artwork.Height = ArtworkHeight(Bounds.Width);

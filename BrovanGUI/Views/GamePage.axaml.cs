@@ -7,6 +7,7 @@ namespace BrovanGUI.Views
         public GamePage()
         {
             InitializeComponent();
+            ScrollRoom.Glide(Scroller);
             SizeChanged += (_, _) => Artwork.Height = ProfilePage.ArtworkHeight(Bounds.Width);
             DataContextChanged += (_, _) => Scroller.Offset = default;
         }

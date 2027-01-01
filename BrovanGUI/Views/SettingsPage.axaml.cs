@@ -11,6 +11,7 @@ namespace BrovanGUI.Views
             InitializeComponent();
             Links.Follow(Scroller, Body, 0);
             ScrollRoom.Keep(Body, 0);
+            ScrollRoom.Glide(Scroller);
             ScrollRoom.Underline(Scroller, Bar);
         }
 

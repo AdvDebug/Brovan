@@ -23,6 +23,7 @@ namespace BrovanGUI.Views
             InitializeComponent();
             ScrollRoom.Keep(Tiles, 0);
             ScrollRoom.Underline(Scroller, Bar);
+            ScrollRoom.Glide(Scroller);
             SizeChanged += (_, _) => FitColumns();
             DataContextChanged += (_, _) => FitColumns();
             Loaded += (_, _) => ReturnToPlace();
