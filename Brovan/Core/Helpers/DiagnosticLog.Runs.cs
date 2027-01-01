@@ -43,17 +43,20 @@ namespace Brovan.Core.Helpers
         private const int MaxFactLines = 64;
         private const int MaxCrashBytes = 64 * 1024;
 
-        internal static string ListRunsJson(string BaseDirectory) =>
-            JsonSerializer.Serialize(ListRuns(BaseDirectory), DiagnosticLogJsonContext.Default.ListRunRecord);
+        internal static string ListRunsJson(string BaseDirectory, string Session = null) =>
+            JsonSerializer.Serialize(ListRuns(BaseDirectory, Session), DiagnosticLogJsonContext.Default.ListRunRecord);
 
-        internal static List<RunRecord> ListRuns(string BaseDirectory)
+        internal static List<RunRecord> ListRuns(string BaseDirectory, string Session = null)
         {
             List<RunRecord> Runs = new List<RunRecord>();
             string RunsDirectory = Path.Combine(BaseDirectory, DirectoryName, RunsDirectoryName);
             if (!Directory.Exists(RunsDirectory))
                 return Runs;
 
-            foreach (string SessionDirectory in Directory.GetDirectories(RunsDirectory))
+            string Wanted = Path.GetFileName(Session ?? string.Empty);
+            string[] Sessions = Wanted.Length == 0 ? Directory.GetDirectories(RunsDirectory)
+                : Directory.Exists(Path.Combine(RunsDirectory, Wanted)) ? new[] { Path.Combine(RunsDirectory, Wanted) } : Array.Empty<string>();
+            foreach (string SessionDirectory in Sessions)
             {
                 RunRecord Run = ReadRun(SessionDirectory);
                 if (Run != null)

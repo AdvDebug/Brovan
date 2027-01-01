@@ -991,7 +991,7 @@ namespace BrovanGUI.ViewModels
         {
             try
             {
-                string Json = await BrovanHost.QueryAsync(Executable, "--list-runs");
+                string Json = await BrovanHost.QueryAsync(Executable, "--list-runs", Run.Session!);
                 List<RunListing>? Runs = JsonSerializer.Deserialize(Json, LibraryJsonContext.Default.ListRunListing);
                 RunListing? Found = Runs?.Find(Listing => Listing.Session == Run.Session);
                 if (Found == null)

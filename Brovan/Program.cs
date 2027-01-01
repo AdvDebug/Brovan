@@ -338,7 +338,7 @@ namespace Brovan
                 DiagnosticLog.BeginTool(args[0]);
                 if (args[0] == "--list-runs")
                 {
-                    Console.Out.Write(DiagnosticLog.ListRunsJson(AppContext.BaseDirectory));
+                    Console.Out.Write(DiagnosticLog.ListRunsJson(AppContext.BaseDirectory, args.Length > 1 ? args[1] : null));
                     return;
                 }
 
