@@ -15,6 +15,7 @@ final class Settings {
     static final int NETWORK_LOOPBACK = 1;
     static final int NETWORK_FULL = 2;
 
+    static final String[] UPSCALERS = {"auto", "edge", "bilinear", "fsr"};
     static final float[] RENDER_SCALES = {1f, 0.85f, 0.75f, 0.6f, 0.5f};
 
     // The emulator ignores a DPI above 480.
@@ -240,6 +241,14 @@ final class Settings {
 
     private static int clampIndex(int value, int count) {
         return value < 0 || value >= count ? 0 : value;
+    }
+
+    int upscaler() {
+        return clampIndex(preferences.getInt("upscaler", 0), UPSCALERS.length);
+    }
+
+    void setUpscaler(int value) {
+        preferences.edit().putInt("upscaler", clampIndex(value, UPSCALERS.length)).apply();
     }
 
     /** Trades peak clocks for a rate the device can hold once it is warm. */

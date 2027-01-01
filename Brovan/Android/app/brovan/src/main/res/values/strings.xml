@@ -145,6 +145,14 @@
     <string name="engine_unprotect_confirm">Turn off</string>
     <string name="engine_fallback">Running with Compatible · Fast engine could not start</string>
     <string name="settings_cores_summary">More cores help programs that run many threads at once and slow down the rest.</string>
+    <string name="settings_upscaling">Upscaling filter</string>
+    <string name="settings_upscaling_summary">Applies to Vulkan programs below full render scale.</string>
+    <string-array name="upscalers">
+        <item>Display</item>
+        <item>Edge-aware</item>
+        <item>Bilinear</item>
+        <item>AMD FSR 1</item>
+    </string-array>
     <string name="settings_render_scale">Render scale</string>
     <string name="settings_display_scale">Display scale</string>
     <string name="settings_display_scale_summary">Size of text and controls in Windows programs. Automatic keeps a desktop-sized screen.</string>

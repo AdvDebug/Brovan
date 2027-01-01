@@ -1347,6 +1347,8 @@ public class MainActivity extends AppCompatActivity {
                 settings::setControlScheme);
         choice(view, R.id.pointer, getResources().getStringArray(R.array.pointer_modes), settings.pointerMode(),
                 settings::setPointerMode);
+        choice(view, R.id.upscaling, getResources().getStringArray(R.array.upscalers), settings.upscaler(),
+                settings::setUpscaler);
         choice(view, R.id.render_scale, getResources().getStringArray(R.array.render_scales), settings.renderScale(),
                 settings::setRenderScale);
         choice(view, R.id.display_scale, Settings.displayScaleLabels(this), settings.displayScale(),

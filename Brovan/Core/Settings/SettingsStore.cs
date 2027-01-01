@@ -126,6 +126,7 @@ namespace Brovan.Core.Settings
 
             // Win32 and X11 report one extent the swapchain has to match, so only Android can present smaller.
             BrovVulkWsi.RenderScale = AndroidHost.IsActive ? Settings.RenderScale : 1f;
+            BrovVulkWsi.Filter = BrovVulkUpscale.ResolveFilter(Settings.Upscaler, BrovVulkWsi.RenderScale, AndroidHost.IsActive);
 
             if (Settings.JitCacheDirectory.Length != 0)
                 UnicornCodeCache.CacheDirectory = Settings.JitCacheDirectory;

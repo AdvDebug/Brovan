@@ -62,6 +62,11 @@
                         <TextView android:id="@+id/profile_scale" style="@style/SettingsChoiceValue" />
                     </LinearLayout>
                     <LinearLayout style="@style/SettingsChoiceRow.Group">
+                        <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_upscaling" />
+                        <TextView android:id="@+id/profile_upscaling" style="@style/SettingsChoiceValue" />
+                        <TextView style="@style/SettingsRowSummary" android:text="@string/settings_upscaling_summary" />
+                    </LinearLayout>
+                    <LinearLayout style="@style/SettingsChoiceRow.Group">
                         <TextView style="@style/SettingsChoiceLabel" android:text="@string/settings_display_scale" />
                         <TextView android:id="@+id/profile_display_scale" style="@style/SettingsChoiceValue" />
                         <TextView style="@style/SettingsRowSummary" android:text="@string/settings_display_scale_summary"

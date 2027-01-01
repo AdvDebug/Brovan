@@ -253,6 +253,22 @@ namespace Brovan.Core.Emulation.OS.Windows
             record.Queues.Clear();
         }
 
+        internal int SubmitPresentation(GenState st, IntPtr queue, IntPtr submit)
+        {
+            if (!_queues.TryGetValue(queue, out Timeline? timeline))
+                return BrovVulkApi.vkQueueSubmit(queue, 1, submit, IntPtr.Zero);
+
+            if (!HasRoom(st))
+                return BrovVulkConstants.VK_ERROR_OUT_OF_HOST_MEMORY;
+            IntPtr batches = st.Alloc(2 * SubmitSize);
+            Buffer.MemoryCopy((void*)submit, (void*)batches, SubmitSize, SubmitSize);
+            Signal(st, timeline, (byte*)batches + SubmitSize);
+            int result = BrovVulkApi.vkQueueSubmit(queue, 2, batches, IntPtr.Zero);
+            if (result < 0)
+                timeline.Submitted--;
+            return result;
+        }
+
         // Retirement waits for the relay too, since it still uses the guest semaphores.
         public static int QueueSubmit(GenState st, IGuestMemory inst, IntPtr queue, uint count, IntPtr submits, IntPtr fence)
         {
@@ -572,15 +588,37 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public bool TryDefer(uint command, string type, IntPtr device, IntPtr handle)
         {
-            return handle != IntPtr.Zero && IsCpu(device)
-                && TryAdd(device, new Entry { Kind = Kind.Destroy, Command = command, Type = type, Parent = device, Handle = handle, Owner = handle, OwnerType = type });
+            if (handle == IntPtr.Zero || (!IsCpu(device) && !IsHeld(handle, type)))
+                return false;
+            return DeferDestroy(device, command, type, device, handle);
         }
 
         // A surface must outlive any swapchain that holds it.
         public bool TryDeferHeld(uint command, string type, IntPtr parent, IntPtr handle)
         {
             return handle != IntPtr.Zero && _holds.TryGetValue((handle, type), out List<(IntPtr Device, int Count)>? held)
-                && TryAdd(held[0].Device, new Entry { Kind = Kind.Destroy, Command = command, Type = type, Parent = parent, Handle = handle, Owner = handle, OwnerType = type });
+                && DeferDestroy(held[0].Device, command, type, parent, handle);
+        }
+
+        private bool DeferDestroy(IntPtr device, uint command, string type, IntPtr parent, IntPtr handle)
+        {
+            Entry entry = new() { Kind = Kind.Destroy, Command = command, Type = type, Parent = parent, Handle = handle, Owner = handle, OwnerType = type };
+            if (TryAdd(device, entry))
+                return true;
+            if (!IsHeld(handle, type))
+                return false;
+            Park(entry);
+            return true;
+        }
+
+        private void Park(Entry entry)
+        {
+            if (!_parked.TryGetValue((entry.Owner, entry.OwnerType!), out List<Entry>? waiting))
+            {
+                waiting = new List<Entry>();
+                _parked[(entry.Owner, entry.OwnerType!)] = waiting;
+            }
+            waiting.Add(entry);
         }
 
         public void Hold(IntPtr device, IntPtr ptr, string type)
@@ -639,10 +677,15 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Enqueue(entry);
         }
 
-        public bool TryDeferDevice(uint command, IntPtr device)
+        public bool TryDeferDevice(GenState st, uint command, IntPtr device)
         {
             if (!_devices.TryGetValue(device, out DeviceRecord? record))
-                return false;
+            {
+                if (!st.Wsi.Retiring(device))
+                    return false;
+                Enqueue(new Entry { Kind = Kind.DestroyDevice, Command = command, Type = "VkDevice", Handle = device });
+                return true;
+            }
 
             Refresh();
             Enqueue(new Entry { Device = record, Targets = Targets(record), Kind = Kind.DestroyDevice, Command = command, Type = "VkDevice", Handle = device });
@@ -651,7 +694,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         public bool TryDeferInstance(GenState st, uint command, IntPtr instance, uint id)
         {
-            if (!Active)
+            if (!Active && !HasPending)
                 return false;
 
             Enqueue(new Entry { Kind = Kind.DestroyInstance, Command = command, Type = "VkInstance", Handle = instance, Handles = Array.FindAll(st.DevicesOf(id), IsCpu) });
@@ -791,11 +834,14 @@ namespace Brovan.Core.Emulation.OS.Windows
                 st.MarkDeviceLostOf(st.IdOf(device, "VkDevice"));
             _overflowed.Clear();
 
+            st.Wsi.PollRetirement(st);
             Refresh();
             for (int i = 0; i < _entries.Count; i++)
             {
                 Entry entry = _entries[i];
-                bool due = entry.Device == null ? i == 0 : Reached(entry.Device, entry.Targets);
+                bool due = entry.Device == null ? entry.Kind == Kind.Destroy || i == 0 : Reached(entry.Device, entry.Targets);
+                if (entry.Kind == Kind.DestroyDevice && st.Wsi.Retiring(entry.Handle))
+                    continue;
                 if (!due)
                 {
                     if (entry.Device != null)
@@ -806,12 +852,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 Dequeue(i--);
                 if (IsHeld(entry.Owner, entry.OwnerType))
                 {
-                    if (!_parked.TryGetValue((entry.Owner, entry.OwnerType!), out List<Entry>? waiting))
-                    {
-                        waiting = new List<Entry>();
-                        _parked[(entry.Owner, entry.OwnerType!)] = waiting;
-                    }
-                    waiting.Add(entry);
+                    Park(entry);
                     continue;
                 }
                 Run(st, entry);
@@ -830,19 +871,25 @@ namespace Brovan.Core.Emulation.OS.Windows
             switch (entry.Kind)
             {
                 case Kind.Destroy:
+                    st.Wsi.ReleasePhysical(st, entry.Type, entry.Handle);
                     if (!st.Parks.TryDeferDestroy(entry.Command, entry.Type, entry.Parent, entry.Handle))
                         BrovVulkGenDispatch.RunDeferredDestroy(entry.Command, entry.Parent, entry.Handle);
                     break;
                 case Kind.DestroyDevice:
-                    RunAllFor(st, entry.Device!);
+                    device = entry.Handle;
+                    if (entry.Device != null)
+                        RunAllFor(st, entry.Device);
                     VulkanStandIns.ReleaseHostDevice(st, device);
-                    foreach ((IntPtr queue, Timeline _) in entry.Device!.Queues)
-                        _queues.Remove(queue);
-                    DestroyTimelines(entry.Device!);
-                    _devices.Remove(device);
+                    if (entry.Device != null)
+                    {
+                        foreach ((IntPtr queue, Timeline _) in entry.Device.Queues)
+                            _queues.Remove(queue);
+                        DestroyTimelines(entry.Device);
+                        _devices.Remove(device);
+                    }
                     if (!st.Parks.TryDeferDestroy(entry.Command, entry.Type, IntPtr.Zero, device))
                         BrovVulkGenDispatch.RunDeferredDestroy(entry.Command, IntPtr.Zero, device);
-                    entry.Device!.Addresses?.Dispose();
+                    entry.Device?.Addresses?.Dispose();
                     break;
                 case Kind.FreeAddress:
                     entry.Device!.Addresses?.Free(entry.AddressBase, entry.AddressSpan, entry.Handle);
@@ -956,7 +1003,7 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return false;
             }
 
-            Refresh();
+            Poll(st);
             foreach (List<Entry> waiting in _parked.Values)
             {
                 foreach (Entry entry in waiting)

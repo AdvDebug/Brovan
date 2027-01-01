@@ -20,6 +20,8 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly int SamplerAddressModeV = BrovVulkLayout.MemberOffset["VkSamplerCreateInfo.addressModeV"];
         private static readonly int SamplerAddressModeW = BrovVulkLayout.MemberOffset["VkSamplerCreateInfo.addressModeW"];
         private static readonly int SamplerBorderColor = BrovVulkLayout.MemberOffset["VkSamplerCreateInfo.borderColor"];
+        private static readonly int BarrierSid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+        private static readonly int Barrier2Sid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
         private static readonly int ImageCreateInfoSid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
         private static readonly int BufferViewCreateInfoSid = Array.IndexOf(BrovVulkStructMeta.STypes, (uint)BrovVulkConstants.VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO);
         private static readonly int BufferViewBuffer = BrovVulkLayout.MemberOffset["VkBufferViewCreateInfo.buffer"];
@@ -329,6 +331,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                                     *(ulong*)(dst + BrovVulkStructMeta.DescriptorBufferInfoRange));
             else if (sid == SamplerCreateInfoSid)
                 CheckSamplerBorderColor(dst);
+            else if ((sid == BarrierSid || sid == Barrier2Sid) && BrovVulkWsi.Spatial)
+                st.Wsi.Barrier(dst, sid == Barrier2Sid);
             else if (sid == ImageCreateInfoSid)
                 CheckImageCreateInfo(st, dst);
             else if (sid == ImageViewCreateInfoSid)

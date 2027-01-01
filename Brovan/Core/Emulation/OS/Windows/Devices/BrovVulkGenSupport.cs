@@ -1921,7 +1921,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (view == IntPtr.Zero || info == IntPtr.Zero)
                 return;
             HoldFor(CallDevice, view, "VkImageView", *(IntPtr*)(info + ViewInfoImage), "VkImage");
-            uint imageId = Retire.IsCpu(CallDevice) ? IdOf(*(IntPtr*)(info + ViewInfoImage), "VkImage") : 0;
+            uint imageId = Retire.IsCpu(CallDevice) || Wsi.HasProxies ? IdOf(*(IntPtr*)(info + ViewInfoImage), "VkImage") : 0;
             if (imageId != 0 && _handles.TryGetValue(imageId, out HandleEntry image))
                 _viewImages[view] = (imageId, image.Serial);
             if (!_images.TryGetValue(*(IntPtr*)(info + ViewInfoImage), out ImageExtent extent))
@@ -2234,6 +2234,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal sealed class RenderPassShape
         {
+            public IntPtr CreateInfo;
+            public bool Version2;
             public uint Attachments;
             public uint ClearValues;
             public uint ViewMask;
@@ -2619,6 +2621,11 @@ namespace Brovan.Core.Emulation.OS.Windows
             byte* p = (byte*)info;
 
             RenderPassShape shape = new RenderPassShape { Attachments = *(uint*)(p + l.AttachmentCount) };
+            if (BrovVulkWsi.Spatial)
+            {
+                shape.CreateInfo = info;
+                shape.Version2 = version2;
+            }
             byte* attachments = *(byte**)(p + l.Attachments);
             for (uint a = 0; attachments != null && a < shape.Attachments; a++)
             {
@@ -2845,6 +2852,21 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             rec.BoundRenderPass = *(IntPtr*)(p + BeginPass);
             rec.BoundFramebuffer = *(IntPtr*)(p + BeginFramebuffer);
+            if (pass.CreateInfo != IntPtr.Zero && Wsi.HasProxies)
+            {
+                ulong mask = 0;
+                for (uint a = 0; a < fb.Attachments; a++)
+                {
+                    IntPtr view = fb.Views != null ? fb.Views[a] : views[a];
+                    if (!Wsi.IsScaled(SwapchainOfView(view)))
+                        continue;
+                    if (a >= 64)
+                        throw new InvalidOperationException("BrovVulk: scaled attachment outside the render pass mask.");
+                    mask |= 1UL << (int)a;
+                }
+                if (mask != 0)
+                    *(IntPtr*)(p + BeginPass) = Wsi.SelectPass(this, rec.BoundRenderPass, pass, mask);
+            }
             for (uint a = 0; fb.Views == null && a < fb.Attachments; a++)
                 NoteView(rec, views[a]);
         }
@@ -4171,8 +4193,8 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (failed)
                 Utils.LogError($"[BrovVulk] a background pipeline compile failed ({call.Result}); its pipelines are never drawn.");
 
-            if (applied != 0 && _pipelineCaches.Count != 0 && _pipelineCaches.TryGetValue(call.Device, out PersistentPipelineCache.DeviceCache? cache))
-                PersistentPipelineCache.NotePipelines(cache, applied);
+            if (applied != 0)
+                NoteCachedPipelines(call.Device, applied);
         }
 
         private void WaitForPipeline(uint id)
@@ -4387,8 +4409,8 @@ namespace Brovan.Core.Emulation.OS.Windows
                     _pipelines[pipeline] = pending.Record;
                 }
             }
-            if (pipelines != IntPtr.Zero && count != 0 && _pipelineCaches.Count != 0 && _pipelineCaches.TryGetValue(_callDevice, out PersistentPipelineCache.DeviceCache? cache))
-                PersistentPipelineCache.NotePipelines(cache, (int)count);
+            if (pipelines != IntPtr.Zero && count != 0)
+                NoteCachedPipelines(_callDevice, (int)count);
             DropPendingPipelines();
         }
 
@@ -4752,6 +4774,12 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal bool TryTakePipelineCache(IntPtr device, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out PersistentPipelineCache.DeviceCache? entry) =>
             _pipelineCaches.Remove(device, out entry);
+
+        internal void NoteCachedPipelines(IntPtr device, int count)
+        {
+            if (_pipelineCaches.Count != 0 && _pipelineCaches.TryGetValue(device, out PersistentPipelineCache.DeviceCache? cache))
+                PersistentPipelineCache.NotePipelines(cache, count);
+        }
 
         public IntPtr PipelineCacheFor(IntPtr device, IntPtr guestCache)
         {
@@ -5207,8 +5235,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             foreach (IntPtr ownerKey in _ownerKeys.Values)
                 BrovVulkProc.RemoveOwner(ownerKey);
             _ownerKeys.Clear();
-            if (!Retire.Drain(this, RetireDrainMilliseconds))
+            if (!Wsi.Drain(this, RetireDrainMilliseconds) || !Retire.Drain(this, RetireDrainMilliseconds))
                 return false;
+            Wsi.DisposeResources();
             if (StandIns.Data.Count != 0)
             {
                 foreach (CommandBufferRecord record in StandIns.CommandBuffers.Values)

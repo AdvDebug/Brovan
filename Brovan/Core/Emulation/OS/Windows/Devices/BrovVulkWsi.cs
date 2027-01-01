@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using Brovan.Core.Settings;
+using static Brovan.Core.Emulation.OS.Windows.BrovVulkConstants;
+using static Brovan.Core.Emulation.OS.Windows.BrovVulkLayout;
 
 namespace Brovan.Core.Emulation.OS.Windows
 {
@@ -12,14 +15,16 @@ namespace Brovan.Core.Emulation.OS.Windows
             public readonly uint HostFormat;
             public readonly bool HiddenTransform;
             public readonly bool ExtentDiffers;
+            public readonly BrovVulkUpscale Upscale;
 
-            public SwapchainPlan(IntPtr surface, uint guestFormat, uint hostFormat, bool hiddenTransform, bool extentDiffers)
+            public SwapchainPlan(IntPtr surface, uint guestFormat, uint hostFormat, bool hiddenTransform, bool extentDiffers, BrovVulkUpscale upscale)
             {
                 Surface = surface;
                 GuestFormat = guestFormat;
                 HostFormat = hostFormat;
                 HiddenTransform = hiddenTransform;
                 ExtentDiffers = extentDiffers;
+                Upscale = upscale;
             }
 
             public bool Substituted => GuestFormat != HostFormat;
@@ -33,6 +38,7 @@ namespace Brovan.Core.Emulation.OS.Windows
             public uint[] Formats = Array.Empty<uint>();
             public uint[] PresentModes = Array.Empty<uint>();
             public bool HiddenTransform;
+            public uint PresentFamily = uint.MaxValue;
         }
 
         public static float RenderScale { get; set; } = 1f;
@@ -101,6 +107,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         private static readonly int SwapPreTransform = BrovVulkLayout.MemberOffset["VkSwapchainCreateInfoKHR.preTransform"];
         private static readonly int SwapCompositeAlpha = BrovVulkLayout.MemberOffset["VkSwapchainCreateInfoKHR.compositeAlpha"];
         private static readonly int SwapPresentMode = BrovVulkLayout.MemberOffset["VkSwapchainCreateInfoKHR.presentMode"];
+        private static readonly int SwapOldSwapchain = BrovVulkLayout.MemberOffset["VkSwapchainCreateInfoKHR.oldSwapchain"];
 
         private static readonly int ViewImage = BrovVulkLayout.MemberOffset["VkImageViewCreateInfo.image"];
         private static readonly int ViewFormat = BrovVulkLayout.MemberOffset["VkImageViewCreateInfo.format"];
@@ -132,6 +139,531 @@ namespace Brovan.Core.Emulation.OS.Windows
         private readonly Dictionary<IntPtr, ImageFormat> _imageFormats = new Dictionary<IntPtr, ImageFormat>();
         private int _expectedSuboptimal;
 
+        private static readonly int SwapFlags = MemberOffset["VkSwapchainCreateInfoKHR.flags"];
+        private static readonly int SubmitSize = StructSize["VkSubmitInfo"];
+        private static readonly int BarrierImage = MemberOffset["VkImageMemoryBarrier.image"];
+        private static readonly int BarrierOld = MemberOffset["VkImageMemoryBarrier.oldLayout"];
+        private static readonly int BarrierNew = MemberOffset["VkImageMemoryBarrier.newLayout"];
+        private static readonly int Barrier2Image = MemberOffset["VkImageMemoryBarrier2.image"];
+        private static readonly int Barrier2Old = MemberOffset["VkImageMemoryBarrier2.oldLayout"];
+        private static readonly int Barrier2New = MemberOffset["VkImageMemoryBarrier2.newLayout"];
+        private static readonly int PresentIndices = MemberOffset["VkPresentInfoKHR.pImageIndices"];
+        private static readonly int PresentWaitCount = MemberOffset["VkPresentInfoKHR.waitSemaphoreCount"];
+        private static readonly int PresentWaits = MemberOffset["VkPresentInfoKHR.pWaitSemaphores"];
+        private static readonly int SubmitWaitCount = MemberOffset["VkSubmitInfo.waitSemaphoreCount"];
+        private static readonly int SubmitWaits = MemberOffset["VkSubmitInfo.pWaitSemaphores"];
+        private static readonly int SubmitStages = MemberOffset["VkSubmitInfo.pWaitDstStageMask"];
+        private static readonly int SubmitCommandCount = MemberOffset["VkSubmitInfo.commandBufferCount"];
+        private static readonly int SubmitCommands = MemberOffset["VkSubmitInfo.pCommandBuffers"];
+        private static readonly int SubmitSignalCount = MemberOffset["VkSubmitInfo.signalSemaphoreCount"];
+        private static readonly int SubmitSignals = MemberOffset["VkSubmitInfo.pSignalSemaphores"];
+
+        private readonly Dictionary<IntPtr, Dictionary<ulong, (IntPtr Device, IntPtr Pass)>> _variants = new();
+        private int _variantCount;
+
+        internal bool HasProxies => _proxies.Count != 0;
+
+        internal bool IsScaled(IntPtr chain) => chain != IntPtr.Zero && _swapchains.TryGetValue(chain, out SwapchainPlan plan) && plan.Upscale != null;
+
+        private readonly Dictionary<IntPtr, SwapchainPlan> _retiring = new();
+
+        internal bool TryDeferDestroy(GenState st, uint command, string type, IntPtr device, IntPtr handle)
+        {
+            if (type == "VkSwapchainKHR" && IsScaled(handle))
+                RetireChain(st, handle);
+            if (st.Retire.TryDefer(command, type, device, handle))
+                return true;
+            ReleasePhysical(st, type, handle);
+            return false;
+        }
+
+        private void RetireChain(GenState st, IntPtr handle)
+        {
+            SwapchainPlan plan = _swapchains[handle];
+            _retiring.Add(handle, plan);
+            if (!plan.Upscale.Idle(IntPtr.Zero))
+            {
+                st.Retire.Hold(plan.Upscale.Device, handle, "VkSwapchainKHR");
+                st.Retire.Hold(plan.Upscale.Device, plan.Surface, "VkSurfaceKHR");
+                plan.Upscale.Held = true;
+                plan.Upscale.MarkRetirement(st);
+            }
+        }
+
+        internal void ReleasePhysical(GenState st, string type, IntPtr handle)
+        {
+            if (type == "VkRenderPass")
+                ReleasePass(handle);
+            else if (type == "VkSwapchainKHR" && _retiring.Remove(handle, out SwapchainPlan plan))
+            {
+                ReleaseUpscale(plan.Upscale);
+                if (plan.Upscale.Held)
+                    st.Retire.Unhold(plan.Upscale.Device, IntPtr.Zero, null, [(plan.Surface, "VkSurfaceKHR")]);
+            }
+        }
+
+        internal void Idle(GenState st, IntPtr device, IntPtr queue)
+        {
+            if (!HasProxies && _retiring.Count == 0)
+                return;
+            if (queue != IntPtr.Zero)
+            {
+                if (!_queues.TryGetValue(queue, out var owner))
+                    return;
+                device = owner.Device;
+            }
+            foreach (SwapchainPlan plan in _swapchains.Values)
+                if (plan.Upscale?.Device == device)
+                    plan.Upscale.Idle(queue, queue == IntPtr.Zero);
+            if (_retiring.Count != 0)
+            {
+                foreach (SwapchainPlan plan in _retiring.Values)
+                    if (plan.Upscale.Device == device)
+                        plan.Upscale.Idle(queue, queue == IntPtr.Zero);
+                st.Retire.Poll(st);
+            }
+        }
+
+        internal bool Drain(GenState st, int timeoutMilliseconds)
+        {
+            if (!HasProxies && _retiring.Count == 0)
+                return true;
+            long deadline = Environment.TickCount64 + timeoutMilliseconds;
+            foreach (IntPtr queue in new List<IntPtr>(_queues.Keys))
+            {
+                if (!_queues.TryGetValue(queue, out var owner))
+                    continue;
+                IntPtr device = owner.Device;
+                int result = BrovVulkUpscale.MarkQueue(st, device, queue, out IntPtr fence);
+                if (result == VK_SUCCESS)
+                {
+                    ulong left = (ulong)Math.Max(0, deadline - Environment.TickCount64) * 1_000_000ul;
+                    result = BrovVulkApi.vkWaitForFences(device, 1, (IntPtr)(&fence), 1, left);
+                    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+                        return false;
+                }
+                BrovVulkApi.vkDestroyFence(device, fence, IntPtr.Zero);
+                if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+                    return false;
+                Idle(st, device, queue);
+            }
+            return true;
+        }
+
+        internal bool Retiring(IntPtr device)
+        {
+            foreach (SwapchainPlan plan in _retiring.Values)
+                if (plan.Upscale.Device == device)
+                    return true;
+            return false;
+        }
+
+        // The guest destroyed this one, but the host still has it on the surface and takes a second one only as its successor.
+        private void SucceedRetiring(GenState st, IntPtr device, IntPtr surface, IntPtr* old)
+        {
+            if (_retiring.Count != 0)
+                st.Retire.Poll(st);
+            foreach (var entry in _retiring)
+            {
+                if (*old != IntPtr.Zero)
+                    break;
+                if (entry.Value.Surface == surface && entry.Value.Upscale.Device == device && !entry.Value.Upscale.Succeeded)
+                    *old = entry.Key;
+            }
+
+            if (*old != IntPtr.Zero && (_swapchains.TryGetValue(*old, out SwapchainPlan plan) || _retiring.TryGetValue(*old, out plan)) && plan.Upscale != null)
+                plan.Upscale.Succeeded = true;
+        }
+
+        internal void PollRetirement(GenState st)
+        {
+            foreach (var entry in _retiring)
+            {
+                BrovVulkUpscale pass = entry.Value.Upscale;
+                if (pass.Held && !pass.Unheld && pass.Idle(IntPtr.Zero))
+                {
+                    st.Retire.Unhold(pass.Device, IntPtr.Zero, null, [(entry.Key, "VkSwapchainKHR")]);
+                    pass.Unheld = true;
+                }
+            }
+        }
+
+        internal void ReleaseDevice(IntPtr device)
+        {
+            ForgetQueues(device);
+            foreach (var entry in _variants)
+            {
+                foreach (var variant in entry.Value.Values)
+                {
+                    if (variant.Device == device)
+                        ReleasePass(entry.Key);
+                    break;
+                }
+            }
+            foreach (var entry in _swapchains)
+            {
+                if (entry.Value.Upscale?.Device != device)
+                    continue;
+                foreach (var frame in entry.Value.Upscale.Frames)
+                    _proxies.Remove(frame.Image);
+                ReleaseUpscale(entry.Value.Upscale);
+                _swapchains.Remove(entry.Key);
+            }
+        }
+
+        private void ForgetQueues(IntPtr device)
+        {
+            foreach (var entry in _queues)
+                if (entry.Value.Device == device)
+                    _queues.Remove(entry.Key);
+        }
+
+        internal void DisposeResources()
+        {
+            foreach (var entry in _variants)
+                ReleasePass(entry.Key);
+            foreach (var entry in _swapchains)
+                ReleaseUpscale(entry.Value.Upscale);
+            _swapchains.Clear();
+            _queues.Clear();
+        }
+
+        internal void ReleasePass(IntPtr pass)
+        {
+            if (!_variants.Remove(pass, out var variants))
+                return;
+            foreach (var variant in variants.Values)
+                BrovVulkApi.vkDestroyRenderPass(variant.Device, variant.Pass, IntPtr.Zero);
+            _variantCount -= variants.Count;
+        }
+
+        internal IntPtr SelectPass(GenState st, IntPtr original, GenState.RenderPassShape shape, ulong mask)
+        {
+            if (!_variants.TryGetValue(original, out var variants))
+                _variants.Add(original, variants = new());
+            if (variants.TryGetValue(mask, out var found))
+                return found.Pass;
+            bool version2 = shape.Version2;
+            int stride = version2 ? Attachment2Size : AttachmentSize;
+            int offset = version2 ? Pass2Attachments : PassAttachments;
+            int size = StructSize[version2 ? "VkRenderPassCreateInfo2" : "VkRenderPassCreateInfo"];
+            int bytes = BrovVulkGenStruct.CheckedBytes(shape.Attachments, stride);
+            IntPtr info = st.Alloc(size);
+            Buffer.MemoryCopy((void*)shape.CreateInfo, (void*)info, size, size);
+            IntPtr attachments = st.Alloc(bytes);
+            Buffer.MemoryCopy(*(void**)(info + offset), (void*)attachments, bytes, bytes);
+            *(IntPtr*)(info + offset) = attachments;
+            bool changed = false;
+            ulong remaining = mask;
+            for (int i = 0; remaining != 0; i++, remaining >>= 1)
+            {
+                if ((remaining & 1) == 0)
+                    continue;
+                IntPtr attachment = attachments + i * stride;
+                IntPtr initial = attachment + (version2 ? Attachment2InitialLayout : AttachmentInitialLayout);
+                IntPtr final = attachment + (version2 ? Attachment2FinalLayout : AttachmentFinalLayout);
+                changed |= *(uint*)initial == LayoutPresentSrc || *(uint*)final == LayoutPresentSrc;
+                TranslateLayout(initial);
+                TranslateLayout(final);
+            }
+            if (!changed)
+                return original;
+            if (_variantCount >= MemoryBudget.VulkanRetiredReleases)
+                throw new InvalidOperationException("BrovVulk: too many scaled render passes.");
+            IntPtr device = st.CallDevice;
+            IntPtr pass = IntPtr.Zero;
+            int result = version2
+                ? BrovVulkApi.vkCreateRenderPass2(device, info, IntPtr.Zero, (IntPtr)(&pass))
+                : BrovVulkApi.vkCreateRenderPass(device, info, IntPtr.Zero, (IntPtr)(&pass));
+            if (result != VK_SUCCESS)
+                throw new InvalidOperationException($"BrovVulk: creating a scaled render pass returned {result}.");
+            variants.Add(mask, (device, pass));
+            _variantCount++;
+            return pass;
+        }
+
+        private static readonly bool Stats = Environment.GetEnvironmentVariable("BROVVULK_UPSCALE_STATS") == "1";
+        internal static UpscaleFilter Filter { get; set; }
+        internal static bool Spatial => Brovan.Android.AndroidHost.IsActive && Filter != UpscaleFilter.Auto;
+        private readonly Dictionary<IntPtr, (IntPtr Device, uint Family)> _queues = new();
+        private readonly HashSet<IntPtr> _proxies = new();
+        private long _imageBytes;
+
+        internal void NoteQueue(IntPtr device, IntPtr queue, uint family)
+        {
+            if (Spatial && queue != IntPtr.Zero)
+                _queues[queue] = (device, family);
+        }
+
+        private static uint FindPresentFamily(IntPtr physical, IntPtr surface)
+        {
+            uint family = uint.MaxValue;
+            uint[] flags = VulkanStandIns.Gaps(physical).QueueFamilies;
+            for (uint i = 0; i < flags.Length; i++)
+            {
+                uint supported = 0;
+                if (BrovVulkApi.vkGetPhysicalDeviceSurfaceSupportKHR(physical, i, surface, (IntPtr)(&supported)) != VK_SUCCESS)
+                    return uint.MaxValue;
+                if (supported == 0)
+                    continue;
+                if (family != uint.MaxValue || (flags[i] & VK_QUEUE_GRAPHICS_BIT) == 0)
+                    return uint.MaxValue;
+                family = i;
+            }
+            return family;
+        }
+
+        private static bool CanScale(SurfaceState state, byte* caps)
+        {
+            uint width = *(uint*)(caps + CapsCurrentExtent + ExtentWidth);
+            uint height = *(uint*)(caps + CapsCurrentExtent + ExtentHeight);
+            return state.PresentFamily != uint.MaxValue && width is > 1 and < uint.MaxValue && height is > 1 and < uint.MaxValue
+                && (*(uint*)(caps + CapsSupportedUsage) & UsageColorAttachment) != 0
+                && (*(uint*)(caps + CapsSupportedAlpha) & (CompositeOpaque | CompositeInherit)) != 0;
+        }
+
+        // An odd extent puts a sample at the centre for thin geometry.
+        internal static uint SpatialAxis(uint pixels, float scale)
+        {
+            uint nearest = ScaleAxis(pixels, scale, 1) | 1u;
+            return nearest < pixels || nearest == 1 ? nearest : nearest - 2;
+        }
+
+        private static void ScaleSurface(byte* caps)
+        {
+            SetExtent(caps, SpatialAxis(*(uint*)(caps + CapsCurrentExtent + ExtentWidth), RenderScale),
+                SpatialAxis(*(uint*)(caps + CapsCurrentExtent + ExtentHeight), RenderScale));
+        }
+
+        private static void SetExtent(byte* caps, uint width, uint height)
+        {
+            *(uint*)(caps + CapsCurrentExtent + ExtentWidth) = *(uint*)(caps + CapsMinImageExtent + ExtentWidth) =
+                *(uint*)(caps + CapsMaxImageExtent + ExtentWidth) = width;
+            *(uint*)(caps + CapsCurrentExtent + ExtentHeight) = *(uint*)(caps + CapsMinImageExtent + ExtentHeight) =
+                *(uint*)(caps + CapsMaxImageExtent + ExtentHeight) = height;
+        }
+
+        private static BrovVulkUpscale PlanUpscale(IntPtr device, uint family, byte* info, byte* caps)
+        {
+            uint width = *(uint*)(info + SwapImageExtent + ExtentWidth);
+            uint height = *(uint*)(info + SwapImageExtent + ExtentHeight);
+            uint outputWidth = *(uint*)(caps + CapsCurrentExtent + ExtentWidth);
+            uint outputHeight = *(uint*)(caps + CapsCurrentExtent + ExtentHeight);
+            if (width == 0 || height == 0 || outputWidth is 0 or uint.MaxValue || outputHeight is 0 or uint.MaxValue)
+                return null;
+            if (width >= outputWidth || height >= outputHeight)
+                return null;
+            *(uint*)(info + SwapImageExtent + ExtentWidth) = outputWidth;
+            *(uint*)(info + SwapImageExtent + ExtentHeight) = outputHeight;
+            *(uint*)(info + SwapImageUsage) |= UsageColorAttachment;
+
+            // An image of a deferred chain takes no view before its first acquire.
+            *(uint*)(info + SwapFlags) &= ~(uint)VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR;
+            return new BrovVulkUpscale(device, family, width, height, outputWidth, outputHeight);
+        }
+
+        private static bool CanSample(IntPtr physical, uint format, GenState st)
+        {
+            const uint Needed = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            BrovVulkUpscale.Info features = new(st, "VkFormatProperties");
+            BrovVulkApi.vkGetPhysicalDeviceFormatProperties(physical, (int)format, features.Ptr);
+            return (*(uint*)features.Field("optimalTilingFeatures") & Needed) == Needed;
+        }
+
+        internal int FinishSwapchain(GenState st, IntPtr device, IntPtr info, IntPtr swapchain, in SwapchainPlan plan, int result)
+        {
+            BrovVulkUpscale pass = plan.Upscale;
+            if (pass == null || result != VK_SUCCESS)
+                return result;
+            *(uint*)(info + SwapImageExtent + ExtentWidth) = pass.Width;
+            *(uint*)(info + SwapImageExtent + ExtentHeight) = pass.Height;
+            bool ready = false;
+            try
+            {
+                // The pass draws an opaque picture.
+                if (pass.Family == uint.MaxValue || *(uint*)(info + SwapArrayLayers) != 1
+                    || (*(uint*)(info + SwapCompositeAlpha) & (CompositePreMultiplied | CompositePostMultiplied)) != 0
+                    || (*(uint*)(info + SwapFlags) & (uint)(VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR | VK_SWAPCHAIN_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT_KHR)) != 0
+                    || !st.TryGetDevicePhysical(device, out IntPtr physical) || !CanSample(physical, plan.HostFormat, st)
+                    || Math.Max(pass.Width, pass.Height) > VulkanStandIns.Gaps(physical).MaxImageDimension2D)
+                {
+                    RefuseScale("swapchain");
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                }
+
+                result = pass.Create(st, physical, swapchain, info, MemoryBudget.VulkanUpscaleBytes - _imageBytes);
+                if (result != VK_SUCCESS)
+                {
+                    RefuseScale("memory");
+                    return result < 0 ? result : VK_ERROR_INITIALIZATION_FAILED;
+                }
+                foreach (var frame in pass.Frames)
+                    _proxies.Add(frame.Image);
+                if (Stats)
+                    Console.Error.WriteLine($"[upscale] source {pass.Width}x{pass.Height} filter={Filter} sharpened={pass.Sharpened} images={pass.Frames.Length} bytes={pass.Bytes}");
+                _imageBytes += pass.Bytes;
+                ready = true;
+                return VK_SUCCESS;
+            }
+            finally
+            {
+                if (!ready)
+                {
+                    pass.Dispose();
+                    BrovVulkApi.vkDestroySwapchainKHR(device, swapchain, IntPtr.Zero);
+                }
+            }
+        }
+
+        private bool _scaleRefused;
+
+        private void RefuseScale(string reason)
+        {
+            if (_scaleRefused)
+                return;
+            _scaleRefused = true;
+            Brovan.Core.Helpers.Utils.LogError($"[BrovVulk] The picture of this program cannot be enlarged ({reason}).");
+        }
+
+        internal void ReleaseImages(IntPtr info)
+        {
+            if (!HasProxies || info == IntPtr.Zero)
+                return;
+            IntPtr chain = *(IntPtr*)(info + MemberOffset["VkReleaseSwapchainImagesInfoKHR.swapchain"]);
+            if (!_swapchains.TryGetValue(chain, out SwapchainPlan plan) || plan.Upscale == null)
+                return;
+            uint count = *(uint*)(info + MemberOffset["VkReleaseSwapchainImagesInfoKHR.imageIndexCount"]);
+            uint* indices = *(uint**)(info + MemberOffset["VkReleaseSwapchainImagesInfoKHR.pImageIndices"]);
+            for (uint i = 0; i < count; i++)
+                plan.Upscale.Release(indices[i], IntPtr.Zero);
+        }
+
+        internal void ReplaceImages(IntPtr swapchain, IntPtr images, uint count)
+        {
+            if (!Spatial || !_swapchains.TryGetValue(swapchain, out SwapchainPlan plan) || plan.Upscale == null)
+                return;
+            for (uint i = 0; i < count; i++)
+                ((IntPtr*)images)[i] = plan.Upscale.Frames[i].Image;
+        }
+
+        private void ReleaseUpscale(BrovVulkUpscale pass)
+        {
+            if (pass == null)
+                return;
+            _imageBytes -= pass.Bytes;
+            pass.Dispose();
+        }
+
+        internal void Barrier(IntPtr barrier, bool version2)
+        {
+            if (_proxies.Count == 0)
+                return;
+            int image = version2 ? Barrier2Image : BarrierImage;
+            if (!_proxies.Contains(*(IntPtr*)(barrier + image)))
+                return;
+            TranslateLayout(barrier + (version2 ? Barrier2Old : BarrierOld));
+            TranslateLayout(barrier + (version2 ? Barrier2New : BarrierNew));
+        }
+
+        private static void TranslateLayout(IntPtr layout)
+        {
+            if (*(int*)layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+                *(int*)layout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+
+        internal static int Present(GenState st, IGuestMemory inst, IntPtr queue, IntPtr info)
+        {
+            if (st.Wsi._proxies.Count != 0)
+            {
+                int result = st.Wsi.Submit(st, queue, info);
+                if (result != VK_SUCCESS)
+                    return result;
+            }
+            return BrovVulkApi.vkQueuePresentKHR(queue, info);
+        }
+
+        // The regions are in pixels of the proxy, and the pass draws the whole image.
+        private static void DropPresentRegions(IntPtr info)
+        {
+            IntPtr* link = (IntPtr*)(info + VkOffsets.NodePNext);
+            while (*link != IntPtr.Zero)
+            {
+                IntPtr* next = (IntPtr*)(*link + VkOffsets.NodePNext);
+                if (*(int*)*link == VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR)
+                    *link = *next;
+                else
+                    link = next;
+            }
+        }
+
+        private int Submit(GenState st, IntPtr queue, IntPtr info)
+        {
+            uint count = *(uint*)(info + PresentSwapchainCount);
+            IntPtr* chains = *(IntPtr**)(info + PresentSwapchains);
+            uint* indices = *(uint**)(info + PresentIndices);
+            IntPtr* commands = null;
+            IntPtr* signals = null;
+            uint used = 0;
+            for (uint i = 0; i < count; i++)
+            {
+                if (!_swapchains.TryGetValue(chains[i], out SwapchainPlan plan) || plan.Upscale == null)
+                    continue;
+                BrovVulkUpscale pass = plan.Upscale;
+                if (!_queues.TryGetValue(queue, out var owner) || owner != (pass.Device, pass.Family)
+                    || indices[i] >= pass.Frames.Length || !pass.Frames[indices[i]].Acquired)
+                {
+                    if (Stats)
+                        Console.Error.WriteLine($"[upscale] refused queue={owner} expected=({pass.Device}, {pass.Family}) image={indices[i]}");
+                    if (owner.Device == pass.Device && owner.Family != pass.Family)
+                        RefuseScale("queue");
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (used == 0)
+                {
+                    int bytes = BrovVulkGenStruct.CheckedBytes(count, IntPtr.Size);
+                    commands = (IntPtr*)st.Alloc(bytes);
+                    signals = (IntPtr*)st.Alloc(bytes);
+                }
+                ref BrovVulkUpscale.Frame frame = ref pass.Frames[indices[i]];
+                if (used != 0 && new ReadOnlySpan<IntPtr>(commands, (int)used).Contains(frame.Commands))
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                commands[used] = frame.Commands;
+                signals[used++] = frame.Ready;
+            }
+            if (used == 0)
+                return VK_SUCCESS;
+
+            DropPresentRegions(info);
+            uint waits = *(uint*)(info + PresentWaitCount);
+            IntPtr stages = IntPtr.Zero;
+            if (waits != 0)
+            {
+                stages = st.Alloc(BrovVulkGenStruct.CheckedBytes(waits, sizeof(uint)));
+                new Span<uint>((void*)stages, (int)waits).Fill(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            }
+            IntPtr submit = st.Alloc(SubmitSize);
+            *(int*)submit = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            *(uint*)(submit + SubmitWaitCount) = waits;
+            *(IntPtr*)(submit + SubmitWaits) = *(IntPtr*)(info + PresentWaits);
+            *(IntPtr*)(submit + SubmitStages) = stages;
+            *(uint*)(submit + SubmitCommandCount) = used;
+            *(IntPtr*)(submit + SubmitCommands) = (IntPtr)commands;
+            *(uint*)(submit + SubmitSignalCount) = used;
+            *(IntPtr*)(submit + SubmitSignals) = (IntPtr)signals;
+            int result = st.Retire.SubmitPresentation(st, queue, submit);
+            if (result == VK_SUCCESS)
+            {
+                for (uint i = 0; i < count; i++)
+                {
+                    if (_swapchains.TryGetValue(chains[i], out SwapchainPlan plan) && plan.Upscale != null)
+                        plan.Upscale.Release(indices[i], queue);
+                }
+                *(uint*)(info + PresentWaitCount) = used;
+                *(IntPtr*)(info + PresentWaits) = (IntPtr)signals;
+            }
+            return result;
+        }
+
         public void NoteSurface(IntPtr physicalDevice, IntPtr surface) => Describe(physicalDevice, surface);
 
         public void NormalizeCapabilities(IntPtr physicalDevice, IntPtr surface, IntPtr capabilities)
@@ -144,7 +676,12 @@ namespace Brovan.Core.Emulation.OS.Windows
                 return;
 
             byte* caps = (byte*)capabilities;
-            ScaleCurrentExtent(caps);
+            if (Spatial && Stats)
+                Console.Error.WriteLine($"[upscale] surface {*(uint*)(caps + CapsCurrentExtent + ExtentWidth)}x{*(uint*)(caps + CapsCurrentExtent + ExtentHeight)}");
+            if (Filter != UpscaleFilter.Auto && CanScale(state, caps))
+                ScaleSurface(caps);
+            else
+                ScaleCurrentExtent(caps);
 
             uint supported = *(uint*)(caps + CapsSupportedTransforms);
             uint current = *(uint*)(caps + CapsCurrentTransform);
@@ -208,37 +745,39 @@ namespace Brovan.Core.Emulation.OS.Windows
             if (surface == IntPtr.Zero)
                 return default;
 
-            if (!_surfaces.TryGetValue(surface, out SurfaceState described))
-            {
-                if (!state.TryGetDevicePhysical(device, out IntPtr physicalDevice))
-                    return default;
-                described = Describe(physicalDevice, surface);
-                if (described == null)
-                    return default;
-            }
+            if (!state.TryGetDevicePhysical(device, out IntPtr physicalDevice))
+                return default;
+            SurfaceState described = Describe(physicalDevice, surface);
+            if (described == null)
+                return default;
 
+            SucceedRetiring(state, device, surface, (IntPtr*)(info + SwapOldSwapchain));
             uint guestFormat = *(uint*)(info + SwapImageFormat);
 
             byte* caps = stackalloc byte[CapsSize];
             new Span<byte>(caps, CapsSize).Clear();
             bool extentDiffers = false;
+            BrovVulkUpscale upscale = null;
 
             // Straight from the host, so these still carry the surface's real extent.
             if (BrovVulkApi.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(described.PhysicalDevice, surface, (IntPtr)caps) >= 0)
             {
                 ClampImageCount(info, caps);
-                ClampImageExtent(info, caps);
+                if (Spatial && CanScale(described, caps))
+                    upscale = PlanUpscale(device, described.PresentFamily, info, caps);
+                if (upscale == null)
+                    ClampImageExtent(info, caps);
                 ClampArrayLayers(info, caps);
                 ReconcileUsage(info, caps);
                 ReconcileCompositeAlpha(info, caps);
                 ReconcilePreTransform(info, caps);
-                extentDiffers = ExtentsDiffer(info, caps);
+                extentDiffers = upscale == null && ExtentsDiffer(info, caps);
             }
 
             ReconcileFormat(info, described, instance);
             ReconcilePresentMode(info, described);
 
-            return new SwapchainPlan(surface, guestFormat, *(uint*)(info + SwapImageFormat), described.HiddenTransform, extentDiffers);
+            return new SwapchainPlan(surface, guestFormat, *(uint*)(info + SwapImageFormat), described.HiddenTransform, extentDiffers, upscale);
         }
 
         public void NoteSwapchain(IntPtr swapchain, in SwapchainPlan plan)
@@ -324,16 +863,18 @@ namespace Brovan.Core.Emulation.OS.Windows
         // Reporting identity for a rotated surface, or a smaller extent for a scaled one, leaves the
         // swapchain permanently disagreeing with it, so a guest that rebuilds on VK_SUBOPTIMAL_KHR would
         // never stop. A real geometry change still reaches the guest as VK_ERROR_OUT_OF_DATE_KHR.
-        public int FilterAcquireResult(int result, IntPtr swapchain)
+        public int FilterAcquireResult(int result, IntPtr swapchain, uint index)
         {
+            if (Spatial && (result == 0 || result == Suboptimal) && _swapchains.TryGetValue(swapchain, out SwapchainPlan acquired))
+                acquired.Upscale?.Acquire(index);
             if (result != Suboptimal || _expectedSuboptimal == 0)
                 return result;
 
             return _swapchains.TryGetValue(swapchain, out SwapchainPlan plan) && plan.SuboptimalExpected ? 0 : result;
         }
 
-        public int FilterAcquireResult2(int result, IntPtr acquireInfo)
-            => acquireInfo == IntPtr.Zero ? result : FilterAcquireResult(result, *(IntPtr*)((byte*)acquireInfo + AcquireSwapchain));
+        public int FilterAcquireResult2(int result, IntPtr acquireInfo, uint index)
+            => acquireInfo == IntPtr.Zero ? result : FilterAcquireResult(result, *(IntPtr*)((byte*)acquireInfo + AcquireSwapchain), index);
 
         public IntPtr SurfaceOf(IntPtr swapchain) => _swapchains.TryGetValue(swapchain, out SwapchainPlan plan) ? plan.Surface : IntPtr.Zero;
 
@@ -372,6 +913,9 @@ namespace Brovan.Core.Emulation.OS.Windows
             {
                 if (plan.SuboptimalExpected)
                     _expectedSuboptimal--;
+                if (plan.Upscale != null)
+                    foreach (var frame in plan.Upscale.Frames)
+                        _proxies.Remove(frame.Image);
                 _swapchains.Remove(swapchain);
             }
 
@@ -397,6 +941,8 @@ namespace Brovan.Core.Emulation.OS.Windows
 
             state ??= new SurfaceState();
             state.PhysicalDevice = physicalDevice;
+            if (Spatial)
+                state.PresentFamily = FindPresentFamily(physicalDevice, surface);
             state.Formats = QueryFormats(physicalDevice, surface);
             state.PresentModes = QueryPresentModes(physicalDevice, surface);
             _surfaces[surface] = state;

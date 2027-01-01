@@ -19,7 +19,7 @@ final class ProgramSettings {
 
     static final String[] OVERRIDE_KEYS = {
             "controls", "pointer", "pointer_speed", "layout", "network", "jit_cache", "pipeline_cache", "background_compile",
-            "relax_vulkan", "low_memory", "cores", "render_scale", "display_scale", "sustained", "developer", "engine",
+            "relax_vulkan", "low_memory", "cores", "render_scale", "upscaler", "display_scale", "sustained", "developer", "engine",
             "show_fps", "x87"
     };
 
@@ -116,6 +116,7 @@ final class ProgramSettings {
     boolean pipelineCache() { return bool("pipeline_cache", defaults.pipelineCache()); }
     boolean backgroundCompile() { return bool("background_compile", defaults.backgroundCompile()); }
     boolean relaxVulkan() { return bool("relax_vulkan", defaults.relaxVulkan()); }
+    int upscaler() { return integer("upscaler", defaults.upscaler(), Settings.UPSCALERS.length); }
     boolean sustainedPerformance() { return bool("sustained", defaults.sustainedPerformance()); }
     boolean developerMode() { return bool("developer", defaults.developerMode()); }
     boolean showFps() { return bool("show_fps", defaults.showFps()); }
@@ -139,6 +140,7 @@ final class ProgramSettings {
             result.put("graphics.pipeline-cache", pipelineCache());
             result.put("graphics.background-compile", backgroundCompile());
             result.put("graphics.relax-vulkan", relaxVulkan());
+            result.put("graphics.upscaler", Settings.UPSCALERS[upscaler()]);
             result.put("graphics.render-scale", Math.round(Settings.RENDER_SCALES[renderScale()] * 100f) / 100.0);
             result.put("platform.low-memory", Settings.LOW_MEMORY_LEVELS[lowMemory()]);
             // Sustained performance asks for a steady lower clock, the opposite of the hint.

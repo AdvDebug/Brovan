@@ -158,6 +158,8 @@ public class ProfileActivity extends AppCompatActivity {
                 defaults.pointerMode(), own.pointerMode());
         choice(R.id.profile_network, "network", getResources().getStringArray(R.array.network_modes),
                 own.defaultNetwork(), own.network());
+        choice(R.id.profile_upscaling, "upscaler", getResources().getStringArray(R.array.upscalers),
+                defaults.upscaler(), own.upscaler());
         choice(R.id.profile_scale, "render_scale", getResources().getStringArray(R.array.render_scales),
                 defaults.renderScale(), own.renderScale());
         choice(R.id.profile_display_scale, "display_scale", Settings.displayScaleLabels(this),

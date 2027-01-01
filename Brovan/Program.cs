@@ -123,6 +123,8 @@ namespace Brovan
             Console.WriteLine("  --render-scale <f>");
             Console.WriteLine("                    Fraction of the window the program renders at, from 0.25 to 1. Below 1 its");
             Console.WriteLine("                    render targets get smaller and the display scales the result back up. Android only.");
+            Console.WriteLine("  --upscaler <name> auto, edge, bilinear or fsr (AMD FSR 1). Used below native render scale.");
+            Console.WriteLine("                    FSR uses bilinear below 0.5. Auto leaves the scaling to the display. Android only.");
             Console.WriteLine("  --show-fps        Show the frame rate, the frame time and a graph of recent frames in the top left");
             Console.WriteLine("                    corner of the window the program presents to.");
             Console.WriteLine("  --set graphics.d3d=<auto|dxvk|windows>");

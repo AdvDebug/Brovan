@@ -659,6 +659,7 @@ namespace Brovan.Generators
             ["vkWaitSemaphores"] = "BrovVulkParks.WaitSemaphores",
             ["vkAcquireNextImageKHR"] = "BrovVulkParks.AcquireNextImage",
             ["vkAcquireNextImage2KHR"] = "BrovVulkParks.AcquireNextImage2",
+            ["vkQueuePresentKHR"] = "BrovVulkWsi.Present",
             ["vkQueueSubmit"] = "BrovVulkRetire.QueueSubmit",
             ["vkQueueSubmit2"] = "BrovVulkRetire.QueueSubmit2",
             ["vkQueueBindSparse"] = "BrovVulkRetire.QueueBindSparse",
@@ -681,8 +682,8 @@ namespace Brovan.Generators
             ["vkResetFences"] = "if (rr == 0) BrovVulkGenMemory.FencesReset(st, p1, p2);",
             ["vkWaitSemaphores"] = "if (rr == 0) BrovVulkGenMemory.SemaphoresWaited(st, inst, p0, p1);",
             ["vkGetSemaphoreCounterValue"] = "if (rr == 0) BrovVulkGenMemory.SemaphoreValue(st, inst, p0, p1);",
-            ["vkQueueWaitIdle"] = "if (rr == 0) BrovVulkGenMemory.WorkFinished(st, inst);",
-            ["vkDeviceWaitIdle"] = "if (rr == 0) BrovVulkGenMemory.WorkFinished(st, inst);",
+            ["vkQueueWaitIdle"] = "if (rr == 0) { st.Wsi.Idle(st, System.IntPtr.Zero, p0); BrovVulkGenMemory.WorkFinished(st, inst); }",
+            ["vkDeviceWaitIdle"] = "if (rr == 0) { st.Wsi.Idle(st, p0, System.IntPtr.Zero); BrovVulkGenMemory.WorkFinished(st, inst); }",
             ["vkGetEventStatus"] = "if (rr == BrovVulkConstants.VK_EVENT_SET) BrovVulkGenMemory.WorkFinished(st, inst);",
         };
 
@@ -696,6 +697,8 @@ namespace Brovan.Generators
         private static readonly HashSet<string> RetainedChains = new HashSet<string>
         {
             "vkCreateDescriptorSetLayout",
+            "vkCreateRenderPass",
+            "vkCreateRenderPass2",
         };
 
         // The guest picks the handle ids of these creations, so that it can post them.
@@ -2227,12 +2230,17 @@ namespace Brovan.Generators
                 }
                 else if (kind == "StructIn" && StructId.ContainsKey(p.Type))
                 {
-                    if (retainsChains)
+                    bool renderPass = c.Name == "vkCreateRenderPass" || c.Name == "vkCreateRenderPass2";
+                    if (renderPass)
+                        b.Append("                if (BrovVulkWsi.Spatial) { st.RetainChains(); st.EnterChain(); }\n");
+                    else if (retainsChains)
                         b.Append("                st.RetainChains();\n");
                     if (p.Optional)
                         b.Append("                System.IntPtr ").Append(local).Append(" = r.ReadU32() != 0 ? BrovVulkGenStruct.Rebuild(").Append(StructId[p.Type]).Append(", r, st) : System.IntPtr.Zero;\n");
                     else
                         b.Append("                System.IntPtr ").Append(local).Append(" = BrovVulkGenStruct.RebuildRequired(").Append(StructId[p.Type]).Append(", r, st, \"").Append(p.Type).Append("\");\n");
+                    if (renderPass)
+                        b.Append("                if (BrovVulkWsi.Spatial) st.LeaveChain();\n");
                     shape.Add("s:" + StructId[p.Type]);
                     if (p == WaitTimeoutStructParam(m, c))
                     {
@@ -2515,13 +2523,15 @@ namespace Brovan.Generators
                 int parent = DeferredDestroyParentIndex(m, c, forgetIdx);
                 string type = c.Params[forgetIdx].Type;
                 string waits = "st.Parks.TryDeferDestroy(" + id + "u, \"" + type + "\", " + (parent >= 0 ? "p" + parent : "System.IntPtr.Zero") + ", p" + forgetIdx + ")";
-                string retire = type == "VkDevice" ? "st.Retire.TryDeferDevice(" + id + "u, p" + forgetIdx + ")"
+                string retire = type == "VkDevice" ? "st.Retire.TryDeferDevice(st, " + id + "u, p" + forgetIdx + ")"
                     : type == "VkInstance" ? "st.Retire.TryDeferInstance(st, " + id + "u, p" + forgetIdx + ", p" + forgetIdx + "Id)"
                     : parent >= 0 && c.Params[parent].Type == "VkDevice"
                         ? "st.Retire.TryDefer(" + id + "u, \"" + type + "\", p" + parent + ", p" + forgetIdx + ")"
                     : type == "VkSurfaceKHR" && parent >= 0
                         ? "st.Retire.TryDeferHeld(" + id + "u, \"" + type + "\", p" + parent + ", p" + forgetIdx + ")"
                         : null;
+                if (type == "VkSwapchainKHR" || type == "VkRenderPass")
+                    retire = "st.Wsi.TryDeferDestroy(st, " + id + "u, \"" + type + "\", p" + parent + ", p" + forgetIdx + ")";
                 string defer = retire == null ? waits : retire + " || " + waits;
                 guard = guard == null ? defer : "(" + guard + ") || " + defer;
             }
@@ -2820,7 +2830,10 @@ namespace Brovan.Generators
                 case "vkGetRayTracingShaderGroupHandlesKHR":
                 case "vkGetRayTracingShaderGroupHandlesNV": line = "st.CheckShaderGroupHandles(p0, p1, p2, p3, (ulong)p4);"; break;
                 case "vkReleaseSwapchainImagesKHR":
-                case "vkReleaseSwapchainImagesEXT": line = "st.CheckReleasedIndices(p1);"; break;
+                case "vkReleaseSwapchainImagesEXT":
+                    line = "st.CheckReleasedIndices(p1);";
+                    post.Add("                if (rr == 0) st.Wsi.ReleaseImages(p1);");
+                    break;
                 case "vkCmdUpdateBuffer": line = "st.CheckBufferSpan(p1, p2, p3);"; break;
                 case "vkCreateDescriptorSetLayout":
                     line = "GenState.SetLayoutShape p1layout = st.ReadSetLayout(p1);";
@@ -3413,6 +3426,7 @@ namespace Brovan.Generators
                     if (ci == null || dev == null || outp == null)
                         return;
                     b.Append("                BrovVulkWsi.SwapchainPlan wsiPlan = st.Wsi.ReconcileSwapchain(").Append(dev).Append(", ").Append(ci).Append(", st, inst);\n");
+                    check.Add("                rr = st.Wsi.FinishSwapchain(st, p0, p1, p3, wsiPlan, rr);");
                     post.Add("                if (rr >= 0) st.NoteSwapchain(" + outp + ", wsiPlan);");
                     return;
                 }
@@ -3421,6 +3435,7 @@ namespace Brovan.Generators
                 {
                     string swapchain = Arg(c, "swapchain");
                     int countIdx = c.Params.FindIndex(x => x.Name == "pSwapchainImageCount");
+                    check.Add("                if (rr >= 0 && p2pr != 0) st.Wsi.ReplaceImages(p1, p2a, p2c);");
                     if (swapchain != null && countIdx >= 0)
                         post.Add("                if (rr >= 0) st.Wsi.NoteSwapchainImages(" + swapchain + ", p" + countIdx + "a, p" + countIdx + "c);");
                     return;
@@ -3444,11 +3459,17 @@ namespace Brovan.Generators
                     return;
                 }
 
+                case "vkGetDeviceQueue":
+                    post.Add("                st.Wsi.NoteQueue(p0, p3, p1);");
+                    return;
+                case "vkGetDeviceQueue2":
+                    post.Add("                st.Wsi.NoteQueue(p0, p2, *(uint*)(p1 + BrovVulkLayout.MemberOffset[\"VkDeviceQueueInfo2.queueFamilyIndex\"]));");
+                    return;
                 case "vkAcquireNextImageKHR":
                 {
                     string swapchain = Arg(c, "swapchain");
                     if (swapchain != null)
-                        check.Add("                rr = st.Wsi.FilterAcquireResult(rr, " + swapchain + ");");
+                        check.Add("                rr = st.Wsi.FilterAcquireResult(rr, " + swapchain + ", p5);");
                     return;
                 }
 
@@ -3456,7 +3477,7 @@ namespace Brovan.Generators
                 {
                     string acquire = Arg(c, "pAcquireInfo");
                     if (acquire != null)
-                        check.Add("                rr = st.Wsi.FilterAcquireResult2(rr, " + acquire + ");");
+                        check.Add("                rr = st.Wsi.FilterAcquireResult2(rr, " + acquire + ", p2);");
                     return;
                 }
 

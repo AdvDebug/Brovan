@@ -641,7 +641,10 @@ namespace Brovan.Core.Emulation.OS.Windows
                 gaps.Etc2Transcode = MemoryBudget.Profile != MemoryProfile.Off
                     && SupportsTranscode(physicalDevice, TextureCompressionBC.FormatEtc2Rgba8Unorm)
                     && SupportsTranscode(physicalDevice, TextureCompressionBC.FormatEtc2Rgba8Srgb);
+            }
 
+            if (BrovVulkWsi.Spatial || (gaps.ImplementedBits & TextureCompressionBcBit) != 0)
+            {
                 uint count = 0;
                 BrovVulkApi.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, (IntPtr)(&count), IntPtr.Zero);
                 if (count != 0 && count <= 64)
@@ -2261,7 +2264,7 @@ namespace Brovan.Core.Emulation.OS.Windows
 
         internal static void ReleaseDevice(GenState st, IntPtr device)
         {
-            if (!st.Retire.IsCpu(device))
+            if (!st.Retire.IsCpu(device) && !st.Wsi.Retiring(device))
                 ReleaseHostDevice(st, device);
         }
 
@@ -2274,6 +2277,7 @@ namespace Brovan.Core.Emulation.OS.Windows
         internal static void ReleaseHostDevice(GenState st, IntPtr device)
         {
             VulkanStandInState state = st.StandIns;
+            st.Wsi.ReleaseDevice(device);
             PersistentPipelineCache.ReleaseDevice(st, device);
             WindowViewableMemory.ReleaseDevice(st, device);
             FillModeNonSolid.ReleaseDevice(state, device);

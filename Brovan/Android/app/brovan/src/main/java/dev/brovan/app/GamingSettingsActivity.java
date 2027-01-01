@@ -140,6 +140,8 @@ public class GamingSettingsActivity extends AppCompatActivity {
                 settings::setShowFps);
         toggle(list, R.string.settings_sustained, R.string.settings_sustained_summary, settings.sustainedPerformance(),
                 settings::setSustainedPerformance);
+        choice(list, R.string.settings_upscaling, getResources().getStringArray(R.array.upscalers),
+                settings.upscaler(), settings::setUpscaler);
         choice(list, R.string.settings_render_scale, getResources().getStringArray(R.array.render_scales),
                 settings.renderScale(), settings::setRenderScale);
     }

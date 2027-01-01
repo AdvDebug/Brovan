@@ -186,6 +186,8 @@ public class GameOptionsActivity extends AppCompatActivity {
                 .putExtra(ProgramSettings.EXTRA_PROFILE_ID, program.id())
                 .putExtra(ControlsActivity.EXTRA_LAYOUT, own.controlLayout()), REQUEST_CONTROLS));
 
+        choice(R.string.settings_upscaling, "upscaler", getResources().getStringArray(R.array.upscalers),
+                defaults.upscaler(), own.upscaler());
         choice(R.string.settings_render_scale, "render_scale", getResources().getStringArray(R.array.render_scales),
                 defaults.renderScale(), own.renderScale());
         toggle(R.string.settings_show_fps, "show_fps", defaults.showFps(), own.showFps());

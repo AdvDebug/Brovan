@@ -34,6 +34,14 @@ namespace Brovan.Core.Settings
         All = Windows | Linux | Android,
     }
 
+    public enum UpscaleFilter
+    {
+        Auto,
+        Edge,
+        Bilinear,
+        Fsr,
+    }
+
     public enum Direct3DRuntime
     {
         Auto,
@@ -181,6 +189,10 @@ namespace Brovan.Core.Settings
             Platforms = SettingPlatforms.Android,
             Help = "Fraction of the window the guest renders at. Below 1 every render target the program sizes from the surface gets smaller and the display scales the result back up.")]
         public float RenderScale { get; set; } = 1f;
+
+        [Setting("graphics.upscaler", SettingCategory.Graphics, Cli = "--upscaler", Platforms = SettingPlatforms.Android,
+            Help = "Vulkan filter below native resolution. Auto leaves the scaling to the display. FSR 1 enlarges and sharpens from 50% scale up, with bilinear below 50%.")]
+        public UpscaleFilter Upscaler { get; set; }
 
         [Setting("graphics.show-fps", SettingCategory.Graphics, Cli = "--show-fps",
             Platforms = SettingPlatforms.Desktop,

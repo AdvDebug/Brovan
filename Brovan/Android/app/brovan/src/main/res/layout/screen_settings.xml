@@ -19,6 +19,13 @@
                     </LinearLayout>
                 </LinearLayout>
                 <LinearLayout style="@style/SettingsIconRow.Card">
+                    <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_upscale" />
+                    <LinearLayout style="@style/SettingsChoiceInline">
+                        <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_upscaling" />
+                        <TextView android:id="@+id/upscaling" style="@style/SettingsChoiceValue.Inline" />
+                    </LinearLayout>
+                </LinearLayout>
+                <LinearLayout style="@style/SettingsIconRow.Card">
                     <ImageView style="@style/SettingsRowIcon" android:src="@drawable/ic_row_display" />
                     <LinearLayout style="@style/SettingsChoiceInline">
                         <TextView style="@style/SettingsChoiceLabel.Inline" android:text="@string/settings_display_scale" />
