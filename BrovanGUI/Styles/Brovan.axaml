@@ -596,6 +596,17 @@
         <Setter Property="Line" Value="{DynamicResource CardLine}" />
     </Style>
 
+    <Style Selector="views|StepBorder.keycap">
+        <Setter Property="Fill" Value="{DynamicResource BgSelected}" />
+        <Setter Property="Padding" Value="9,3,9,4" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <Style Selector="views|StepBorder.keycap TextBlock">
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+
     <Style Selector="views|DotIcon">
         <Setter Property="Fill" Value="{DynamicResource TextPrimary}" />
         <Setter Property="VerticalAlignment" Value="Center" />

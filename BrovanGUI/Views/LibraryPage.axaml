@@ -163,7 +163,6 @@
                                     <TextBlock Text="Sign in" Foreground="{DynamicResource OnAccent}" />
                                 </Button>
                                 <TextBlock Classes="soft warntext" Text="{Binding Status}" TextWrapping="Wrap" IsVisible="{Binding Status, Converter={x:Static ObjectConverters.IsNotNull}}" />
-                                <TextBlock Classes="soft" FontSize="13" TextWrapping="Wrap" Text="Encrypted with Steam's own key before it leaves this window. Brovan never stores it." />
                             </StackPanel>
                         </Grid>
                         <StackPanel Spacing="14" IsVisible="{Binding Guarded}">
@@ -201,17 +200,25 @@
                             <views:StepBorder Grid.Row="1" Width="28" Height="28" Fill="{DynamicResource BgSelected}" VerticalAlignment="Top" HorizontalAlignment="Left">
                                 <TextBlock Text="2" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                             </views:StepBorder>
-                            <TextBlock Grid.Row="1" Grid.Column="1" Text="Epic then shows a page of text with a code. Copy all of it." TextWrapping="Wrap" Margin="0,4,0,0" />
+                            <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="7">
+                                <TextBlock Text="On the page with the code, press" VerticalAlignment="Center" />
+                                <views:StepBorder Classes="keycap">
+                                    <TextBlock Text="Ctrl + A" />
+                                </views:StepBorder>
+                                <TextBlock Text="then" VerticalAlignment="Center" />
+                                <views:StepBorder Classes="keycap">
+                                    <TextBlock Text="Ctrl + C" />
+                                </views:StepBorder>
+                            </StackPanel>
                             <views:StepBorder Grid.Row="2" Width="28" Height="28" Fill="{DynamicResource BgSelected}" VerticalAlignment="Top" HorizontalAlignment="Left">
                                 <TextBlock Text="3" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                             </views:StepBorder>
                             <StackPanel Grid.Row="2" Grid.Column="1" Spacing="9" Margin="0,4,0,0">
-                                <TextBlock Text="Come back here. Brovan takes the code from what you copied." TextWrapping="Wrap" />
+                                <TextBlock Text="Come back here." TextWrapping="Wrap" />
                                 <TextBox Text="{Binding Typed}" PlaceholderText="Or paste it here" AutomationProperties.Name="Epic's code" />
                                 <TextBlock Classes="soft" Text="{Binding Status}" TextWrapping="Wrap" IsVisible="{Binding Status, Converter={x:Static ObjectConverters.IsNotNull}}" />
                             </StackPanel>
                         </Grid>
-                        <TextBlock Classes="soft" FontSize="13" TextWrapping="Wrap" Text="Brovan never sees your Epic password. Brovan is not an official Epic Games app." />
                     </StackPanel>
                 </views:StepBorder>
             </ScrollViewer>

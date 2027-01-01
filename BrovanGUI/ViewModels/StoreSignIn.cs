@@ -394,7 +394,8 @@ namespace BrovanGUI.ViewModels
             Status = Store.Describe(Reply);
         }
 
-        [GeneratedRegex("\"authorizationCode\"\\s*:\\s*\"([0-9a-fA-F]{32})\"")]
+        // A browser that shows the answer as a table copies it without the quotes.
+        [GeneratedRegex("authorizationCode\"?\\s*:?\\s*\"?([0-9a-fA-F]{32})(?![0-9a-fA-F])")]
         private static partial Regex Field();
 
         [GeneratedRegex("^\"?([0-9a-fA-F]{32})\"?$")]
