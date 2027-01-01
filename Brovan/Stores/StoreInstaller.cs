@@ -1165,6 +1165,63 @@ namespace Brovan.Stores
             return state;
         }
 
+        public static void Remove(string root)
+        {
+            if (!Directory.Exists(root))
+                throw new StoreException(StoreFailure.Failed, "Its folder is not there.");
+            FolderState installed = Inspect(root, out bool busy);
+            if (busy)
+                throw new StoreException(StoreFailure.Busy, "A download still uses this game's folder.");
+            if (installed == null || Path.GetPathRoot(root) == root)
+                throw new StoreException(StoreFailure.Failed, "Brovan did not install this folder, so it does not delete it.");
+
+            try
+            {
+                // On Windows the move fails while any file is open, so a game that runs keeps all of them.
+                string moved = Path.TrimEndingDirectorySeparator(root) + ".removed-" + Guid.NewGuid().ToString("N")[..8];
+                Directory.Move(root, moved);
+                Directory.Move(moved, root);
+                DeleteFolder(root);
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                throw new StoreException(StoreFailure.Busy, "The game's files are in use. Close the game first.");
+            }
+        }
+
+        // The state folder goes last, so a removal that stopped in the middle still knows its folder.
+        internal static void DeleteFolder(string root)
+        {
+            string state = Path.Combine(root, StateDirectory);
+            foreach (string path in Directory.GetFileSystemEntries(root))
+            {
+                if (Path.GetFileName(path) != StateDirectory)
+                    DeleteEntry(path);
+            }
+            if (Directory.Exists(state))
+                DeleteEntry(state);
+            Directory.Delete(root);
+        }
+
+        private static void DeleteEntry(string path)
+        {
+            FileAttributes attributes = File.GetAttributes(path);
+            bool link = (attributes & FileAttributes.ReparsePoint) != 0;
+            if (!link && (attributes & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+            if ((attributes & FileAttributes.Directory) == 0)
+            {
+                File.Delete(path);
+                return;
+            }
+            if (!link)
+            {
+                foreach (string child in Directory.GetFileSystemEntries(path))
+                    DeleteEntry(child);
+            }
+            Directory.Delete(path);
+        }
+
         // Null when another call is in it, or when nothing was installed there.
         public static IDisposable Hold(string root, out FolderState folder, out bool busy)
         {
@@ -1199,7 +1256,7 @@ namespace Brovan.Stores
             string state = Path.Combine(root, StateDirectory);
             FolderState current = Inspect(root, out bool busy);
             if (busy)
-                throw new StoreException(StoreFailure.Failed, "Another install is using this game's folder.");
+                throw new StoreException(StoreFailure.Busy, "Another install is using this game's folder.");
             InstallGeneration installed = current is { Published: true } ? current.Generation
                 : current is { Generation.Staged: true } ? current.Generation.Base : null;
             if (installed != null && installed.Source.Equals(targetSource, StringComparison.OrdinalIgnoreCase))
@@ -1484,7 +1541,7 @@ namespace Brovan.Stores
                         return held;
                     Thread.Sleep(50);
                 }
-                throw new StoreException(StoreFailure.Failed, "Another install is using this game's folder.");
+                throw new StoreException(StoreFailure.Busy, "Another install is using this game's folder.");
             }
 
             public void Dispose() => _file.Dispose();

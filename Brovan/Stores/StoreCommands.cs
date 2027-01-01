@@ -60,6 +60,14 @@ namespace Brovan.Stores
                     return Local(request, (client, root) => Switch(client, root, Text(request, "operation")));
                 if (op == "installCancel")
                     return Local(request, (client, root) => CancelInstall(client, root, Text(request, "operation")));
+                if (op == "installRemove")
+                {
+                    return Local(request, (_, root) =>
+                    {
+                        StoreInstaller.Remove(root);
+                        return Reply(_ => { });
+                    });
+                }
                 if (op == "updates")
                     return Local(request, (client, root) => CheckUpdate(client, root, request));
                 if (op == "clientPrepare")
@@ -534,7 +542,7 @@ namespace Brovan.Stores
             {
                 FolderState folder = StoreInstaller.Inspect(root, out bool busy);
                 if (busy)
-                    throw new StoreException(StoreFailure.Failed, "Another install is using this game's folder.");
+                    throw new StoreException(StoreFailure.Busy, "Another install is using this game's folder.");
                 bool resume = folder is { Published: false } && folder.Generation.Operation == operation;
                 if (kind == InstallKind.Repair || resume)
                 {
@@ -582,7 +590,7 @@ namespace Brovan.Stores
         {
             FolderState folder = StoreInstaller.Inspect(root, out bool busy);
             if (busy)
-                throw new StoreException(StoreFailure.Failed, "Another install is using this game's folder.");
+                throw new StoreException(StoreFailure.Busy, "Another install is using this game's folder.");
             if (folder is not { Published: false } || folder.Generation.Staged || folder.Generation.Legacy
                 || ManifestCache.Matches(folder.Generation.Source, live.PlanDigest)
                 || !folder.Generation.BuildKey.Equals(live.BuildKey, StringComparison.OrdinalIgnoreCase))
@@ -624,7 +632,12 @@ namespace Brovan.Stores
                     WriteGeneration(writer, status.Generation);
                 if (status.State == DownloadState.Failed)
                 {
-                    writer.WriteString("error", status.Failure == StoreFailure.Network ? "network" : "failed");
+                    writer.WriteString("error", status.Failure switch
+                    {
+                        StoreFailure.Network => "network",
+                        StoreFailure.Busy => "busy",
+                        _ => "failed",
+                    });
                     writer.WriteString("message", status.Message ?? "");
                 }
             });
@@ -749,8 +762,6 @@ namespace Brovan.Stores
                 writer.WriteNumber("again", answer.AgainMs);
             });
         }
-
-        private static string Name<T>(T value) where T : struct, Enum => JsonNamingPolicy.CamelCase.ConvertName(value.ToString());
 
         private static string ClientUpdate(string steam)
         {
@@ -894,6 +905,7 @@ namespace Brovan.Stores
                 StoreFailure.BadCode => "badCode",
                 StoreFailure.BadPassword => "badPassword",
                 StoreFailure.RateLimited => "rateLimited",
+                StoreFailure.Busy => "busy",
                 _ => "failed",
             });
             writer.WriteString("message", message);

@@ -19,6 +19,7 @@ namespace Brovan.Stores
         BadCode,
         BadPassword,
         RateLimited,
+        Busy,
         Failed,
     }
 
@@ -59,6 +60,8 @@ namespace Brovan.Stores
 
     internal static class StoreJson
     {
+        public static string Name<T>(T value) where T : struct, Enum => JsonNamingPolicy.CamelCase.ConvertName(value.ToString());
+
         public static string Text(JsonElement element, string name) =>
             element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 

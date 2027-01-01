@@ -166,18 +166,13 @@ namespace Brovan.Stores
 
         private static void DeleteDownload(string root)
         {
-            string state = Path.Combine(root, StoreInstaller.StateDirectory);
-            if (!Directory.Exists(state))
+            if (!Directory.Exists(Path.Combine(root, StoreInstaller.StateDirectory)))
                 return;
             try
             {
-                foreach (string file in Directory.EnumerateFiles(root))
-                    File.Delete(file);
-                // It says that the folder is a download, so it goes last.
-                Directory.Delete(state, true);
-                Directory.Delete(root);
+                StoreInstaller.DeleteFolder(root);
             }
-            catch (DirectoryNotFoundException)
+            catch (Exception missing) when (missing is DirectoryNotFoundException or FileNotFoundException)
             {
                 // Another call was here first.
             }

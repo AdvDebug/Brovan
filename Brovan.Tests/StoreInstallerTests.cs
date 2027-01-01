@@ -223,6 +223,49 @@ namespace Brovan.Tests
         }
 
         [Fact]
+        public void RemoveTakesOnlyAnInstalledFolder()
+        {
+            Directory.CreateDirectory(_root);
+            File.WriteAllText(Path.Combine(_root, "own.txt"), "own");
+            Assert.Throws<StoreException>(() => StoreInstaller.Remove(_root));
+            Assert.True(File.Exists(Path.Combine(_root, "own.txt")));
+
+            string state = Path.Combine(_root, StoreInstaller.StateDirectory);
+            Directory.CreateDirectory(state);
+            InstallJournal.Create(Path.Combine(state, "journal"), new InstallGeneration(new string('A', 40), "one:install", false, "1", "game.exe", "", "", ""),
+                0, 0, Array.Empty<int>(), true).Dispose();
+            string locked = Path.Combine(_root, "read-only.dat");
+            File.WriteAllText(locked, "");
+            File.SetAttributes(locked, FileAttributes.ReadOnly);
+            StoreInstaller.Remove(_root);
+            Assert.False(Directory.Exists(_root));
+            Assert.Empty(Directory.GetDirectories(Path.GetTempPath(), Path.GetFileName(_root) + "*"));
+            Assert.Throws<StoreException>(() => StoreInstaller.Remove(_root));
+        }
+
+        [Fact]
+        public void AStoppedRemovalGoesOnWithTheNextOne()
+        {
+            string state = Path.Combine(_root, StoreInstaller.StateDirectory);
+            Directory.CreateDirectory(state);
+            InstallJournal.Create(Path.Combine(state, "journal"), new InstallGeneration(new string('A', 40), "one:install", false, "1", "game.exe", "", "", ""),
+                0, 0, Array.Empty<int>(), true).Dispose();
+            string open = Path.Combine(_root, "open.dat");
+            File.WriteAllText(open, "");
+            if (OperatingSystem.IsWindows())
+            {
+                using (new FileStream(open, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    Assert.Equal(StoreFailure.Busy, Assert.Throws<StoreException>(() => StoreInstaller.Remove(_root)).Kind);
+                Assert.True(File.Exists(open));
+            }
+
+            File.Delete(open);
+            Assert.NotNull(StoreInstaller.Inspect(_root, out _));
+            StoreInstaller.Remove(_root);
+            Assert.False(Directory.Exists(_root));
+        }
+
+        [Fact]
         public async Task StagedUpdateKeepsTheOldBuildPlayableUntilTheSwitch()
         {
             var update = await StageUpdate();
