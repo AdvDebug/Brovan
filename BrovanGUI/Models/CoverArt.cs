@@ -1,5 +1,9 @@
+using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using Avalonia;
 using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using Avalonia.Threading;
 using Microsoft.Win32;
 using SkiaSharp;
@@ -186,6 +190,96 @@ namespace BrovanGUI.Models
         }
     }
 
+    // Taken on the UI thread, which owns the picture. Make can run on any thread.
+    public sealed class CoverFit
+    {
+        private const int Dot = 4;
+        private const double SharpFrom = 0.5;
+        private static readonly Vector Dpi = new Vector(96, 96);
+
+        private readonly byte[]? Source;
+        private readonly PixelSize From;
+        private readonly PixelSize To;
+        private readonly int Step;
+        private readonly int Steps;
+
+        public CoverFit(Bitmap Picture, PixelSize To, int Step, int Steps)
+        {
+            this.To = To;
+            this.Step = Step;
+            this.Steps = Steps;
+            From = Picture.PixelSize;
+            if (Picture.Format != PixelFormats.Bgra8888)
+                return;
+
+            // A buffer of this size goes to the large object heap, and every scroll step would bring a collection closer.
+            int Length = From.Width * From.Height * Dot;
+            Source = ArrayPool<byte>.Shared.Rent(Length);
+            Pinned(Source, Address => Picture.CopyPixels(new PixelRect(From), Address, Length, From.Width * Dot));
+        }
+
+        public Bitmap? Make()
+        {
+            if (Source == null)
+                return null;
+
+            double Scale = Math.Max((double)To.Width / From.Width, (double)To.Height / From.Height);
+            float Wide = (float)(To.Width / Scale), High = (float)(To.Height / Scale);
+            SKRect Part = SKRect.Create((From.Width - Wide) / 2, (From.Height - High) / 2, Wide, High);
+            SKSamplingOptions Sampling = Scale >= SharpFrom ? new SKSamplingOptions(SKCubicResampler.Mitchell)
+                : new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear);
+            int Length = To.Width * To.Height * Dot;
+            byte[] Pixels = ArrayPool<byte>.Shared.Rent(Length);
+            Bitmap? Made = null;
+            try
+            {
+                Pixels.AsSpan(0, Length).Clear();
+                Pinned(Source, Old => Pinned(Pixels, New =>
+                {
+                    using SKImage Whole = SKImage.FromPixels(new SKImageInfo(From.Width, From.Height, SKColorType.Bgra8888, SKAlphaType.Premul), Old, From.Width * Dot);
+                    using (SKSurface Drawn = SKSurface.Create(new SKImageInfo(To.Width, To.Height, SKColorType.Bgra8888, SKAlphaType.Premul), New, To.Width * Dot))
+                        Drawn.Canvas.DrawImage(Whole, Part, SKRect.Create(To.Width, To.Height), Sampling);
+                    CutCorners(Pixels);
+                    Made = new Bitmap(PixelFormats.Bgra8888, AlphaFormat.Premul, New, To, Dpi, To.Width * Dot);
+                }));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(Pixels);
+                ArrayPool<byte>.Shared.Return(Source);
+            }
+
+            return Made;
+        }
+
+        private void CutCorners(byte[] Pixels)
+        {
+            int Stride = To.Width * Dot;
+            for (int Row = 0; Row < Math.Min(Step * Steps, To.Height); Row++)
+            {
+                int Cut = Math.Min((Steps - Row / Step) * Step, To.Width) * Dot;
+                foreach (int Line in new[] { Row, To.Height - 1 - Row })
+                {
+                    Pixels.AsSpan(Line * Stride, Cut).Clear();
+                    Pixels.AsSpan((Line + 1) * Stride - Cut, Cut).Clear();
+                }
+            }
+        }
+
+        private static void Pinned(byte[] Bytes, Action<IntPtr> Use)
+        {
+            GCHandle Held = GCHandle.Alloc(Bytes, GCHandleType.Pinned);
+            try
+            {
+                Use(Held.AddrOfPinnedObject());
+            }
+            finally
+            {
+                Held.Free();
+            }
+        }
+    }
+
     public sealed class ArtShelf
     {
         private readonly Queue<(LazyArt Art, int Generation)> Held = new Queue<(LazyArt, int)>();
@@ -221,6 +315,7 @@ namespace BrovanGUI.Models
         private const long MaxFileBytes = 32 * 1024 * 1024;
         private const long MaxPixels = 64 * 1024 * 1024;
         private const int MaxRatio = 6;
+        private const int RetryMilliseconds = 30_000;
 
         private readonly ArtShelf Shelf;
         private string? Source;
@@ -228,6 +323,8 @@ namespace BrovanGUI.Models
         private bool Asked;
         private int Generation;
         private int Views;
+        private bool Counted;
+        private long RetryAt;
 
         public LazyArt(ArtShelf Shelf)
         {
@@ -238,13 +335,18 @@ namespace BrovanGUI.Models
 
         public bool InView => Views > 0;
 
-        public bool Exists => Source != null;
+        public bool Exists => Source != null && RetryAt == 0;
+
+        public bool IsLoading => Asked && Image == null && RetryAt == 0;
+
+        // Heroes do not count their views.
+        private bool IsWanted => !Counted || Volatile.Read(ref Views) > 0;
 
         public Bitmap? Value
         {
             get
             {
-                if (!Asked && Source != null)
+                if (!Asked && Source != null && Environment.TickCount64 >= RetryAt)
                     Load(Source);
 
                 return Image;
@@ -257,10 +359,15 @@ namespace BrovanGUI.Models
                 return;
 
             Source = Path;
+            RetryAt = 0;
             Drop();
         }
 
-        public void Enter() => Views++;
+        public void Enter()
+        {
+            Counted = true;
+            Views++;
+        }
 
         public void Leave() => Views--;
 
@@ -288,8 +395,10 @@ namespace BrovanGUI.Models
             int Mine = Generation;
             Task.Run(async () =>
             {
-                string? Local = StoreCovers.IsAddress(Path) ? await StoreCovers.Fetch(Path) : Path;
-                Bitmap? Loaded = Local == null ? null : Read(Local);
+                bool Remote = StoreCovers.IsAddress(Path);
+                string? Local = Remote ? await StoreCovers.Fetch(Path, () => IsWanted) : Path;
+                bool Passed = !IsWanted;
+                Bitmap? Loaded = Local == null || Passed ? null : Read(Local);
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (Mine != Generation)
@@ -299,7 +408,14 @@ namespace BrovanGUI.Models
                     }
 
                     Image = Loaded;
-                    if (Loaded == null)
+                    if (Loaded != null)
+                        RetryAt = 0;
+                    if (Loaded == null && (Remote || Passed))
+                    {
+                        Asked = false;
+                        RetryAt = Passed ? 0 : Environment.TickCount64 + RetryMilliseconds;
+                    }
+                    else if (Loaded == null)
                         Source = null;
                     else
                         Shelf.Hold(this, Mine);

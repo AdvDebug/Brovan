@@ -5,6 +5,7 @@ using Avalonia.Controls.Documents;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Styling;
+using Avalonia.Threading;
 using BrovanGUI.Models;
 
 namespace BrovanGUI.Views
@@ -90,6 +91,9 @@ namespace BrovanGUI.Views
         }
 
         private LazyArt? Shown;
+        private Bitmap? Fitted;
+        private (Bitmap? From, PixelSize Size, int Step) FittedFor;
+        private bool Fitting;
 
         protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs Event)
         {
@@ -101,6 +105,7 @@ namespace BrovanGUI.Views
         {
             base.OnDetachedFromVisualTree(Event);
             Show(null);
+            DropFitted();
         }
 
         protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs Change)
@@ -129,6 +134,54 @@ namespace BrovanGUI.Views
             Next.Enter();
         }
 
+        private void DropFitted()
+        {
+            Bitmap? Old = Fitted;
+            Fitted = null;
+            FittedFor = default;
+            Old?.Dispose();
+        }
+
+        // Scaling a picture costs far more than copying it, and a scroll draws every cover again for each frame.
+        private bool DrawFitted(DrawingContext Context, Bitmap Picture, Rect Area, double Step)
+        {
+            double Scaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1;
+            PixelSize Size = new PixelSize((int)Math.Round(Area.Width * Scaling), (int)Math.Round(Area.Height * Scaling));
+            (Bitmap? From, PixelSize Size, int Step) Wanted = (Picture, Size, (int)Math.Round(Step * Scaling));
+            if (Fitted != null && FittedFor == Wanted)
+            {
+                using (Context.PushRenderOptions(new RenderOptions { BitmapInterpolationMode = BitmapInterpolationMode.None }))
+                    Context.DrawImage(Fitted, new Rect(Fitted.Size), new Rect(0, 0, Size.Width / Scaling, Size.Height / Scaling));
+                return true;
+            }
+
+            if (!Fitting && FittedFor != Wanted)
+            {
+                Fitting = true;
+                CoverFit Work = new CoverFit(Picture, Wanted.Size, Wanted.Step, Steps);
+                Task.Run(() =>
+                {
+                    Bitmap? Made = Work.Make();
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        Fitting = false;
+                        if (VisualRoot == null)
+                        {
+                            Made?.Dispose();
+                            return;
+                        }
+
+                        DropFitted();
+                        Fitted = Made;
+                        FittedFor = Wanted;
+                        InvalidateVisual();
+                    });
+                });
+            }
+
+            return false;
+        }
+
         protected override Size MeasureOverride(Size Available)
         {
             return double.IsInfinity(Available.Width) ? default : new Size(Available.Width, Available.Width * Ratio);
@@ -141,12 +194,16 @@ namespace BrovanGUI.Views
                 return;
 
             double Step = CompanionView.DeviceScale(this, StepSize);
-            using (Context.PushGeometryClip(StepShape.Of(Area, Step, Steps)))
+            Bitmap? Picture = Cover?.Value;
+            if (Picture == null || !DrawFitted(Context, Picture, Area, Step))
             {
-                if (Cover?.Value is Bitmap Picture)
-                    DrawCover(Context, Picture, Area);
-                else
-                    DrawTile(Context, Area);
+                using (Context.PushGeometryClip(StepShape.Of(Area, Step, Steps)))
+                {
+                    if (Picture != null)
+                        DrawCover(Context, Picture, Area);
+                    else
+                        DrawTile(Context, Area);
+                }
             }
 
             if (Line != null)
@@ -160,7 +217,7 @@ namespace BrovanGUI.Views
             double Scale = Math.Max(Area.Width / Picture.Size.Width, Area.Height / Picture.Size.Height);
             Size Shown = new Size(Area.Width / Scale, Area.Height / Scale);
             Rect From = new Rect(new Point((Picture.Size.Width - Shown.Width) / 2, (Picture.Size.Height - Shown.Height) / 2), Shown);
-            using (Context.PushRenderOptions(new RenderOptions { BitmapInterpolationMode = BitmapInterpolationMode.HighQuality }))
+            using (Context.PushRenderOptions(new RenderOptions { BitmapInterpolationMode = BitmapInterpolationMode.LowQuality }))
                 Context.DrawImage(Picture, From, Area);
         }
 
@@ -170,7 +227,7 @@ namespace BrovanGUI.Views
 
             if (Icon is Bitmap Picture)
                 DrawIcon(Context, Picture, Area);
-            else if (Initial is string Text && Ink != null)
+            else if (Initial is string Text && Ink != null && Cover?.IsLoading != true)
             {
                 FormattedText Letter = new FormattedText(Text, CultureInfo.CurrentCulture, FlowDirection.LeftToRight,
                     new Typeface(TextElement.GetFontFamily(this), FontStyle.Normal, FontWeight.SemiBold), Math.Min(46, Area.Width * 0.4), Ink);
