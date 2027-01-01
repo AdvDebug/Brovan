@@ -52,6 +52,7 @@
 //   26100.8246 x86: ?OpenSharedResourceInternalImpl@CDevice@@QAEJAAUD3D11_DXGI_SHARED_RESOURCE@@AAUSD3D11SharedResourceCreationArgs@@HABU_GUID@@PAPAX_N4PAUID3D11LayeredUseCounted@@@Z: no description pointer at +0x3C where the dimension dispatch starts
 //   28000.1896 x64: no public PDB
 //   28000.3365 x64: ?OpenSharedResourceInternalImpl@CDevice@@QEAAJAEAUD3D11_DXGI_SHARED_RESOURCE@@AEAUSD3D11SharedResourceCreationArgs@@HAEBU_GUID@@PEAPEAX_N4PEAUID3D11LayeredUseCounted@@@Z: no description pointer at +0x3C where the dimension dispatch starts
+//   28000.3779 x64: ?OpenSharedResourceInternalImpl@CDevice@@QEAAJAEAUD3D11_DXGI_SHARED_RESOURCE@@AEAUSD3D11SharedResourceCreationArgs@@HAEBU_GUID@@PEAPEAX_N4PEAUID3D11LayeredUseCounted@@@Z: no description pointer at +0x3C where the dimension dispatch starts
 // </auto-generated>
 
 using System;
