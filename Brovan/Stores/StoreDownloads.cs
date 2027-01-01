@@ -38,6 +38,7 @@ namespace Brovan.Stores
             public DownloadState State;
             public StoreFailure Failure;
             public string Message;
+            public Task Work;
         }
 
         public static void Remember(string key, PreparedInstall install)
@@ -119,7 +120,7 @@ namespace Brovan.Stores
                 };
                 if (downloads.HasValue)
                     options.Downloads = Math.Clamp(downloads.Value, 1, 16);
-                _ = Task.Run(() => RunAsync(job, install, source, root, options));
+                job.Work = Task.Run(() => RunAsync(job, install, source, root, options));
                 _current = job;
                 taken = true;
                 return true;
@@ -180,6 +181,15 @@ namespace Brovan.Stores
                 if (_current is { State: DownloadState.Running } job && (key == null || job.Key == key))
                     job.Cancel.Cancel();
             }
+        }
+
+        public static void StopAndWait(int milliseconds)
+        {
+            Task work;
+            lock (Gate)
+                work = _current is { State: DownloadState.Running } job ? job.Work : null;
+            Stop(null);
+            work?.Wait(milliseconds);
         }
 
         public static DownloadStatus Status()

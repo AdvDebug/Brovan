@@ -8,6 +8,7 @@ using Brovan.Core.Helpers;
 using Brovan.Core.Helpers.WindowsImage;
 using Brovan.Core.Settings;
 using Brovan.Core;
+using Brovan.Stores;
 using static Brovan.GeneralHelper;
 using static Brovan.Core.Helpers.BinaryHelpers;
 
@@ -89,6 +90,7 @@ namespace Brovan
             Console.WriteLine("  --list-installed <base>         Print the Windows guest's installed-program catalog as JSON.");
             Console.WriteLine("  --installed-fingerprint <base>  Print the catalog fingerprint as JSON.");
             Console.WriteLine("  --direct3d-state  Print what Direct3D 12 programs get on this computer's graphics card as JSON.");
+            Console.WriteLine("  --stores          Serve the launcher's Steam and Epic requests, one JSON object per line.");
             Console.WriteLine("  -s, --silent      Run the emulator in silent mode, which only shows std output coming from the emulated program.");
             Console.WriteLine("  -c, --command     Execute commands directly, seperated by ';'.");
             Console.WriteLine("  --net=<mode>      Set host networking policy: none, loopback (default), full");
@@ -345,6 +347,13 @@ namespace Brovan
             if (args[0] == "--version")
             {
                 Console.Out.WriteLine(DiagnosticLog.BuildDisplay);
+                return;
+            }
+
+            if (args[0] == "--stores")
+            {
+                DiagnosticLog.BeginTool(args[0]);
+                StoreServer.RunOnConsole();
                 return;
             }
 
