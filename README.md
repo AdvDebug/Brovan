@@ -48,9 +48,9 @@ Brovan runs Windows programs and games in a sandbox, on Windows, Linux and Andro
 1. **Download** Brovan for [Windows](https://github.com/AdvDebug/Brovan/releases/download/latest-build/Brovan-win-x64.zip) or [Linux](https://github.com/AdvDebug/Brovan/releases/download/latest-build/Brovan-linux-x64.tar.gz) from the [latest build](https://github.com/AdvDebug/Brovan/releases/tag/latest-build).
 2. **Extract it** and open **BrovanGUI**.
 3. **Follow the welcome screen.** It copies your Windows registry once, after one administrator prompt, and offers **Install DXVK**, which most games need. On Linux, it asks for a [Windows 11 ISO](https://www.microsoft.com/software-download/windows11) instead and takes the system files from it.
-4. **Drop the game's `.exe`** on the window, or click **+** next to **Library**, then click **Launch**.
+4. **Drop the game's `.exe`** on the window, or click **Add**, then click **Launch**.
 
-<p align="center"><img src="docs/images/launcher.png" alt="The BrovanGUI library with Hollow Knight: Silksong running" width="80%" /><br/><sub>Each game keeps its own settings and a list of its recent runs.</sub></p>
+<p align="center"><img src="docs/images/launcher.png" alt="The BrovanGUI library with game covers" width="80%" /><br/><sub>Each game keeps its own settings and a list of its recent runs.</sub></p>
 
 <details>
 <summary><b>Make games run faster</b></summary>
