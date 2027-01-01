@@ -36,6 +36,8 @@
     </ItemGroup>
 
     <ItemGroup>
+        <EmbeddedResource Include="Core\Emulation\OS\SharedHelpers\WindowManager\FrameBadge.gz" LogicalName="FrameBadge.gz" />
+        <EmbeddedResource Include="Core\Emulation\OS\SharedHelpers\WindowManager\FrameBadge-LICENSE.txt" LogicalName="FrameBadge-LICENSE.txt" />
         <EmbeddedResource Include="Core\Emulation\OS\Windows\Devices\VulkanImpls\Shaders\*.spv" LogicalName="VulkanImpls.%(Filename)%(Extension)" />
     </ItemGroup>
 

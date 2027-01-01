@@ -1,128 +1,109 @@
 using System;
+using System.Globalization;
+using System.IO.Compression;
 
 namespace Brovan.Core.Emulation.OS.SharedHelpers
 {
     internal sealed class FrameBadge
     {
-        private const int Bars = 60;
-        private const int GlyphWidth = 5;
-        private const int GlyphHeight = 7;
-        private const int Pad = 6;
-        private const int GraphHeight = 16;
-        private const int BarWidth = 2;
+        private const string Letters = "0123456789.FPSms ";
+        private const int Cell = 8;
+        private const int Line = 17;
+        private const int GlyphBytes = Cell * Line * 16;
+        private const uint Background = 0xDC121212;
+        private const uint White = 0xFFF6F6F6;
+        private const uint Divider = 0xF08C8C8C;
 
-        private const uint Background = 0x8C000000;
-        private const uint RateColor = 0xFFFFFFFF;
-        private const uint TimeColor = 0xFFCFCFCF;
-        private const uint BarColor = 0xFF7FD18B;
-        private const uint SlowBarColor = 0xFFF0A35A;
-
-        private const string GlyphChars = "0123456789.FPSms";
-        private static readonly byte[] Glyphs =
-        {
-            0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E,
-            0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E,
-            0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F,
-            0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E,
-            0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02,
-            0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E,
-            0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E,
-            0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08,
-            0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E,
-            0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C,
-            0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10,
-            0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10,
-            0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E,
-            0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11,
-            0x00, 0x00, 0x0E, 0x10, 0x0E, 0x01, 0x1E,
-        };
-
-        private readonly uint[] _gaps = new uint[Bars];
+        private readonly uint[] _gaps = new uint[80];
         private uint[] _pixels = Array.Empty<uint>();
         private int _scale;
+        private static readonly byte[] Glyphs = LoadGlyphs();
 
         public int Width { get; private set; }
-
         public int Height { get; private set; }
-
         public ReadOnlySpan<uint> Pixels => _pixels.AsSpan(0, Width * Height);
+
+        private static byte[] LoadGlyphs()
+        {
+            using var stream = typeof(FrameBadge).Assembly.GetManifestResourceStream("FrameBadge.gz");
+            using var data = new GZipStream(stream, CompressionMode.Decompress);
+            byte[] glyphs = new byte[Letters.Length * GlyphBytes];
+            data.ReadExactly(glyphs);
+            return glyphs;
+        }
 
         public void Render(FrameStats stats, int scale)
         {
-            Resize(Math.Clamp(scale, 1, 4));
+            int count = stats.Snapshot(_gaps, out FrameSummary summary);
+            int rate = (int)MathF.Round(Math.Clamp(summary.FramesPerSecond, 0, 99999));
+            int column = 8 * Cell + 7;
+            if (rate >= 1000)
+                column += 3 * Cell;
+            int graph = column + 16;
+            _scale = Math.Clamp(scale, 1, 4);
+            Width = (graph + _gaps.Length + 8) * _scale;
+            Height = (2 * Line + 8) * _scale;
+            if (_pixels.Length < Width * Height)
+                _pixels = new uint[Width * Height];
             _pixels.AsSpan(0, Width * Height).Fill(Background);
 
-            int count = stats.Snapshot(_gaps, out FrameSummary summary);
-            int fps = (int)MathF.Round(Math.Clamp(summary.FramesPerSecond, 0, 99999));
-            float frameMs = Math.Clamp(summary.FrameTimeMs, 0, 9999);
+            Draw("FPS", 7, 4);
+            Span<char> text = stackalloc char[12];
+            rate.TryFormat(text, out int length);
+            Draw(text[..length], column - length * Cell, 4);
+            for (int y = 5 * _scale; y < Height - 5 * _scale; y++)
+                _pixels.AsSpan(y * Width + (column + 7) * _scale, _scale).Fill(Divider);
 
-            Span<char> text = stackalloc char[16];
-            int x = Pad;
-            fps.TryFormat(text, out int written);
-            x = DrawText(text[..written], x, RateColor);
-            x = DrawText(" FPS  ", x, RateColor);
-            frameMs.TryFormat(text, out written, "0.0", System.Globalization.CultureInfo.InvariantCulture);
-            x = DrawText(text[..written], x, TimeColor);
-            DrawText(" ms", x, TimeColor);
+            Math.Clamp(summary.FrameTimeMs, 0, 9999).TryFormat(text, out length, "0.0", CultureInfo.InvariantCulture);
+            " ms".CopyTo(text[length..]);
+            Draw(text[..(length + 3)], graph + (_gaps.Length - (length + 3) * Cell) / 2, Height / _scale - 4 - Line);
+            Graph(graph, count, summary.FrameTimeMs);
+        }
 
-            float mean = summary.FrameTimeMs * 1000f;
-            float scaleY = mean > 0 ? GraphHeight / (2 * mean) : 0;
-            int bottom = Pad + GlyphHeight + 4 + GraphHeight;
-            for (int k = 0; k < count; k++)
+        private void Graph(int left, int count, float mean)
+        {
+            if (count == 0 || mean <= 0)
+                return;
+            int last = -1;
+            int height = Height / _scale - Line - 13;
+            for (int x = 0; x < _gaps.Length * _scale; x++)
             {
-                int height = (int)Math.Clamp(_gaps[k] * scaleY, 1, GraphHeight);
-                int left = Pad + (Bars - count + k) * BarWidth;
-                FillRect(left, bottom - height, BarWidth - 1, height, _gaps[k] > summary.SlowGapUs ? SlowBarColor : BarColor);
+                int index = x * count / (_gaps.Length * _scale);
+                float ratio = _gaps[index] / (1000 * mean);
+                int y = (int)((6 + height * Math.Clamp(1.15f - ratio * 0.4f, 0, 1)) * _scale);
+                if (last < 0)
+                    last = y;
+                for (int row = Math.Min(last, y); row < Math.Max(last, y) + _scale; row++)
+                    _pixels[row * Width + left * _scale + x] = White;
+                last = y;
             }
         }
 
-        private void Resize(int scale)
+        private void Draw(ReadOnlySpan<char> text, int x, int y)
         {
-            if (scale == _scale)
-                return;
-
-            _scale = scale;
-            Width = (Pad * 2 + Bars * BarWidth) * scale;
-            Height = (Pad * 2 + GlyphHeight + 4 + GraphHeight) * scale;
-            _pixels = new uint[Width * Height];
-        }
-
-        private int DrawText(ReadOnlySpan<char> text, int x, uint color)
-        {
-            foreach (char c in text)
+            foreach (char ch in text)
             {
-                int glyph = GlyphChars.IndexOf(c);
-                if (glyph >= 0)
+                int offset = Letters.IndexOf(ch) * GlyphBytes;
+                for (int row = 0; row < Line * _scale; row++)
                 {
-                    for (int row = 0; row < GlyphHeight; row++)
+                    int at = (y * _scale + row) * Width + x * _scale;
+                    for (int col = 0; col < Cell * _scale; col++)
                     {
-                        byte bits = Glyphs[glyph * GlyphHeight + row];
-                        for (int column = 0; column < GlyphWidth; column++)
-                        {
-                            if ((bits & (0x10 >> column)) != 0)
-                                FillRect(x + column, Pad + row, 1, 1, color);
-                        }
+                        int sum = 0, samples = 0;
+                        for (int v = row * 4 / _scale; v < (row + 1) * 4 / _scale; v++)
+                            for (int u = col * 4 / _scale; u < (col + 1) * 4 / _scale; u++)
+                            {
+                                sum += Glyphs[offset + v * Cell * 4 + u];
+                                samples++;
+                            }
+                        uint coverage = (uint)(sum / samples);
+                        uint shade = 18 + coverage * 228 / 255;
+                        uint alpha = 220 + coverage * 35 / 255;
+                        _pixels[at + col] = (alpha << 24) | (shade * 0x010101);
                     }
                 }
-
-                x += GlyphWidth + 1;
+                x += Cell;
             }
-
-            return x;
-        }
-
-        private void FillRect(int x, int y, int width, int height, uint color)
-        {
-            int s = _scale;
-            int left = Math.Max(x * s, 0);
-            int right = Math.Min((x + width) * s, Width);
-            int bottom = Math.Min((y + height) * s, Height);
-            if (left >= right)
-                return;
-
-            for (int row = Math.Max(y * s, 0); row < bottom; row++)
-                _pixels.AsSpan(row * Width + left, right - left).Fill(color);
         }
     }
 }
