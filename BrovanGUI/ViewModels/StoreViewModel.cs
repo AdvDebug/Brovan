@@ -37,6 +37,8 @@ namespace BrovanGUI.ViewModels
         public const string NeedsSteam = "May need Steam, which does not work here yet.";
         private static readonly ArtShelf Covers = new ArtShelf(160, 384, true);
         private static readonly ArtShelf Heroes = new ArtShelf(2, 1400, false);
+        private const long FactsMilliseconds = 5 * 60_000;
+        private const int SettleMilliseconds = 150;
 
         private readonly LazyArt HeroArtwork = new LazyArt(Heroes);
         private readonly MainViewModel Owner;
@@ -50,6 +52,8 @@ namespace BrovanGUI.ViewModels
         private long DiskBytes;
         private bool MayNeedSteam;
         private bool Asking;
+        private long? FreeBytes;
+        private long DescribedAt = -FactsMilliseconds;
 
         public StoreGameViewModel(StoreViewModel Store, string App, MainViewModel Owner, StoreAccounts Accounts)
         {
@@ -105,7 +109,12 @@ namespace BrovanGUI.ViewModels
                 if (value == null && DownloadValue == null)
                     return;
 
+                bool Begins = DownloadValue == null;
                 DownloadValue = value;
+                if (value == null)
+                    DescribedAt = -FactsMilliseconds;
+                if (Begins || value == null)
+                    LookAtSpace();
                 Raise(null);
             }
         }
@@ -118,26 +127,48 @@ namespace BrovanGUI.ViewModels
         public string StateText => "In your " + Store.Title + " library, " + (Download == null ? "not installed" : "not installed yet");
         public string? SteamNote => MayNeedSteam ? NeedsSteam : null;
         public string FolderText => Download?.Root ?? FolderValue;
-        public string FreeText => Models.GamesFolder.FreeBytes(FolderText) is long Free ? DownloadViewModel.SizeOf(Free) + " free" : string.Empty;
+        public string FreeText => FreeBytes is long Free ? DownloadViewModel.SizeOf(Free) + " free" : string.Empty;
         public string DownloadText => Asking ? "Asking " + Store.Title + "\u2026" : FactsProblem != null ? "Unknown" : DownloadViewModel.SizeOf(DownloadBytes);
         public string DiskText => Asking ? "\u2026" : FactsProblem != null ? "Unknown" : DownloadViewModel.SizeOf(DiskBytes);
         public string? InstallProblem => CanInstall ? FactsProblem ?? SpaceProblem : null;
         public bool CanAskAgain => CanInstall && FactsProblem != null;
 
-        private string? SpaceProblem => !Asking && Models.GamesFolder.FreeBytes(FolderText) is long Free && Free < DiskBytes
+        private void LookAtSpace() => FreeBytes = Models.GamesFolder.FreeBytes(FolderText);
+
+        private string? SpaceProblem => !Asking && FreeBytes is long Free && Free < DiskBytes
             ? "There is not enough space. The game needs " + DownloadViewModel.SizeOf(DiskBytes) + ". Choose a folder on another drive." : null;
 
         private JsonObject GameOf() => new JsonObject { ["app"] = App, ["namespace"] = Namespace, ["item"] = Item, ["title"] = Name };
 
         public async Task Describe()
         {
-            if (Asking || HasDownload)
+            if (Asking)
                 return;
+            if (HasDownload)
+            {
+                LookAtSpace();
+                Raise(nameof(FreeText));
+                return;
+            }
+
+            FolderValue = Owner.NewGameFolder(Name);
+            LookAtSpace();
+            if (FactsProblem == null && Environment.TickCount64 - DescribedAt < FactsMilliseconds)
+            {
+                Raise(null);
+                return;
+            }
 
             Asking = true;
             FactsProblem = null;
-            FolderValue = Owner.NewGameFolder(Name);
             Raise(null);
+            await Task.Delay(SettleMilliseconds);
+            if (Owner.OpenedGame != this || !Owner.IsGamePage)
+            {
+                Asking = false;
+                return;
+            }
+
             JsonObject Reply = await Accounts.Call(Store.Id, "prepare", new JsonObject { ["game"] = GameOf(), ["root"] = FolderValue });
             Asking = false;
             if (Reply.Ok())
@@ -145,6 +176,7 @@ namespace BrovanGUI.ViewModels
                 DownloadBytes = Reply.Long("downloadBytes");
                 DiskBytes = Reply.Long("installBytes");
                 MayNeedSteam = Reply.Flag("mayNeedSteam");
+                DescribedAt = Environment.TickCount64;
             }
             else
                 FactsProblem = Store.Describe(Reply);
@@ -155,13 +187,18 @@ namespace BrovanGUI.ViewModels
         {
             await Owner.ChangeGamesFolder();
             FolderValue = Owner.NewGameFolder(Name);
+            LookAtSpace();
             Raise(null);
         }
 
         private async Task Install()
         {
+            LookAtSpace();
             if (!CanStartInstall)
+            {
+                Raise(null);
                 return;
+            }
 
             FactsProblem = await Owner.Downloads.Add(Store.Id, GameOf(), "install", FolderValue, CoverAddress, DownloadBytes);
             Raise(null);
@@ -337,9 +374,10 @@ namespace BrovanGUI.ViewModels
             Incomplete = Reply.Number("heldBack") > 0;
             Dictionary<string, StoreGameViewModel> Known = Games.ToDictionary(Game => Game.App);
             List<StoreGameViewModel> Next = new List<StoreGameViewModel>();
+            HashSet<string> Listed = new HashSet<string>();
             foreach (JsonNode? Node in Reply["games"] as JsonArray ?? new JsonArray())
             {
-                if (Node is not JsonObject Item || Item.Text("app") is not { Length: > 0 } App || Next.Exists(Other => Other.App == App))
+                if (Node is not JsonObject Item || Item.Text("app") is not { Length: > 0 } App || !Listed.Add(App))
                     continue;
 
                 StoreGameViewModel Game = Known.GetValueOrDefault(App) ?? new StoreGameViewModel(this, App, Owner, Accounts);

@@ -417,12 +417,16 @@ namespace BrovanGUI.ViewModels
         {
             List<DownloadViewModel> Pending = All.FindAll(Entry => !Entry.IsDone);
             Current = Pending.Find(Entry => Entry.IsRunning) ?? Pending.FirstOrDefault();
-            Next = Pending.FindAll(Entry => Entry != Current);
-            Done = All.FindAll(Entry => Entry.IsDone && ProfileOf(Entry)?.HasUpdate != true);
-            Done.Reverse();
-            Updates = Owner.Profiles.Where(Profile => Profile.HasUpdate).ToList();
+            Next = Kept(Next, Pending.FindAll(Entry => Entry != Current));
+            List<DownloadViewModel> Ended = All.FindAll(Entry => Entry.IsDone && ProfileOf(Entry)?.HasUpdate != true);
+            Ended.Reverse();
+            Done = Kept(Done, Ended);
+            Updates = Kept(Updates, Owner.Profiles.Where(Profile => Profile.HasUpdate).ToList());
             Raise(null);
         }
+
+        // The page builds all rows again for a new list, also when it holds the same entries.
+        private static List<T> Kept<T>(List<T> Old, List<T> New) => Old.SequenceEqual(New) ? Old : New;
 
         private async Task CheckUpdates(TimeSpan Age)
         {

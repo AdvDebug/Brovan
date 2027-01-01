@@ -185,7 +185,14 @@ namespace BrovanGUI.ViewModels
         {
             List<StoreGameViewModel> Games = Store.Games.FindAll(Game => Wanted.Length == 0 || Game.Name.Contains(Wanted, StringComparison.OrdinalIgnoreCase));
             Games.Sort((Left, Right) => string.Compare(Left.Name, Right.Name, StringComparison.CurrentCultureIgnoreCase));
-            List<object> Shown = Games.ConvertAll<object>(Game => (object?)Owner.StoreProfile(Store.Id, Game.App) ?? Game);
+            Dictionary<string, ProfileViewModel> Installed = new Dictionary<string, ProfileViewModel>();
+            foreach (ProfileViewModel Profile in Owner.Profiles)
+            {
+                if (Profile.Model.Store is { } Kept && Kept.Id == Store.Id)
+                    Installed.TryAdd(Kept.App, Profile);
+            }
+
+            List<object> Shown = Games.ConvertAll<object>(Game => (object?)Installed.GetValueOrDefault(Game.App) ?? Game);
             List<object> Next = new List<object>();
             if (Shown.Count != 0)
                 Next.Add(new HeadRow(this, Store.CountText, Store.CountNote, false));

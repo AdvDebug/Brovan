@@ -103,14 +103,6 @@
 
         <DataTemplate DataType="vm:ProfileViewModel">
             <Button Classes="tile" Command="{Binding OpenCommand}" AutomationProperties.Name="{Binding Name}">
-                <Button.ContextFlyout>
-                    <MenuFlyout>
-                        <MenuItem Header="Launch" Command="{Binding LaunchCommand}" IsVisible="{Binding CanLaunch}" />
-                        <MenuItem Header="Stop" Command="{Binding StopCommand}" IsVisible="{Binding IsRunning}" />
-                        <MenuItem Header="Open file location" Command="{Binding OpenFolderCommand}" IsEnabled="{Binding !ExecutableMissing}" />
-                        <MenuItem Header="Choose a cover" Command="{Binding ChooseCoverCommand}" />
-                    </MenuFlyout>
-                </Button.ContextFlyout>
                 <StackPanel ClipToBounds="False">
                     <Panel ClipToBounds="False">
                         <views:CoverView Cover="{Binding Cover}" Icon="{Binding Icon}" Tint="{Binding Tint}" Initial="{Binding Initial}" />
@@ -127,11 +119,6 @@
 
         <DataTemplate DataType="vm:StoreGameViewModel">
             <Button Classes="tile" Command="{Binding OpenCommand}" AutomationProperties.Name="{Binding Name}">
-                <Button.ContextFlyout>
-                    <MenuFlyout>
-                        <MenuItem Header="Store page" Command="{Binding StorePageCommand}" IsVisible="{Binding HasStorePage}" />
-                    </MenuFlyout>
-                </Button.ContextFlyout>
                 <StackPanel ClipToBounds="False">
                     <views:CoverView Classes="away" Cover="{Binding Cover}" Initial="{Binding Initial}" />
                     <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="SemiBold" Margin="0,10,0,0" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" />

@@ -502,10 +502,10 @@ namespace BrovanGUI.ViewModels
 
         public void OpenGame(StoreGameViewModel Game)
         {
-            _ = Game.Describe();
             Home.Opened = Game;
             OpenedGame = Game;
             CurrentPageKind = PageKind.Game;
+            _ = Game.Describe();
         }
 
         public void ShowStore(StoreViewModel Store)
@@ -646,6 +646,8 @@ namespace BrovanGUI.ViewModels
                 _ = SampleInstalledCatalog(true);
         }
 
+        private string? CatalogProblem;
+
         public async Task SampleInstalledCatalog(bool Visible, bool Force = false)
         {
             CatalogVisible = Visible;
@@ -676,8 +678,8 @@ namespace BrovanGUI.ViewModels
                     CatalogChanged = Now;
                 CatalogFingerprint = Fingerprint;
 
-                bool ConfirmationDue = InstalledMissing.Any(Pair => !Pair.Key.IsRunning && Now - Pair.Value >= 10000);
-                if (!CatalogRequested && !CatalogIncomplete && !ConfirmationDue && Now - CatalogQueried < 60000 &&
+                bool ConfirmationDue = Now - CatalogQueried >= 10000 && InstalledMissing.Any(Pair => !Pair.Key.IsRunning && Now - Pair.Value >= 10000);
+                if (!CatalogRequested && !ConfirmationDue && Now - CatalogQueried < (CatalogIncomplete ? 10000 : 60000) &&
                     (CatalogChanged == 0 || Now - CatalogChanged < 2000))
                     return;
 
@@ -694,11 +696,15 @@ namespace BrovanGUI.ViewModels
                 ApplyInstalledCatalog(Base, Catalog);
                 CatalogIncomplete = !Catalog.Complete;
                 CatalogQueried = Environment.TickCount64;
+                CatalogProblem = null;
             }
             catch (Exception Error)
             {
-                CatalogRequested = true;
-                ReportProblem("Could not refresh the installed-program catalog. " + Error.Message);
+                CatalogIncomplete = true;
+                CatalogQueried = Environment.TickCount64;
+                if (CatalogProblem != Error.Message)
+                    ReportProblem("Could not refresh the installed-program catalog. " + Error.Message);
+                CatalogProblem = Error.Message;
             }
             finally
             {

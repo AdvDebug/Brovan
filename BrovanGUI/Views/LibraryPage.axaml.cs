@@ -1,3 +1,4 @@
+using System.Windows.Input;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -24,6 +25,15 @@ namespace BrovanGUI.Views
             ScrollRoom.Keep(Tiles, 0);
             ScrollRoom.Underline(Scroller, Bar);
             ScrollRoom.Glide(Scroller);
+            // One menu for each tile would be a large part of the cost of a row.
+            Tiles.AddHandler(ContextRequestedEvent, (_, Event) =>
+            {
+                if ((Event.Source as Visual)?.GetSelfAndVisualAncestors().OfType<Button>().FirstOrDefault(One => One.Classes.Contains("tile")) is not Button { DataContext: object Shown } Tile || MenuOf(Shown) is not MenuFlyout Menu)
+                    return;
+
+                Menu.ShowAt(Tile, Event.TryGetPosition(null, out Point _));
+                Event.Handled = true;
+            });
             SizeChanged += (_, _) => FitColumns();
             DataContextChanged += (_, _) => FitColumns();
             Loaded += (_, _) => ReturnToPlace();
@@ -45,6 +55,25 @@ namespace BrovanGUI.Views
         }
 
         private LibraryViewModel? Library => DataContext as LibraryViewModel;
+
+        private static MenuFlyout? MenuOf(object Shown)
+        {
+            MenuFlyout Menu = new MenuFlyout();
+            void Add(string Header, ICommand Command, bool Enabled = true) => Menu.Items.Add(new MenuItem { Header = Header, Command = Command, IsEnabled = Enabled });
+            if (Shown is ProfileViewModel Profile)
+            {
+                if (Profile.CanLaunch)
+                    Add("Launch", Profile.LaunchCommand);
+                if (Profile.IsRunning)
+                    Add("Stop", Profile.StopCommand);
+                Add("Open file location", Profile.OpenFolderCommand, !Profile.ExecutableMissing);
+                Add("Choose a cover", Profile.ChooseCoverCommand);
+            }
+            else if (Shown is StoreGameViewModel { HasStorePage: true } Game)
+                Add("Store page", Game.StorePageCommand);
+
+            return Menu.Items.Count == 0 ? null : Menu;
+        }
 
         private void FitColumns()
         {

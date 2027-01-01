@@ -322,7 +322,7 @@ namespace BrovanGUI.ViewModels
                 if (value)
                 {
                     Crash = null;
-                    RunClock ??= new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => Raise(nameof(RecentRuns)));
+                    RunClock ??= new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => RunLengthPassed());
                     RunClock.Start();
                 }
                 else
@@ -333,6 +333,18 @@ namespace BrovanGUI.ViewModels
         }
 
         private DispatcherTimer? RunClock;
+        private string RunLength = string.Empty;
+
+        // After a minute the shown length changes only once a minute, and a new list builds all its rows again.
+        private void RunLengthPassed()
+        {
+            string Now = Model.LastLaunched is DateTime Started ? RunRow.Rough(DateTime.Now - Started) : string.Empty;
+            if (Now == RunLength)
+                return;
+
+            RunLength = Now;
+            Raise(nameof(RecentRuns));
+        }
 
         public int? LastExitCode
         {
@@ -396,7 +408,7 @@ namespace BrovanGUI.ViewModels
         {
             get
             {
-                int Changed = CategoryList.Sum(Category => Category.Rows.Count(Row => Row.IsOverridden));
+                int Changed = Categories.Sum(Category => Category.Rows.Count(Row => Row.IsOverridden));
                 return Changed == 0 ? "Your defaults" : Changed + " changed";
             }
         }
@@ -509,8 +521,16 @@ namespace BrovanGUI.ViewModels
 
         public List<CategoryViewModel> Categories
         {
-            get => CategoryList;
-            private set => Set(ref CategoryList, value);
+            get
+            {
+                if (UnbuiltSchema is IReadOnlyList<SettingEntry> Schema)
+                {
+                    UnbuiltSchema = null;
+                    BuildCategories(Schema);
+                }
+
+                return CategoryList;
+            }
         }
 
         public string SchemaStatus => Owner.SchemaStatus;
@@ -537,7 +557,21 @@ namespace BrovanGUI.ViewModels
 
         public bool IsDiscarded { get; private set; }
 
+        private IReadOnlyList<SettingEntry>? UnbuiltSchema;
+
+        // The rows of one program are hundreds of objects, and most programs are never opened.
         public void Rebuild(IReadOnlyList<SettingEntry> Schema)
+        {
+            UnbuiltSchema = Schema;
+            CategoryList = new List<CategoryViewModel>();
+            Raise(nameof(Categories));
+            Raise(nameof(SchemaStatus));
+            Raise(nameof(HasNotice));
+            BackendWarning = Owner.BackendWarning(Model);
+            RaiseSettings();
+        }
+
+        private void BuildCategories(IReadOnlyList<SettingEntry> Schema)
         {
             SettingsScope Scope = new SettingsScope(Model.Settings, Owner.InheritedValue, () =>
             {
@@ -549,17 +583,13 @@ namespace BrovanGUI.ViewModels
                         Row.RefreshNote();
             });
 
-            Categories = SettingLabels.BuildCategories(Schema, Scope, false, Owner);
-            foreach (CategoryViewModel Category in Categories)
+            CategoryList = SettingLabels.BuildCategories(Schema, Scope, false, Owner);
+            foreach (CategoryViewModel Category in CategoryList)
                 Category.PropertyChanged += (_, Event) =>
                 {
                     if (Event.PropertyName == nameof(CategoryViewModel.ChangedText))
                         Raise(nameof(ChangedText));
                 };
-            Raise(nameof(SchemaStatus));
-            Raise(nameof(HasNotice));
-            BackendWarning = Owner.BackendWarning(Model);
-            RaiseSettings();
         }
 
         private void RaiseSettings()
