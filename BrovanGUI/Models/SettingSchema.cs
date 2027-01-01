@@ -83,7 +83,7 @@ namespace BrovanGUI.Models
         {
             string Text = await BrovanHost.QueryAsync(BrovanExecutable, "--settings-schema");
             if (!Text.StartsWith('['))
-                throw new InvalidOperationException("This Brovan build does not answer --settings-schema. Update Brovan.");
+                throw new InvalidOperationException(BrovanHost.TooOldFor("--settings-schema"));
 
             return JsonSerializer.Deserialize(Text, SchemaJsonContext.Default.SettingEntryArray) ?? Array.Empty<SettingEntry>();
         }

@@ -356,9 +356,9 @@ namespace BrovanGUI.Models
             return Arguments;
         }
 
-        internal static async Task<string> QueryAsync(string Executable, string Option, params string[] Arguments)
+        private static ProcessStartInfo PipedStart(string Executable, IEnumerable<string> Arguments)
         {
-            ProcessStartInfo Info = new(Executable)
+            ProcessStartInfo Info = new ProcessStartInfo(Executable)
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -367,11 +367,18 @@ namespace BrovanGUI.Models
                 CreateNoWindow = true,
                 WorkingDirectory = Path.GetDirectoryName(Executable),
                 StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
             };
-            Info.ArgumentList.Add(Option);
             foreach (string Argument in Arguments)
                 Info.ArgumentList.Add(Argument);
+            return Info;
+        }
 
+        internal static string TooOldFor(string Option) => "This Brovan build does not answer " + Option + ". Update Brovan.";
+
+        internal static async Task<string> QueryAsync(string Executable, string Option, params string[] Arguments)
+        {
+            ProcessStartInfo Info = PipedStart(Executable, Arguments.Prepend(Option));
             using Process Child = Process.Start(Info) ?? throw new InvalidOperationException("Brovan did not start.");
             Child.StandardInput.Close();
 
@@ -393,7 +400,7 @@ namespace BrovanGUI.Models
             }
 
             if (Child.ExitCode != 0)
-                throw new InvalidOperationException("This Brovan build does not answer " + Option + ". Update Brovan.");
+                throw new InvalidOperationException(TooOldFor(Option));
 
             return (await Output).TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
         }
@@ -402,26 +409,12 @@ namespace BrovanGUI.Models
         public static Process Start(string Executable, IReadOnlyList<string> Arguments, Action<string> OnOutput, Action<int> OnExit,
             string? Session = null)
         {
-            ProcessStartInfo Info = new ProcessStartInfo(Executable)
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                RedirectStandardInput = true,
-                CreateNoWindow = true,
-                WorkingDirectory = Path.GetDirectoryName(Executable),
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8,
-            };
-
+            ProcessStartInfo Info = PipedStart(Executable, Arguments);
             if (Session != null)
             {
                 Info.Environment[Brovan.Core.Helpers.SessionIdentity.Variable] = Session;
                 Info.Environment[Brovan.Core.Helpers.SessionIdentity.LauncherVariable] = "1";
             }
-
-            foreach (string Argument in Arguments)
-                Info.ArgumentList.Add(Argument);
 
             Process Child = new Process { StartInfo = Info, EnableRaisingEvents = true };
             Child.Start();
